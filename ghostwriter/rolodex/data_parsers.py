@@ -39,7 +39,11 @@ if False:  # pragma: no cover - typing only
 from ghostwriter.commandcenter.models import OpenAIConfiguration
 from ghostwriter.modules.openai_client import submit_prompt_to_assistant
 from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, parse_ip_text
-from ghostwriter.rolodex.constants import BURP_XML_FILE_NAME_KEY, FIREWALL_XML_FILE_NAME_KEY
+from ghostwriter.rolodex.constants import (
+    BURP_XML_FILE_NAME_KEY,
+    FIREWALL_AUDITS_KEY,
+    FIREWALL_XML_FILE_NAME_KEY,
+)
 from ghostwriter.rolodex.workbook import AD_DOMAIN_METRICS
 from ghostwriter.rolodex.ad_thresholds import AD_THRESHOLD_DEFAULTS
 
@@ -3083,13 +3087,26 @@ def _nipper_tier_for_depth(depth: Optional[str]) -> Optional[int]:
     return None
 
 
-def parse_nipper_firewall_report_report_root(
-    root: "ElementTree.Element",
+NIPPER_AUDIT_REFS = ("VULNAUDIT", "SECURITYAUDIT", "COMPLEXITY")
+
+
+def _nipper_applicable_refs(
     project_type: Optional[str],
-    raw_bytes: Optional[bytes] = None,
     depth: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """Parse report-root Nipper firewall exports into normalized findings."""
+    audits: Optional[Iterable[str]] = None,
+) -> Tuple[List[str], str]:
+    """Return the Nipper audits to read, and a label for the log.
+
+    ``audits`` is what a Profile, Depth and Size scope allows
+    (``Project.ca_firewall_audits``): it decides on its own, so an item added
+    to or removed from the scope is honoured. Without it ``depth`` decides,
+    and with neither the project type's tier does, as on a legacy project.
+    """
+
+    if audits is not None:
+        allowed = {str(ref).upper() for ref in audits}
+        refs = [ref for ref in NIPPER_AUDIT_REFS if ref in allowed]
+        return refs, "scope:" + ("+".join(refs) or "none")
 
     tier_map = {
         "silver": 1,
@@ -3102,10 +3119,27 @@ def parse_nipper_firewall_report_report_root(
     tier = tier_map.get(normalized_tier, 3)
     depth_tier = _nipper_tier_for_depth(depth)
     if depth_tier is not None:
-        # A project scoped by Profile, Depth and Size: depth decides, and the
-        # project type name is not consulted.
+        # Depth decides, and the project type name is not consulted.
         tier = depth_tier
         normalized_tier = f"depth:{depth}"
+    refs = ["VULNAUDIT"]
+    if tier >= 2:
+        refs.append("SECURITYAUDIT")
+    if tier >= 3:
+        refs.append("COMPLEXITY")
+    return refs, normalized_tier
+
+
+def parse_nipper_firewall_report_report_root(
+    root: "ElementTree.Element",
+    project_type: Optional[str],
+    raw_bytes: Optional[bytes] = None,
+    depth: Optional[str] = None,
+    audits: Optional[Iterable[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Parse report-root Nipper firewall exports into normalized findings."""
+
+    applicable_refs, normalized_tier = _nipper_applicable_refs(project_type, depth, audits)
 
     logger.info(
         "Parsing Nipper firewall report (report-root; tier=%s); bytes_read=%s",
@@ -3114,11 +3148,6 @@ def parse_nipper_firewall_report_report_root(
     )
 
     findings: List[Dict[str, Any]] = []
-    applicable_refs = ["VULNAUDIT"]
-    if tier >= 2:
-        applicable_refs.append("SECURITYAUDIT")
-    if tier >= 3:
-        applicable_refs.append("COMPLEXITY")
 
     candidate_sections = list(iter_report_findings(root))
 
@@ -3126,7 +3155,7 @@ def parse_nipper_firewall_report_report_root(
     security_count = 0
     complexity_count = 0
 
-    for section in candidate_sections:
+    for section in candidate_sections if "VULNAUDIT" in applicable_refs else []:
         audit_text = (get_extra(section, "AUDIT") or "").lower()
         if not any(keyword in audit_text for keyword in ("nvd", "vuln", "vulnerability", "nist")):
             continue
@@ -3282,7 +3311,10 @@ def parse_nipper_firewall_report_report_root(
 
 
 def parse_nipper_firewall_report(
-    file_obj: File, project_type: Optional[str] = None, depth: Optional[str] = None
+    file_obj: File,
+    project_type: Optional[str] = None,
+    depth: Optional[str] = None,
+    audits: Optional[Iterable[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Parse a Nipper XML export into normalized firewall findings."""
 
@@ -3314,7 +3346,7 @@ def parse_nipper_firewall_report(
     if not (root_tag == "document" or normalized_root_tag == "document" or document_node is not None):
         if root_tag == "report" or normalized_root_tag == "report":
             return parse_nipper_firewall_report_report_root(
-                root, project_type, raw_bytes=raw_bytes, depth=depth
+                root, project_type, raw_bytes=raw_bytes, depth=depth, audits=audits
             )
 
     document = document_node or root
@@ -3327,34 +3359,17 @@ def parse_nipper_firewall_report(
     ]
     device_name_set = set(device_names)
 
-    tier_map = {
-        "silver": 1,
-        "gold": 2,
-        "cloudfirst": 2,
-        "platinum": 3,
-        "titanium": 3,
-    }
-    normalized_tier = (project_type or "").strip().lower()
-    tier = tier_map.get(normalized_tier, 3)
-    depth_tier = _nipper_tier_for_depth(depth)
-    if depth_tier is not None:
-        # A project scoped by Profile, Depth and Size: depth decides, and the
-        # project type name is not consulted.
-        tier = depth_tier
-        normalized_tier = f"depth:{depth}"
+    applicable_refs, normalized_tier = _nipper_applicable_refs(project_type, depth, audits)
 
     logger.info(
         "Parsing Nipper firewall report (tier=%s); bytes_read=%s", normalized_tier or "auto", len(raw_bytes)
     )
 
     findings: List[Dict[str, Any]] = []
-    applicable_refs = ["VULNAUDIT"]
-    if tier >= 2:
-        applicable_refs.append("SECURITYAUDIT")
-    if tier >= 3:
-        applicable_refs.append("COMPLEXITY")
 
-    vulnaudit_sections = _iter_nipper_sections(root, "VULNAUDIT")
+    vulnaudit_sections = (
+        _iter_nipper_sections(root, "VULNAUDIT") if "VULNAUDIT" in applicable_refs else []
+    )
     for parent in vulnaudit_sections:
         skip_refs = {
             "VULNAUDIT.INTRO",
@@ -4879,7 +4894,12 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
 
     fd, output_path = tempfile.mkstemp(suffix=".xlsx", prefix="nexpose_metrics_")
     os.close(fd)
-    workbook = Workbook(output_path, {"constant_memory": True})
+    # Cells hold scanner-derived text: never let xlsxwriter turn "=..." strings
+    # into formulas or URL-looking strings into hyperlinks (CW-12).
+    workbook = Workbook(
+        output_path,
+        {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False},
+    )
 
     try:
         def header_format(color: str):
@@ -5389,7 +5409,12 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
 
     fd, output_path = tempfile.mkstemp(suffix=".xlsx", prefix="firewall_metrics_")
     os.close(fd)
-    workbook = Workbook(output_path, {"constant_memory": True})
+    # Cells hold scanner-derived text: never let xlsxwriter turn "=..." strings
+    # into formulas or URL-looking strings into hyperlinks (CW-12).
+    workbook = Workbook(
+        output_path,
+        {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False},
+    )
 
     try:
         def header_format(color: str):
@@ -5648,7 +5673,12 @@ def _render_web_metrics_workbook(metrics: Dict[str, Any]) -> Optional[bytes]:
     """Create an XLSX workbook for Burp web findings."""
 
     buffer = io.BytesIO()
-    workbook = Workbook(buffer, {"in_memory": True})
+    # Cells hold scanner-derived text: never let xlsxwriter turn "=..." strings
+    # into formulas or URL-looking strings into hyperlinks (CW-12).
+    workbook = Workbook(
+        buffer,
+        {"in_memory": True, "strings_to_formulas": False, "strings_to_urls": False},
+    )
 
     def header_format(color: str):
         return workbook.add_format(
@@ -6465,6 +6495,12 @@ def build_project_artifacts(
     project_depth = getattr(project, "ca_depth", None)
     if not isinstance(project_depth, str):
         project_depth = None
+    # The audits the scope allows, adjustments included. ``None`` on a legacy
+    # project. Recorded in the artifacts below, so a later change of scope can
+    # be told apart from the scope these results were read under.
+    firewall_audits = getattr(project, "ca_firewall_audits", None)
+    if not isinstance(firewall_audits, list):
+        firewall_audits = None
 
     vulnerability_matrix = load_vulnerability_matrix()
     web_issue_matrix = load_web_issue_matrix()
@@ -6530,15 +6566,20 @@ def build_project_artifacts(
                     missing_web_issue_matrix.add(issue_name)
         elif label == "firewall_xml.xml":
             firewall_cache_key = f"firewall_xml:{data_file.pk}"
-            if project_depth:
-                # Depth decides which audits are read, so a parse cached at
-                # one depth must not be reused at the other.
+            if firewall_audits is not None:
+                # The scope decides which audits are read, so a parse cached
+                # under one set of audits must not be reused under another.
+                firewall_cache_key = f"{firewall_cache_key}:{'+'.join(firewall_audits) or 'none'}"
+            elif project_depth:
                 firewall_cache_key = f"{firewall_cache_key}:{project_depth}"
             parsed_firewall_xml, firewall_was_cached = _resolve_cached_or_fresh_parse(
                 data_file,
                 firewall_cache_key,
                 lambda: parse_nipper_firewall_report(
-                    data_file.file, project_type_value, depth=project_depth
+                    data_file.file,
+                    project_type_value,
+                    depth=project_depth,
+                    audits=firewall_audits,
                 ),
             )
             if firewall_was_cached:
@@ -6556,6 +6597,8 @@ def build_project_artifacts(
                     len(parsed_firewall_xml) if parsed_firewall_xml is not None else "no",
                 )
             artifacts[FIREWALL_XML_FILE_NAME_KEY] = data_file.filename
+            if firewall_audits is not None:
+                artifacts[FIREWALL_AUDITS_KEY] = list(firewall_audits)
             if parsed_firewall_xml is not None:
                 artifacts["firewall_findings"] = parsed_firewall_xml
         elif label in NEXPOSE_ARTIFACT_DEFINITIONS:

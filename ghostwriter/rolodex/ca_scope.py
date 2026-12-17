@@ -13,9 +13,9 @@ scope record: ``model_version``, ``depth``, ``users``, ``answers``, ``counts``,
 
 # Standard Libraries
 import json
+import math
 import re
 from collections import OrderedDict
-from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -24,8 +24,13 @@ CA_MODEL_PATH = Path(__file__).resolve().parent / "ca" / "ca_model.json"
 
 CA_SCOPING_SCHEMA = "ecfirst.ca.scoping"
 CA_SCOPING_VERSION = 1
+# Size limits, in one place. A scoping file is small by design; an engagement
+# package also carries the client's answers. The preview request and the
+# hidden form field carry only the scope answers, never the package.
 CA_SCOPING_FILE_MAX_BYTES = 200 * 1024
 CA_PACKAGE_MAX_BYTES = 5 * 1024 * 1024
+CA_PREVIEW_MAX_BYTES = 64 * 1024
+CA_FORM_FIELD_MAX_BYTES = 64 * 1024
 
 CA_PROJECT_TYPE_NAME = "Cybersecurity Assessment"
 LEGACY_TIER_TYPE_NAMES = (
@@ -48,9 +53,14 @@ EXPRESS_STATEMENT = (
 )
 
 _EXT_ADDR_CHOICES = ("16", "64", "256", "more")
+# Every count, including enabled users, is a whole number up to this value.
 _NUMBER_CAP = 1000000
+# Longest text read as a number. Longer text is never converted.
+_NUMBER_TEXT_MAX = 12
 _ADJUSTMENT_STATES = ("added", "removed")
+_REASON_MAX = 500
 _INT_RE = re.compile(r"^\s*([+-]?\d+)")
+_WHOLE_RE = re.compile(r"^\d+$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 CA_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -72,7 +82,14 @@ CA_PRESETS: Dict[str, Dict[str, Any]] = {
 
 
 class CaScopeError(ValueError):
-    """Raised when a scope, scoping file or adjustment cannot be accepted."""
+    """Raised when a scope, scoping file or adjustment cannot be accepted.
+
+    ``messages`` lists every problem found, for a form to show.
+    """
+
+    def __init__(self, message: str, messages: Optional[Iterable[str]] = None):
+        super().__init__(message)
+        self.messages: List[str] = list(messages) if messages else [str(message)]
 
 
 @lru_cache(maxsize=1)
@@ -93,27 +110,33 @@ def model_version() -> str:
 
 
 def _int(value: Any, minimum: int, default: int) -> int:
-    """``caInt``: parse a whole number, fall back to ``default``, raise to ``minimum``."""
+    """``caInt``: parse a whole number, fall back to ``default``, keep it in range.
+
+    This is the lenient reading used to draw a preview and to read a stored
+    record. It never raises: text longer than ``_NUMBER_TEXT_MAX`` is not
+    converted, and the result is held between ``minimum`` and ``_NUMBER_CAP``.
+    :func:`validate_answers` is the strict reading used before a save.
+    """
 
     number: Optional[int] = None
     if isinstance(value, bool):
         number = None
     elif isinstance(value, int):
-        number = value
+        number = max(-_NUMBER_CAP, min(value, _NUMBER_CAP))
     elif isinstance(value, float):
-        if value == value and value not in (float("inf"), float("-inf")):
-            number = int(value)
-    elif isinstance(value, str):
+        if math.isfinite(value):
+            number = int(max(-_NUMBER_CAP, min(value, _NUMBER_CAP)))
+    elif isinstance(value, str) and len(value) <= _NUMBER_TEXT_MAX:
         match = _INT_RE.match(value)
         if match:
             number = int(match.group(1))
     if number is None:
         number = default
-    return minimum if number < minimum else number
+    return max(minimum, min(number, _NUMBER_CAP))
 
 
 def _num(value: Any, minimum: int, default: int) -> int:
-    return min(_int(value, minimum, default), _NUMBER_CAP)
+    return _int(value, minimum, default)
 
 
 def _clean(value: Any, max_length: int) -> str:
@@ -572,17 +595,21 @@ def answers_from_record(record: Any) -> Tuple[Dict[str, Any], List[str]]:
     platform_ids = _platform_ids()
     a: Dict[str, Any] = {}
 
+    # Depth and enabled users are never assumed: a missing one is left empty
+    # for the analyst to enter, and the save refuses it until they do.
     if o.get("depth") not in (DEPTH_EXPRESS, DEPTH_COMPREHENSIVE):
-        warnings.append("The file does not say which depth. Express is assumed.")
-    a["depth"] = DEPTH_COMPREHENSIVE if o.get("depth") == DEPTH_COMPREHENSIVE else DEPTH_EXPRESS
+        warnings.append("The file does not say which depth. Choose Express or Comprehensive.")
+        a["depth"] = None
+    else:
+        a["depth"] = o["depth"]
     for key in ("q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q10"):
         a[key] = answers_in.get(key) is True
     a["providers"] = _flag_map(answers_in.get("providers"), provider_ids, strict=True)
     a["otherProvider"] = answers_in.get("otherProvider") is True
     a["q9"] = answers_in.get("q9") is True or bool(a["providers"]) or a["otherProvider"]
-    if not _int(o.get("users"), 0, 0) >= 1:
-        warnings.append("The file has no enabled user count. 1 is assumed: enter the real number.")
-    a["users"] = _num(o.get("users"), 1, 1)
+    a["users"] = _strict_whole(o.get("users"), "Enabled users", 1, [])
+    if a["users"] is None:
+        warnings.append("The file has no usable enabled user count. Enter the number of enabled users.")
     a["extDomains"] = _num(counts.get("extDomains"), 1, 1)
     ext_addr = str(counts.get("extAddr"))
     a["extAddr"] = ext_addr if ext_addr in _EXT_ADDR_CHOICES else "16"
@@ -610,23 +637,376 @@ def answers_from_record(record: Any) -> Tuple[Dict[str, Any], List[str]]:
     return a, warnings
 
 
-def clean_adjustments(value: Any) -> Dict[str, Dict[str, str]]:
-    """Keep only well-formed item adjustments: a known state and a reason."""
+# ---------------------------------------------------------------------------
+# Strict validation: the one way a scope gets saved
+# ---------------------------------------------------------------------------
 
-    cleaned: Dict[str, Dict[str, str]] = OrderedDict()
+_BOOLEAN_KEYS = (
+    "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11",
+    "otherProvider", "secondL1",
+)
+
+# Count -> (what to call it, least value when its question applies, the
+# normalised answer that says it applies). A count whose question does not
+# apply may be 0, which is how a stored record holds it.
+_COUNT_RULES: "OrderedDict[str, Tuple[str, int, str]]" = OrderedDict(
+    [
+        ("extDomains", ("External domains", 1, "always")),
+        ("extraSites", ("Additional web sites", 0, "always")),
+        ("facilities", ("Facilities", 1, "q1")),
+        ("wifiSites", ("Facilities with wireless", 1, "q5")),
+        ("adDomains", ("Active Directory domains", 1, "q2")),
+        ("hvPlatforms", ("Hypervisor platforms", 1, "q4")),
+        ("firewalls", ("Firewalls", 1, "q6")),
+        ("iotAddresses", ("IoT addresses", 1, "q7")),
+        ("footholds", ("Footholds", 1, "internal")),
+        ("cisSystems", ("CIS systems", 0, "internal")),
+        ("servers", ("Servers", 0, "internal")),
+        ("dbEngines", ("Database engines", 0, "internal")),
+        ("dbInstances", ("Database instances", 0, "internal")),
+    ]
+)
+
+ANSWER_KEYS = (
+    ("depth", "users", "extAddr", "expressPick", "includedProvider", "providers", "extraProviders", "l2")
+    + _BOOLEAN_KEYS
+    + tuple(_COUNT_RULES)
+)
+
+
+def _strict_whole(value: Any, label: str, minimum: int, errors: List[str]) -> Optional[int]:
+    """Read a whole number exactly. Returns ``None`` when the value is blank."""
+
+    if value is None:
+        return None
+    number: Optional[int] = None
+    if isinstance(value, bool):
+        number = None
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        # The length is checked first, so a very long run of digits is
+        # refused without ever being converted.
+        if len(text) <= _NUMBER_TEXT_MAX and _WHOLE_RE.match(text):
+            number = int(text)
+    if number is None:
+        errors.append(f"{label} must be a whole number.")
+        return None
+    if number < minimum or number > _NUMBER_CAP:
+        errors.append(f"{label} must be between {minimum:,} and {_NUMBER_CAP:,}.")
+        return None
+    return number
+
+
+def _strict_flag_map(value: Any, allowed: Iterable[str], label: str, errors: List[str]) -> Dict[str, bool]:
+    allowed = list(allowed)
+    chosen: List[str] = []
+    if value is None:
+        return {}
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if not isinstance(item, str) or item not in allowed:
+                errors.append(f"{label} names something that is not in the model.")
+                return {}
+            chosen.append(item)
+    elif isinstance(value, Mapping):
+        for key, flag in value.items():
+            if not isinstance(key, str) or key not in allowed or not isinstance(flag, bool):
+                errors.append(f"{label} names something that is not in the model.")
+                return {}
+            if flag:
+                chosen.append(key)
+    else:
+        errors.append(f"{label} is malformed.")
+        return {}
+    return {item: True for item in allowed if item in chosen}
+
+
+def validate_answers(raw: Any) -> Dict[str, Any]:
+    """Check flat answers exactly and return them typed, or raise :class:`CaScopeError`.
+
+    Nothing is assumed for the two answers the scope cannot do without:
+    the depth, and the number of enabled users. A count that is left blank
+    takes the model's default; a count that is present must be a whole
+    number in range. Unknown keys are ignored and never stored.
+    """
+
+    if not isinstance(raw, Mapping):
+        raise CaScopeError("The scope has no answers.")
+    errors: List[str] = []
+    a: Dict[str, Any] = {}
+
+    depth = raw.get("depth")
+    if depth not in (DEPTH_EXPRESS, DEPTH_COMPREHENSIVE):
+        errors.append("Choose the depth: Express or Comprehensive.")
+    a["depth"] = depth
+
+    users = _strict_whole(raw.get("users"), "Enabled users", 1, errors)
+    if users is None and not any(message.startswith("Enabled users") for message in errors):
+        errors.append("Enter the number of enabled users.")
+    a["users"] = users
+
+    for key in _BOOLEAN_KEYS:
+        value = raw.get(key)
+        if value is None:
+            a[key] = False
+        elif isinstance(value, bool):
+            a[key] = value
+        else:
+            errors.append(f"The answer to {key} must be yes or no.")
+            a[key] = False
+
+    provider_ids = _provider_ids()
+    platform_ids = _platform_ids()
+    a["providers"] = _strict_flag_map(raw.get("providers"), provider_ids, "The cloud providers answer", errors)
+    a["extraProviders"] = _strict_flag_map(
+        raw.get("extraProviders"), provider_ids, "The additional providers answer", errors
+    )
+    a["l2"] = _strict_flag_map(raw.get("l2"), platform_ids, "The CIS Level 2 answer", errors)
+
+    for key, allowed, label in (
+        ("expressPick", platform_ids, "The Express benchmark"),
+        ("includedProvider", provider_ids, "The included provider"),
+    ):
+        value = raw.get(key)
+        if value in (None, ""):
+            a[key] = None
+        elif isinstance(value, str) and value in allowed:
+            a[key] = value
+        else:
+            errors.append(f"{label} is not a platform in the model.")
+            a[key] = None
+
+    ext_addr = raw.get("extAddr")
+    if ext_addr in (None, ""):
+        a["extAddr"] = "16"
+    elif isinstance(ext_addr, (str, int)) and not isinstance(ext_addr, bool) and str(ext_addr) in _EXT_ADDR_CHOICES:
+        a["extAddr"] = str(ext_addr)
+    else:
+        errors.append("External IP addresses must be 16, 64, 256 or more.")
+        a["extAddr"] = "16"
+
+    gates = normalize({key: a[key] for key in _BOOLEAN_KEYS + ("providers",)})
+    for key, (label, minimum, gate) in _COUNT_RULES.items():
+        applies = True if gate == "always" else bool(gates[gate])
+        value = _strict_whole(raw.get(key), label, minimum if applies else 0, errors)
+        if value is not None:
+            a[key] = value
+    if raw.get("q11") is True and not a.get("extraSites"):
+        a["extraSites"] = 1
+    elif raw.get("q11") is False:
+        a["extraSites"] = 0
+
+    if errors:
+        raise CaScopeError(errors[0], errors)
+    return a
+
+
+def _raw_answers_from_record(record: Mapping[str, Any]) -> Dict[str, Any]:
+    """Lay a scope record out as flat answers, without changing any value."""
+
+    errors: List[str] = []
+
+    def section(name: str, required: bool = False) -> Mapping[str, Any]:
+        value = record.get(name)
+        if value is None and not required:
+            return {}
+        if not isinstance(value, Mapping):
+            errors.append(f"The scope record's {name} are missing or malformed.")
+            return {}
+        return value
+
+    answers = section("answers", required=True)
+    counts = section("counts")
+    cloud = section("cloud")
+    addons = section("addons")
+    version = record.get("model_version")
+    if version is not None and (not isinstance(version, str) or len(version) > 200):
+        errors.append("The scope record's model version is malformed.")
+    if errors:
+        raise CaScopeError(errors[0], errors)
+
+    raw: Dict[str, Any] = {"depth": record.get("depth"), "users": record.get("users")}
+    for key in ("q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "otherProvider"):
+        if key in answers:
+            raw[key] = answers[key]
+    raw["providers"] = answers.get("providers")
+    # A record says "yes" to Q9 by naming a provider.
+    if answers.get("q9") is not True and (answers.get("providers") or answers.get("otherProvider") is True):
+        raw["q9"] = True
+    for key in ("extAddr",) + tuple(_COUNT_RULES):
+        if key in counts:
+            raw[key] = counts[key]
+    for key in ("expressPick", "includedProvider"):
+        raw[key] = cloud.get(key)
+    for key in ("secondL1", "extraProviders", "l2", "dbEngines", "dbInstances"):
+        if key in addons:
+            raw[key] = addons[key]
+    return raw
+
+
+def adjustable_item_ids() -> List[str]:
+    """Every id an adjustment may name: a model item, or a cloud benchmark."""
+
+    return [item["id"] for item in load_model()["items"]] + [
+        f"cloud-l1-{platform}" for platform in _platform_ids()
+    ]
+
+
+def _clean_imported(value: Any) -> Optional[Dict[str, Any]]:
+    """Attribution carried by an import. Kept apart, and never called verified."""
+
+    if not isinstance(value, Mapping):
+        return None
+    by = _clean(value.get("by"), 120)
+    at = _clean(value.get("at"), 40)
+    if not by and not at:
+        return None
+    return {"by": by, "at": at, "verified": False}
+
+
+def clean_adjustments(value: Any) -> Dict[str, Dict[str, Any]]:
+    """Keep only well-formed item adjustments: a known state and a reason.
+
+    This is the lenient reading, for a preview and for a stored record.
+    ``by`` and ``at`` are read as stored: :func:`validated_scope` is what
+    decides them when a scope is saved.
+    """
+
+    cleaned: Dict[str, Dict[str, Any]] = OrderedDict()
     for item_id, entry in _mapping(value).items():
         if not isinstance(item_id, str) or not isinstance(entry, Mapping):
             continue
         state = entry.get("state")
         if state not in _ADJUSTMENT_STATES:
             continue
-        cleaned[_clean(item_id, 80)] = {
+        row: Dict[str, Any] = {
             "state": state,
-            "reason": _clean(entry.get("reason"), 500),
+            "reason": _clean(entry.get("reason"), _REASON_MAX),
             "by": _clean(entry.get("by"), 120),
             "at": _clean(entry.get("at"), 40),
         }
+        imported = _clean_imported(entry.get("imported"))
+        if imported:
+            row["imported"] = imported
+        cleaned[_clean(item_id, 80)] = row
     return cleaned
+
+
+def validate_adjustments(value: Any) -> Dict[str, Dict[str, Any]]:
+    """Check submitted adjustments exactly, or raise :class:`CaScopeError`.
+
+    Each must name an item in the model, a known state and a reason. Whether
+    an adjustment still applies to the answers is decided later, when it is
+    applied: one that does not is listed in ``resolved.dropped_adjustments``.
+    """
+
+    if value is None:
+        return OrderedDict()
+    if not isinstance(value, Mapping):
+        raise CaScopeError("The scope's adjustments are malformed.")
+    known = adjustable_item_ids()
+    if len(value) > len(known):
+        raise CaScopeError("The scope has more adjustments than the model has items.")
+    errors: List[str] = []
+    checked: Dict[str, Dict[str, Any]] = OrderedDict()
+    for item_id, entry in value.items():
+        if not isinstance(item_id, str) or item_id not in known:
+            errors.append("An adjustment names an item that is not in the model.")
+            continue
+        if not isinstance(entry, Mapping) or entry.get("state") not in _ADJUSTMENT_STATES:
+            errors.append(f"The adjustment to {item_id} must say added or removed.")
+            continue
+        reason = entry.get("reason")
+        if not isinstance(reason, str) or not _clean(reason, _REASON_MAX):
+            errors.append(f"The adjustment to {item_id} has no reason.")
+            continue
+        if len(reason) > _REASON_MAX:
+            errors.append(f"The reason for the adjustment to {item_id} is longer than {_REASON_MAX} characters.")
+            continue
+        row: Dict[str, Any] = {"state": entry["state"], "reason": _clean(reason, _REASON_MAX)}
+        imported = _clean_imported(entry.get("imported"))
+        if imported:
+            row["imported"] = imported
+        checked[item_id] = row
+    if errors:
+        raise CaScopeError(errors[0], errors)
+    return checked
+
+
+def _user_label(user: Any) -> str:
+    if user is None or not getattr(user, "is_authenticated", False):
+        return ""
+    return _clean(user.get_username(), 120)
+
+
+def _attribute_adjustments(
+    adjustments: Mapping[str, Mapping[str, Any]],
+    existing: Any,
+    user: Any,
+    now: Any,
+) -> Dict[str, Dict[str, Any]]:
+    """Say who made each adjustment and when, from the server's own knowledge.
+
+    An adjustment that is stored already, with the same state and reason,
+    keeps the attribution it has. A new or changed one is stamped with the
+    signed-in user and the server's clock. Whatever ``by`` and ``at`` the
+    browser sent is never read. Attribution an import carried is kept under
+    ``imported``, marked unverified: it records what the file claimed, and is
+    not evidence that the client agreed.
+    """
+
+    stored = clean_adjustments(_mapping(existing).get("adjustments"))
+    stamped: Dict[str, Dict[str, Any]] = OrderedDict()
+    for item_id, entry in adjustments.items():
+        before = stored.get(item_id)
+        if before and before["state"] == entry["state"] and before["reason"] == entry["reason"]:
+            stamped[item_id] = dict(before)
+            continue
+        row: Dict[str, Any] = {
+            "state": entry["state"],
+            "reason": entry["reason"],
+            "by": _user_label(user),
+            "at": now.isoformat(),
+        }
+        if entry.get("imported"):
+            row["imported"] = dict(entry["imported"])
+        stamped[item_id] = row
+    return stamped
+
+
+# Answers from an engagement package that Cyberwriter keeps, by question id,
+# with the kind of value each must hold: "bool", "int" or "text". Nothing is
+# kept that is not listed here. The list is empty until a card or a report
+# reads one: add the id with the feature that needs it.
+PACKAGE_ANSWER_SCHEMA: Dict[str, str] = {}
+_PACKAGE_TEXT_MAX = 200
+
+
+def clean_package_answers(value: Any) -> Tuple[Dict[str, Any], int]:
+    """Keep the package answers named in ``PACKAGE_ANSWER_SCHEMA``.
+
+    Returns the answers kept and the number left out.
+    """
+
+    kept: Dict[str, Any] = OrderedDict()
+    if not isinstance(value, Mapping):
+        return kept, 0
+    for question_id, kind in PACKAGE_ANSWER_SCHEMA.items():
+        if question_id not in value:
+            continue
+        answer = value[question_id]
+        if kind == "bool" and isinstance(answer, bool):
+            kept[question_id] = answer
+        elif kind == "int" and isinstance(answer, int) and not isinstance(answer, bool):
+            if 0 <= answer <= _NUMBER_CAP:
+                kept[question_id] = answer
+        elif kind == "text" and isinstance(answer, str) and len(answer) <= _PACKAGE_TEXT_MAX:
+            kept[question_id] = _clean(answer, _PACKAGE_TEXT_MAX)
+    return kept, len(value) - len(kept)
 
 
 def _apply_adjustments(
@@ -750,7 +1130,6 @@ def _option_flags(resolved: Mapping[str, Any], n: Mapping[str, Any]) -> Dict[str
     """Per-option details the cards and the report read (spec section 5.3)."""
 
     item_ids = {row["id"] for row in resolved["items"]}
-    express = resolved["depth"] != DEPTH_COMPREHENSIVE
     option_flags: Dict[str, Dict[str, Any]] = {
         "external.nexpose": {"validation": "ext-validation" in item_ids},
         "external.osint": {"depth_pass": "ext-osint-depth" in item_ids},
@@ -766,7 +1145,7 @@ def _option_flags(resolved: Mapping[str, Any], n: Mapping[str, Any]) -> Dict[str
         "internal.virt_backup": {
             "virtualization": "int-virt" in item_ids,
             "platform_review": "int-hv-review" in item_ids,
-            "backup_evidence": "self_reported" if express else "reviewed",
+            "backup_evidence": backup_evidence(item_ids),
         },
         "iam.password": {"hashes_cracked": "iam-hash" in item_ids},
         "wireless.walkthru": {
@@ -782,6 +1161,68 @@ def _option_flags(resolved: Mapping[str, Any], n: Mapping[str, Any]) -> Dict[str
     return option_flags
 
 
+BACKUP_EVIDENCE_REVIEWED = "reviewed"
+BACKUP_EVIDENCE_SELF_REPORTED = "self_reported"
+BACKUP_EVIDENCE_NOT_ASSESSED = "not_assessed"
+
+
+def backup_evidence(item_ids: Iterable[str]) -> str:
+    """How backups are evidenced, from the items in scope and not from the depth.
+
+    ``reviewed`` when the evidence review is in scope, ``self_reported`` when
+    only the questionnaire is, ``not_assessed`` when neither is.
+    """
+
+    item_ids = set(item_ids)
+    if "int-backup-ev" in item_ids:
+        return BACKUP_EVIDENCE_REVIEWED
+    if "int-backup-q" in item_ids:
+        return BACKUP_EVIDENCE_SELF_REPORTED
+    return BACKUP_EVIDENCE_NOT_ASSESSED
+
+
+NIPPER_AUDIT_VULNERABILITY = "VULNAUDIT"
+NIPPER_AUDIT_SECURITY = "SECURITYAUDIT"
+NIPPER_AUDIT_COMPLEXITY = "COMPLEXITY"
+_FIREWALL_CONFIG_ITEM = "fw-config"
+_FIREWALL_RULES_ITEM = "fw-rules"
+
+
+def firewall_audits(scope: Any) -> Optional[List[str]]:
+    """The Nipper audits a scope allows, or ``None`` when there is no scope.
+
+    The items in scope decide, so an adjustment counts: the configuration
+    review reads the vulnerability and security audits, and the rule review
+    reads the complexity audit. A scope whose answers have no client-managed
+    firewall names neither item; a firewall report uploaded anyway is read at
+    the depth's default, and the scoping difference notice reports it.
+    """
+
+    if not isinstance(scope, Mapping) or not scope:
+        return None
+    resolved = _mapping(scope.get("resolved"))
+    in_scope = set(resolved.get("item_ids") or [])
+    named = set(in_scope)
+    named.update(_mapping(resolved.get("not_performed_items")))
+    named.update(
+        item_id
+        for item_id, entry in _mapping(scope.get("adjustments")).items()
+        if isinstance(entry, Mapping) and entry.get("state") == "removed"
+    )
+    if named.intersection((_FIREWALL_CONFIG_ITEM, _FIREWALL_RULES_ITEM)):
+        config = _FIREWALL_CONFIG_ITEM in in_scope
+        rules = _FIREWALL_RULES_ITEM in in_scope
+    else:
+        config = True
+        rules = scope.get("depth") == DEPTH_COMPREHENSIVE
+    audits: List[str] = []
+    if config:
+        audits.extend([NIPPER_AUDIT_VULNERABILITY, NIPPER_AUDIT_SECURITY])
+    if rules:
+        audits.append(NIPPER_AUDIT_COMPLEXITY)
+    return audits
+
+
 def build_scope(
     answers: Optional[Mapping[str, Any]],
     adjustments: Optional[Mapping[str, Any]] = None,
@@ -789,11 +1230,12 @@ def build_scope(
     strict_adjustments: bool = False,
     extra: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Return the scope record to store on ``Project.ca_scope``.
+    """Return a scope record resolved from ``answers``.
 
-    ``answers`` are flat answers as :func:`normalize` takes them. The record
-    is rebuilt from them in full, so nothing a browser sends as ``resolved``
-    is ever trusted.
+    ``answers`` are flat answers as :func:`normalize` takes them, read
+    leniently. The record is rebuilt from them in full, so nothing a browser
+    sends as ``resolved`` is ever trusted. This draws a preview; a record that
+    is going to be saved comes from :func:`validated_scope`.
     """
 
     n = normalize(answers)
@@ -826,15 +1268,60 @@ def build_scope(
 
 
 def rebuild_scope(scope: Any) -> Optional[Dict[str, Any]]:
-    """Re-resolve a stored or submitted scope record from its answers."""
+    """Re-resolve a stored scope record from its answers, reading it leniently.
+
+    For reading only. A record that is going to be saved goes through
+    :func:`validated_scope`.
+    """
 
     if not isinstance(scope, Mapping) or not scope:
         return None
     answers, _warnings = answers_from_record(scope)
     extra = {}
-    if isinstance(scope.get("package_answers"), Mapping):
-        extra["package_answers"] = deepcopy(dict(scope["package_answers"]))
+    package_answers, _left_out = clean_package_answers(scope.get("package_answers"))
+    if package_answers:
+        extra["package_answers"] = package_answers
     return build_scope(answers, scope.get("adjustments"), extra=extra)
+
+
+def validated_scope(
+    submission: Any,
+    *,
+    user: Any = None,
+    existing: Any = None,
+    now: Any = None,
+) -> Dict[str, Any]:
+    """Return the scope record to store, or raise :class:`CaScopeError`.
+
+    Every path that saves ``Project.ca_scope`` comes through here. A
+    submission is either what the project form posts, ``{"form": flat
+    answers, "adjustments": ...}``, or a scope record. Its answers are
+    checked exactly (:func:`validate_answers`), its adjustments are checked
+    and attributed from ``user`` and the clock (``existing`` is the record
+    stored now, so an unchanged adjustment keeps its attribution), and
+    ``resolved`` is always worked out again here.
+    """
+
+    if not isinstance(submission, Mapping) or not submission:
+        raise CaScopeError("Enter the scope: the profile answers, the depth and the number of enabled users.")
+    if "form" in submission:
+        if not isinstance(submission["form"], Mapping):
+            raise CaScopeError("The scope's answers are malformed.")
+        raw = submission["form"]
+    else:
+        raw = _raw_answers_from_record(submission)
+    answers = validate_answers(raw)
+    adjustments = validate_adjustments(submission.get("adjustments"))
+    if now is None:
+        from django.utils import timezone  # pylint: disable=import-outside-toplevel
+
+        now = timezone.now()
+    adjustments = _attribute_adjustments(adjustments, existing, user, now)
+    extra = {}
+    package_answers, _left_out = clean_package_answers(submission.get("package_answers"))
+    if package_answers:
+        extra["package_answers"] = package_answers
+    return build_scope(answers, adjustments, extra=extra)
 
 
 def scoping_from_scope(scope: Any) -> Dict[str, Dict[str, bool]]:
@@ -890,6 +1377,19 @@ def scoping_differences(scope: Any, scoping: Any) -> List[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def loads_untrusted(raw: bytes, message: str, *, encoding: str = "utf-8") -> Any:
+    """Parse JSON that someone sent, or raise :class:`CaScopeError` with ``message``.
+
+    ``RecursionError`` is what very deeply nested JSON raises, and
+    ``ValueError`` covers malformed JSON and a number too long to convert.
+    """
+
+    try:
+        return json.loads(raw.decode(encoding))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise CaScopeError(message) from exc
+
+
 def parse_scoping_file(obj: Any) -> Dict[str, Any]:
     """Read a scoping file (``CA_ScopingForm_Spec.md`` section 8.9)."""
 
@@ -929,13 +1429,34 @@ def parse_engagement_package(obj: Any) -> Dict[str, Any]:
     answers, warnings = answers_from_record(record)
     package_answers = None
     if isinstance(nested, Mapping) and isinstance(obj.get("answers"), Mapping):
-        package_answers = dict(obj["answers"])
+        package_answers, left_out = clean_package_answers(obj["answers"])
+        if left_out:
+            warnings.append(
+                f"{left_out} client answer{_plural(left_out)} in the package "
+                f"{'were' if left_out > 1 else 'was'} not kept: Cyberwriter reads only the scope from a package."
+            )
+    # Who made an adjustment, and when, is the package's claim. It is kept
+    # apart from the local record, which the save writes itself.
+    known = adjustable_item_ids()
+    adjustments: Dict[str, Dict[str, Any]] = OrderedDict()
+    for item_id, entry in clean_adjustments(record.get("adjustments")).items():
+        if item_id not in known or not entry["reason"]:
+            warnings.append(
+                f"The adjustment to {_clean(item_id, 80)} was not read: "
+                "it has no reason, or names no model item."
+            )
+            continue
+        row: Dict[str, Any] = {"state": entry["state"], "reason": entry["reason"]}
+        imported = _clean_imported({"by": entry["by"], "at": entry["at"]})
+        if imported:
+            row["imported"] = imported
+        adjustments[item_id] = row
     return {
         "kind": "engagement_package",
         "answers": answers,
-        "adjustments": clean_adjustments(record.get("adjustments")),
+        "adjustments": adjustments,
         "warnings": warnings,
-        "package_answers": package_answers,
+        "package_answers": package_answers or None,
         "organization": "",
     }
 
@@ -945,10 +1466,7 @@ def parse_upload(raw: bytes) -> Dict[str, Any]:
 
     if len(raw) > CA_PACKAGE_MAX_BYTES:
         raise CaScopeError("The file is too large to be a scoping file or an engagement package.")
-    try:
-        obj = json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise CaScopeError("The file is not JSON.") from exc
+    obj = loads_untrusted(raw, "The file is not JSON.", encoding="utf-8-sig")
     if isinstance(obj, Mapping) and "schema" in obj:
         if len(raw) > CA_SCOPING_FILE_MAX_BYTES:
             raise CaScopeError("The scoping file is larger than 200 KB.")

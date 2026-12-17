@@ -4,7 +4,7 @@
 import datetime
 import logging
 from datetime import date
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 # Django Imports
 from django.core.files.storage import default_storage
@@ -266,48 +266,85 @@ def process_scan_processing_upload(
     upload_field: str,
     storage_path: str,
     original_filename: str,
+    job_id: str = "",
+    admission_keys: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Parse a Scan Processing upload parked on the shared media volume.
 
     The ephemeral counterpart of ``process_project_data_upload``: there is no
     project row, so the result goes into the cache under ``token`` (see
     ``rolodex/scan_processing.py``) and the parked upload is deleted here no
-    matter what happens. Always ends by notifying ``username`` over WebSockets
-    with ``event="scan_processing_complete"`` so the page can refresh.
+    matter what happens. Ends by notifying ``username`` over WebSockets with
+    ``event="scan_processing_complete"`` so the page can refresh.
+
+    ``job_id`` is the generation the upload view assigned. A job that is no
+    longer the slot's current generation (the workspace was cleared, the slot
+    removed, a newer upload took over, or it waited in the queue too long)
+    publishes nothing, records no error, and sends no notification; it only
+    cleans up after itself.
     """
 
     metadata = _SCAN_PROCESSING_FIELD_METADATA.get(upload_field, {})
     label = metadata.get("label") or upload_field.replace("_", " ").title()
     file_type = metadata.get("file_type", "file")
     slot = scan_processing.UPLOAD_FIELD_SLOTS.get(upload_field, scan_processing.SLOT_NEXPOSE)
+    processor = (
+        scan_processing.process_burp_upload
+        if upload_field == scan_processing.UPLOAD_FIELD_BURP
+        else scan_processing.process_nexpose_upload
+    )
 
     status = "error"
     total_findings = 0
     error_message = ""
     try:
-        with default_storage.open(storage_path, "rb") as handle:
-            payload, xlsx_bytes = scan_processing.process_nexpose_upload(handle)
-        payload["file_name"] = original_filename
-        payload["processed_at"] = timezone.now().isoformat()
-        if not scan_processing.write_result(token, slot, payload, xlsx_bytes):
-            raise RuntimeError("Scan Processing results could not be stored in the cache")
-        total_findings = payload.get("total_findings") or 0
-        status = "success" if total_findings else "warning"
+        if not scan_processing.job_may_start(token, slot, job_id):
+            status = "discarded"
+        else:
+            with default_storage.open(storage_path, "rb") as handle:
+                # Stream the whole document through the hardened parser first, so a
+                # malformed file is refused before it is loaded as a tree.
+                scan_processing.validate_scan_xml(handle, upload_field, full=True)
+                payload, xlsx_bytes = processor(handle)
+            payload["file_name"] = original_filename
+            payload["processed_at"] = timezone.now().isoformat()
+            outcome = scan_processing.publish_result(token, slot, job_id, payload, xlsx_bytes)
+            if outcome == scan_processing.PUBLISH_STALE:
+                status = "discarded"
+            elif outcome != scan_processing.PUBLISHED:
+                raise RuntimeError("Scan Processing results could not be stored in the cache")
+            else:
+                total_findings = payload.get("total_findings") or 0
+                status = "success" if total_findings else "warning"
+    except scan_processing.InvalidScanXML as exc:
+        logger.warning(
+            "Rejected Scan Processing upload %s (field=%s): %s", original_filename, upload_field, exc
+        )
+        error_message = f"{original_filename} could not be processed. {exc}"
     except Exception:
         logger.exception(
-            "Failed to process Scan Processing upload %s (token=%s, field=%s)",
+            "Failed to process Scan Processing upload %s (field=%s)",
             original_filename,
-            token,
             upload_field,
         )
         error_message = (
             f"Something went wrong while processing {original_filename}. "
             "Check the server logs for details."
         )
-        scan_processing.set_last_error(token, slot, error_message)
     finally:
         scan_processing.delete_temp_upload(storage_path)
-        scan_processing.clear_processing(token, slot)
+        if status == "error" and not scan_processing.publish_error(
+            token, slot, job_id, error_message
+        ):
+            status = "discarded"
+        scan_processing.release_slot(token, slot, job_id)
+        scan_processing.release_admission(admission_keys, job_id)
+
+    if status == "discarded":
+        logger.info(
+            "Discarded stale Scan Processing job for %s (field=%s)", original_filename, upload_field
+        )
+        return {"status": status, "total_findings": 0}
 
     if status == "success":
         title = f"{label} Processed"

@@ -116,6 +116,7 @@ from ghostwriter.shepherd.external.bloodhound.client import APIClient as BhAPICl
 
 from ghostwriter.rolodex import ca_scope as ca_scope_rules
 from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, IP_ARTIFACT_ORDER
+from ghostwriter.rolodex.matrix_text import neutralize_csv_cell
 from ghostwriter.rolodex.ad_attack_paths_scoring import count_laps_not_covered
 from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported for callers/tests
     AI_REVIEW_SECTIONS,
@@ -7237,7 +7238,9 @@ def render_nexpose_missing_csv(entries: Iterable[Any]) -> str:
     for row in entries:
         if not isinstance(row, dict):
             continue
-        writer.writerow({column: row.get(column, "") for column in NEXPOSE_MISSING_CSV_COLUMNS})
+        writer.writerow(
+            {column: neutralize_csv_cell(row.get(column, "")) for column in NEXPOSE_MISSING_CSV_COLUMNS}
+        )
     return buffer.getvalue()
 
 
@@ -7249,7 +7252,9 @@ def render_web_issue_missing_csv(entries: Iterable[Any]) -> str:
     for row in entries:
         if not isinstance(row, dict):
             continue
-        writer.writerow({column: row.get(column, "") for column in WEB_ISSUE_MISSING_CSV_COLUMNS})
+        writer.writerow(
+            {column: neutralize_csv_cell(row.get(column, "")) for column in WEB_ISSUE_MISSING_CSV_COLUMNS}
+        )
     return buffer.getvalue()
 
 
@@ -8012,6 +8017,12 @@ class ProjectCreate(RoleBasedAccessControlMixin, CreateView):
         self.assignments.extra = 1
         return super().get(request, *args, **kwargs)
 
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        # Who is saving: an adjustment to the scope is attributed to them.
+        kwargs["user"] = self.request.user
+        return kwargs
+
     def post(self, request, *args, **kwargs):
         self.object = None
         form = self.get_form()
@@ -8107,6 +8118,12 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
             self.assignments.extra = 1
         return super().get(request, *args, **kwargs)
 
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        # Who is saving: an adjustment to the scope is attributed to them.
+        kwargs["user"] = self.request.user
+        return kwargs
+
     def post(self, request, *args, **kwargs):
         self.object = self.get_object()
         form = self.get_form()
@@ -8121,6 +8138,12 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
                 # Save the parent form – will rollback if a child fails validation
                 obj = form.save(commit=False)
                 obj.save()
+                # A change of scope can change which firewall audits are in
+                # scope. The results are read again from the uploaded report
+                # in this same transaction, so the scope and what was derived
+                # under it are saved together or not at all.
+                if obj.refresh_stale_firewall_artifacts():
+                    logger.info("Rebuilt firewall results for project %s after a scope change", obj.pk)
                 try:
                     self.assignments.save()
                     form.save_m2m()

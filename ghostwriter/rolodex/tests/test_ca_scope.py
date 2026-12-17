@@ -4,6 +4,8 @@
 import json
 from pathlib import Path
 
+from unittest import mock
+
 # Django Imports
 from django.test import SimpleTestCase
 
@@ -169,10 +171,12 @@ class BuildScopeTests(SimpleTestCase):
         self.assertIsNone(ca_scope.rebuild_scope({}))
         self.assertIsNone(ca_scope.rebuild_scope("express"))
 
-    def test_package_answers_are_kept(self):
+    def test_only_listed_package_answers_are_kept(self):
         scope = ca_scope.build_scope(preset_answers("Hybrid"), extra={"package_answers": {"WLS-01": "HQ"}})
-        self.assertEqual(scope["package_answers"], {"WLS-01": "HQ"})
-        self.assertEqual(ca_scope.rebuild_scope(scope)["package_answers"], {"WLS-01": "HQ"})
+        # Nothing is listed today, so a stored answer is dropped when the record is read again.
+        self.assertNotIn("package_answers", ca_scope.rebuild_scope(scope))
+        with mock.patch.dict(ca_scope.PACKAGE_ANSWER_SCHEMA, {"WLS-01": "text"}):
+            self.assertEqual(ca_scope.rebuild_scope(scope)["package_answers"], {"WLS-01": "HQ"})
 
 
 class AdjustmentTests(SimpleTestCase):
@@ -405,14 +409,14 @@ class ScopingFileParserTests(SimpleTestCase):
         self.assertFalse(answers["q2"])
         self.assertTrue(answers["q6"])
         self.assertEqual(sorted(key for key, on in answers["providers"].items() if on), ["aws", "azure"])
-        self.assertEqual(answers["depth"], "express")
+        # Neither the depth nor the user count is assumed.
+        self.assertIsNone(answers["depth"])
+        self.assertIsNone(answers["users"])
         self.assertEqual(answers["facilities"], 1)
         self.assertEqual(answers["extAddr"], "16")
         self.assertEqual(answers["firewalls"], 1000000)
         self.assertEqual(answers["dbEngines"], 1000000)
-        self.assertGreaterEqual(answers["users"], 1)
-        self.assertLessEqual(answers["users"], 1000000)
-        self.assertTrue(warnings)
+        self.assertEqual(len(warnings), 2)
         # And it still resolves.
         ca_scope.build_scope(answers)
 
@@ -442,11 +446,20 @@ class EngagementPackageParserTests(SimpleTestCase):
         self.assertEqual(scope["depth"], "comprehensive")
         self.assertNotIn("int-iot", scope["resolved"]["item_ids"])
 
-    def test_scope_under_a_scope_key_keeps_the_client_answers(self):
-        package = {"scope": self.record(), "answers": {"WLS-01": "Headquarters"}, "secrets": {"x": "y"}}
+    def test_scope_under_a_scope_key_keeps_only_listed_client_answers(self):
+        package = {
+            "scope": self.record(),
+            "answers": {"WLS-01": "Headquarters", "NET-09": {"nested": "x"}},
+            "secrets": {"x": "y"},
+        }
         parsed = ca_scope.parse_engagement_package(package)
-        self.assertEqual(parsed["package_answers"], {"WLS-01": "Headquarters"})
+        self.assertIsNone(parsed["package_answers"])
+        self.assertTrue([w for w in parsed["warnings"] if "2 client answers" in w])
         self.assertNotIn("secrets", parsed)
+        with mock.patch.dict(ca_scope.PACKAGE_ANSWER_SCHEMA, {"WLS-01": "text", "NET-09": "text"}):
+            parsed = ca_scope.parse_engagement_package(package)
+        # Listed and the right kind is kept; listed and the wrong kind is not.
+        self.assertEqual(parsed["package_answers"], {"WLS-01": "Headquarters"})
 
     def test_package_without_a_scope_is_rejected(self):
         for bad in ({}, {"answers": {}}, {"depth": "express"}, [], "text"):

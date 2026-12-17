@@ -53,8 +53,9 @@ CA_CONTEXT_KEYS = (
 
 CIS_LEVEL_ONE = "Level 1"
 CIS_LEVEL_ONE_AND_TWO = "Levels 1 and 2"
-BACKUP_SELF_REPORTED = "self_reported"
-BACKUP_REVIEWED = "reviewed"
+BACKUP_SELF_REPORTED = ca_scope_rules.BACKUP_EVIDENCE_SELF_REPORTED
+BACKUP_REVIEWED = ca_scope_rules.BACKUP_EVIDENCE_REVIEWED
+BACKUP_NOT_ASSESSED = ca_scope_rules.BACKUP_EVIDENCE_NOT_ASSESSED
 
 
 def empty_internal_coverage() -> Dict[str, Any]:
@@ -164,6 +165,8 @@ def build_ca_report_context(project) -> Dict[str, Any]:
             coverage["selection"] = str(nexpose_flags.get("selection") or "")
     context[KEY_INTERNAL_COVERAGE] = coverage
 
-    context[KEY_BACKUP_EVIDENCE] = BACKUP_SELF_REPORTED if is_express else BACKUP_REVIEWED
+    # From the items in scope, not the depth: an adjustment can add the
+    # evidence review to an Express or take it out of a Comprehensive.
+    context[KEY_BACKUP_EVIDENCE] = ca_scope_rules.backup_evidence(_text_list(resolved.get("item_ids")))
     context[KEY_EXPRESS_FINDINGS] = build_express_findings(project)
     return context

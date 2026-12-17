@@ -121,6 +121,7 @@ LINTER_CONTEXT = {
                 "firewall": [],
                 "cloud": [],
             },
+            "unclassified": 0,
         },
         "timezone": "America/Los_Angeles",
         "description": "<p>This is an assessment for Kabletown but targets NBC assets. The goal is to answer specific questions prior to Kabletown absorbing NBC.</p>",

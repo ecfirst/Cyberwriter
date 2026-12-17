@@ -1331,7 +1331,8 @@ class ProjectForm(forms.ModelForm):
             "description": JinjaRichTextField,
         }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, user=None, **kwargs):
+        self.user = user
         super().__init__(*args, **kwargs)
         general_config = GeneralConfiguration.get_solo()
         # A retired type stays on the projects that have it, and cannot be
@@ -1341,6 +1342,12 @@ class ProjectForm(forms.ModelForm):
             Q(is_active=True) | Q(pk=current_type_id)
         )
         self.ca_project_type_name = ca_scope_rules.CA_PROJECT_TYPE_NAME
+        # The scope arrives as text and is parsed in ``clean_ca_scope``, where
+        # its size and shape are checked before anything reads it. The panel
+        # script fills the field from the inputs; it never starts with the
+        # stored record.
+        self.fields["ca_scope"] = forms.CharField(required=False, widget=forms.HiddenInput())
+        self.initial["ca_scope"] = ""
         self.ca_scope_initial = self._build_ca_scope_initial()
         for field in self.fields:
             self.fields[field].widget.attrs["autocomplete"] = "off"
@@ -1527,59 +1534,94 @@ class ProjectForm(forms.ModelForm):
         """Return what the scope panel needs to draw itself."""
 
         scope = getattr(self.instance, "ca_scope", None)
-        if self.is_bound:
-            bound_value = self.data.get(self.add_prefix("ca_scope")) or self.data.get("ca_scope")
-            if bound_value:
-                try:
-                    scope = json.loads(bound_value)
-                except (TypeError, ValueError):
-                    pass
         payload = {
             "answers": None,
             "adjustments": {},
-            "package_answers": None,
             "providers": ca_scope_rules.load_model()["providers"],
             "presets": ca_scope_rules.CA_PRESETS,
         }
         if isinstance(scope, dict) and scope:
             payload["answers"] = ca_scope_rules.answers_from_record(scope)[0]
             payload["adjustments"] = ca_scope_rules.clean_adjustments(scope.get("adjustments"))
-            if isinstance(scope.get("package_answers"), dict):
-                payload["package_answers"] = scope["package_answers"]
+        if self.is_bound:
+            # A form that failed validation is drawn again with what was
+            # typed, including an answer that was left blank.
+            submitted = self._parse_ca_scope_text(
+                self.data.get(self.add_prefix("ca_scope")) or self.data.get("ca_scope")
+            )
+            if isinstance(submitted, dict) and isinstance(submitted.get("form"), dict):
+                payload["answers"] = {
+                    key: value
+                    for key, value in submitted["form"].items()
+                    if key in ca_scope_rules.ANSWER_KEYS
+                    and (value is None or isinstance(value, (bool, int, str, dict)))
+                }
+                payload["adjustments"] = ca_scope_rules.clean_adjustments(submitted.get("adjustments"))
+            elif isinstance(submitted, dict) and submitted:
+                payload["answers"] = ca_scope_rules.answers_from_record(submitted)[0]
+                payload["adjustments"] = ca_scope_rules.clean_adjustments(submitted.get("adjustments"))
         return payload
 
+    @staticmethod
+    def _parse_ca_scope_text(value):
+        """Return the submitted scope as an object, or ``None`` when it is not one."""
+
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if len(value.encode("utf-8", "ignore")) > ca_scope_rules.CA_FORM_FIELD_MAX_BYTES:
+            return None
+        try:
+            parsed = ca_scope_rules.loads_untrusted(value.encode("utf-8", "ignore"), "")
+        except ca_scope_rules.CaScopeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
     def clean_ca_scope(self):
+        """Read what was submitted. ``clean`` checks it, once the project type is known."""
+
         scope_value = self.cleaned_data.get("ca_scope")
         if isinstance(scope_value, str):
-            try:
-                scope_value = json.loads(scope_value) if scope_value.strip() else None
-            except (TypeError, ValueError) as exc:
-                raise ValidationError(
-                    _("Unable to parse the provided scope."),
-                    code="invalid",
-                ) from exc
-        if not isinstance(scope_value, dict) or not scope_value:
+            if not scope_value.strip():
+                return None
+            if len(scope_value.encode("utf-8", "ignore")) > ca_scope_rules.CA_FORM_FIELD_MAX_BYTES:
+                raise ValidationError(_("The provided scope is too large."), code="invalid")
+            scope_value = self._parse_ca_scope_text(scope_value)
+            if scope_value is None:
+                raise ValidationError(_("Unable to parse the provided scope."), code="invalid")
+        if scope_value in (None, "", {}):
             return None
-        # Resolve again from the answers: nothing the browser sent as the
-        # resolved result is kept.
-        return ca_scope_rules.rebuild_scope(scope_value)
+        if not isinstance(scope_value, dict):
+            raise ValidationError(_("Unable to parse the provided scope."), code="invalid")
+        return scope_value
 
     def clean(self):
         cleaned_data = super().clean()
         project_type = cleaned_data.get("project_type")
         type_name = (getattr(project_type, "project_type", "") or "").strip()
-        if type_name == ca_scope_rules.CA_PROJECT_TYPE_NAME:
-            if not cleaned_data.get("ca_scope") and "ca_scope" not in self.errors:
-                self.add_error(
-                    "ca_scope",
-                    ValidationError(
-                        _("Enter the scope: the profile answers, the depth and the number of enabled users."),
-                        code="required",
-                    ),
-                )
-        elif "ca_scope" in cleaned_data:
-            # Only a Cybersecurity Assessment carries a scope record.
+        if type_name != ca_scope_rules.CA_PROJECT_TYPE_NAME:
+            if "ca_scope" in cleaned_data:
+                # Only a Cybersecurity Assessment carries a scope record.
+                cleaned_data["ca_scope"] = None
+            return cleaned_data
+        if "ca_scope" in self.errors:
+            return cleaned_data
+        # The one place a submitted scope is accepted: the answers are checked
+        # exactly, ``resolved`` is worked out here and never read from the
+        # browser, and an adjustment is attributed to the signed-in user.
+        try:
+            scope = ca_scope_rules.validated_scope(
+                cleaned_data.get("ca_scope"),
+                user=self.user,
+                existing=getattr(self.instance, "ca_scope", None),
+            )
+        except ca_scope_rules.CaScopeError as exc:
+            for message in exc.messages:
+                self.add_error("ca_scope", ValidationError(message, code="invalid"))
             cleaned_data["ca_scope"] = None
+            return cleaned_data
+        cleaned_data["ca_scope"] = scope
+        # ``Project.clean`` runs next and need not check the record again.
+        self.instance._ca_scope_validated = scope
         return cleaned_data
 
     def clean_end_date(self):

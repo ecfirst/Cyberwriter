@@ -4,9 +4,13 @@
  * The panel holds the answers; the rules are on the server. Every change posts
  * the answers to the preview view (ghostwriter/rolodex/views_ca_scope.py) and
  * draws what comes back: the engagement name, the band, what is in scope, the
- * Not Performed list and the scoping options the scope resolves to. The scope
- * record goes into the hidden ca_scope field, and the server resolves it again
- * when the project is saved.
+ * Not Performed list and the scoping options the scope resolves to.
+ *
+ * What is saved never waits for the preview. The hidden ca_scope field holds
+ * the answers as they stand in the inputs, written on every change and again
+ * as the form is submitted, and the server checks and resolves them itself.
+ * A preview or an import that comes back after something newer has happened
+ * is dropped.
  */
 (function () {
   'use strict';
@@ -25,13 +29,12 @@
   var providers = initial.providers || [];
   var presets = initial.presets || {};
   var adjustments = initial.adjustments || {};
-  var packageAnswers = initial.package_answers || null;
   var lastScope = null;
   var requestNumber = 0;
   var timer = null;
 
   var DEFAULTS = {
-    depth: 'express', users: '', extDomains: 1, extAddr: '16', footholds: 1, cisSystems: 8, servers: 0,
+    depth: '', users: '', extDomains: 1, extAddr: '16', footholds: 1, cisSystems: 8, servers: 0,
     facilities: 1, adDomains: 1, hvPlatforms: 1, wifiSites: 1, firewalls: 1, iotAddresses: 8, extraSites: 1,
     dbEngines: 0, dbInstances: 0
   };
@@ -98,9 +101,15 @@
         input.checked = !!value;
       } else if (input.tagName === 'SELECT') {
         input.dataset.wanted = value === null || value === undefined ? '' : String(value);
-        if (value !== null && value !== undefined) { input.value = String(value); }
+        if (value !== null && value !== undefined) {
+          input.value = String(value);
+        } else if (DEFAULTS[key] !== undefined) {
+          /* No answer: back to the default, which for the depth is "not chosen". */
+          input.value = DEFAULTS[key];
+        }
       } else {
-        input.value = (value === null || value === undefined || value === 0 && DEFAULTS[key]) ? (DEFAULTS[key] !== undefined ? DEFAULTS[key] : '') : value;
+        /* Only a missing answer takes the default: a count of 0 is an answer. */
+        input.value = (value === null || value === undefined) ? (DEFAULTS[key] !== undefined ? DEFAULTS[key] : '') : value;
       }
     });
     var q11 = panel.querySelector('[data-ca="q11"]');
@@ -111,6 +120,28 @@
     });
     panel.dataset.wantedExtra = JSON.stringify(answers.extraProviders || {});
     panel.dataset.wantedL2 = JSON.stringify(answers.l2 || {});
+    syncField();
+  }
+
+  /* ---- what the form submits ---- */
+
+  function submittedAdjustments() {
+    /* Who made an adjustment, and when, is written by the server. */
+    var out = {};
+    Object.keys(adjustments || {}).forEach(function (id) {
+      var entry = adjustments[id] || {};
+      out[id] = { state: entry.state, reason: entry.reason };
+      if (entry.imported) { out[id].imported = entry.imported; }
+    });
+    return out;
+  }
+
+  function syncField() {
+    if (!form.isCaProjectType()) {
+      field.value = '';
+      return;
+    }
+    field.value = JSON.stringify({ form: readAnswers(), adjustments: submittedAdjustments() });
   }
 
   /* ---- controls that depend on the answers ---- */
@@ -297,8 +328,9 @@
     }
   }
 
-  function showMessages(messages, className) {
-    var target = document.getElementById('ca-scope-messages');
+  function showMessages(messages, className, targetId) {
+    var target = document.getElementById(targetId || 'ca-scope-messages');
+    if (!target) { return; }
     target.textContent = '';
     (messages || []).forEach(function (text) {
       target.appendChild(el('div', 'alert ' + (className || 'alert-info') + ' py-1 mb-2', text));
@@ -309,8 +341,10 @@
 
   function useScope(data, applyOptions) {
     lastScope = data.scope;
-    field.value = JSON.stringify(data.scope);
     applyGates(data.gates, data.scope);
+    /* The add-on boxes are drawn again by the gates, so the field is too. */
+    syncField();
+    showMessages(data.errors || [], 'alert-warning', 'ca-scope-errors');
     renderResult(data.scope);
     if (applyOptions) {
       form.applyScopingState(data.scope.resolved.scoping);
@@ -318,9 +352,10 @@
     renderDifferences(data.scope);
   }
 
-  function preview(applyOptions) {
+  function preview(applyOptions, onDone) {
     var number = ++requestNumber;
-    var body = { answers: readAnswers(), adjustments: adjustments, package_answers: packageAnswers };
+    var body = { answers: readAnswers(), adjustments: submittedAdjustments() };
+    syncField();
     fetch(previewUrl, {
       method: 'POST',
       credentials: 'same-origin',
@@ -336,7 +371,11 @@
       }
       useScope(data, applyOptions);
       /* A control that was rebuilt (a newly offered add-on) may now hold a wanted value. */
-      if (JSON.stringify(readAnswers()) !== JSON.stringify(body.answers)) { preview(applyOptions); }
+      if (JSON.stringify(readAnswers()) !== JSON.stringify(body.answers)) {
+        preview(applyOptions, onDone);
+        return;
+      }
+      if (onDone) { onDone(); }
     }).catch(function () {
       if (number === requestNumber) {
         showMessages(['The scope could not be resolved. Check the connection and try again.'], 'alert-danger');
@@ -350,6 +389,10 @@
   }
 
   function importFile(file) {
+    /* An import counts as a request: anything newer, a change to an input
+       included, makes its answer out of date. */
+    var number = ++requestNumber;
+    window.clearTimeout(timer);
     var data = new FormData();
     data.append('file', file);
     fetch(importUrl, {
@@ -360,18 +403,22 @@
     }).then(function (response) {
       return response.json();
     }).then(function (result) {
+      if (number !== requestNumber || !form.isCaProjectType()) { return; }
       if (result.result !== 'success') {
-        showMessages([result.message || 'The file could not be read.'], 'alert-danger');
+        showMessages([(result.message || 'The file could not be read.') + ' Nothing was loaded: the answers below are unchanged.'], 'alert-danger');
         return;
       }
       adjustments = result.scope.adjustments || {};
-      packageAnswers = result.scope.package_answers || null;
       writeAnswers(result.answers);
       var loaded = result.kind === 'engagement_package' ? 'Engagement package loaded.' : 'Scoping file loaded' + (result.organization ? ' for ' + result.organization : '') + '.';
-      showMessages([loaded].concat(result.warnings || []), (result.warnings || []).length ? 'alert-warning' : 'alert-success');
-      preview(true);
+      showMessages(['Reading the file...'], 'alert-info');
+      /* Said to be loaded only once the scope it gives has been resolved. */
+      preview(true, function () {
+        showMessages([loaded].concat(result.warnings || []), (result.warnings || []).length ? 'alert-warning' : 'alert-success');
+      });
     }).catch(function () {
-      showMessages(['The file could not be read.'], 'alert-danger');
+      if (number !== requestNumber) { return; }
+      showMessages(['The file could not be read. Nothing was loaded: the answers below are unchanged.'], 'alert-danger');
     });
   }
 
@@ -380,6 +427,9 @@
   function show(isCa) {
     panel.classList.toggle('d-none', !isCa);
     if (!isCa) {
+      /* Leaving the type: whatever is still on its way back is out of date. */
+      requestNumber += 1;
+      window.clearTimeout(timer);
       field.value = '';
       return;
     }
@@ -394,12 +444,20 @@
     }
     if (event.target.matches('[data-ca], [data-ca-map]')) {
       if (event.target.tagName === 'SELECT') { event.target.dataset.wanted = event.target.value; }
+      syncField();
       schedule(true);
     }
   });
   panel.addEventListener('input', function (event) {
-    if (event.target.matches('input[type="number"][data-ca]')) { schedule(true); }
+    if (event.target.matches('input[type="number"][data-ca]')) {
+      syncField();
+      schedule(true);
+    }
   });
+  if (field.form) {
+    /* Last thing before the form goes: the answers exactly as they stand. */
+    field.form.addEventListener('submit', syncField, true);
+  }
   inputs('.ca-scope-preset').forEach(function (button) {
     button.addEventListener('click', function () {
       var preset = presets[button.dataset.preset];

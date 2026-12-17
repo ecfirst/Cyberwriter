@@ -727,6 +727,10 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             "bloodhound_api_key_id",
             "bloodhound_api_key_token",
             "bloodhound_results",
+            # The raw scope record stays out of every export: it holds the
+            # answers as submitted and who adjusted the scope. A report reads
+            # the values ``build_ca_report_context`` derives from it instead.
+            "ca_scope",
         ]
 
     def get_name(self, obj):

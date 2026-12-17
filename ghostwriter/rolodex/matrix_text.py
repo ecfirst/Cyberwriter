@@ -79,3 +79,52 @@ def normalize_matrix_text(value):
     text = re.sub(r"\n{3,}", "\n\n", text)
 
     return text.strip()
+
+
+# ---------------------------------------------------------------------------
+# Spreadsheet-safe CSV cells (CW-12)
+# ---------------------------------------------------------------------------
+
+# A spreadsheet application treats a cell that starts with one of these as a
+# formula (or, for tab/CR, hands the rest of the cell to the formula parser).
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
+_CSV_LITERAL_PREFIX = "'"
+
+
+def _is_formula_like(text: str) -> bool:
+    if not text:
+        return False
+    if text[0] in ("\t", "\r"):
+        return True
+    # Spreadsheet applications skip leading whitespace and control characters
+    # before deciding whether a cell is a formula.
+    index = 0
+    while index < len(text) and (text[index].isspace() or ord(text[index]) < 0x20 or ord(text[index]) == 0x7F):
+        index += 1
+    return text[index : index + 1] in _CSV_FORMULA_PREFIXES
+
+
+def neutralize_csv_cell(value):
+    """Return ``value`` made safe to open in a spreadsheet application.
+
+    Text that a spreadsheet would evaluate as a formula gets a leading
+    apostrophe, which spreadsheet applications read as "literal text".
+    Non-string values (real numbers) are returned unchanged.
+    :func:`strip_csv_neutralization` reverses this on matrix CSV import.
+    """
+
+    if isinstance(value, str) and _is_formula_like(value):
+        return _CSV_LITERAL_PREFIX + value
+    return value
+
+
+def strip_csv_neutralization(value):
+    """Undo :func:`neutralize_csv_cell` for a cell read back from a CSV file.
+
+    Only an apostrophe that sits directly in front of formula-looking text is
+    removed, so ordinary text that starts with an apostrophe is left alone.
+    """
+
+    if isinstance(value, str) and value.startswith(_CSV_LITERAL_PREFIX) and _is_formula_like(value[1:]):
+        return value[1:]
+    return value

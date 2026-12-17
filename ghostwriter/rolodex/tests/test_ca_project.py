@@ -272,7 +272,9 @@ class CaScopeViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["kind"], "engagement_package")
-        self.assertEqual(data["scope"]["package_answers"], {"WLS-01": "Headquarters"})
+        # The client's answers are not echoed back or kept.
+        self.assertNotIn("package_answers", data["scope"])
+        self.assertNotIn("Headquarters", response.content.decode())
 
 
 class ProjectDetailCaTests(TestCase):
@@ -316,7 +318,7 @@ class CaReportContextTests(TestCase):
         self.assertEqual(sorted(context), sorted(CA_CONTEXT_KEYS))
         self.assertEqual(context, empty_ca_report_context())
         self.assertFalse(context["ca_is_express"])
-        self.assertEqual(context["express_findings"], {"top": [], "by_area": {}})
+        self.assertEqual(context["express_findings"], {"top": [], "by_area": {}, "unclassified": 0})
 
     def test_express(self):
         project = ProjectFactory()
@@ -337,7 +339,7 @@ class CaReportContextTests(TestCase):
         self.assertEqual(context["internal_coverage"]["selection"], "sample")
         self.assertIsNone(context["internal_coverage"]["hosts_scanned"])
         self.assertEqual(context["cis_levels"], [{"platform": "m365", "benchmark": "Microsoft 365", "level": "Level 1"}])
-        self.assertEqual(sorted(context["express_findings"]), ["by_area", "top"])
+        self.assertEqual(sorted(context["express_findings"]), ["by_area", "top", "unclassified"])
         self.assertIn("external", context["express_findings"]["by_area"])
 
     def test_comprehensive(self):
@@ -358,7 +360,7 @@ class CaReportContextTests(TestCase):
         self.assertEqual(context["not_performed"], [])
         self.assertEqual(context["backup_evidence"], "reviewed")
         self.assertEqual(context["internal_coverage"]["selection"], "full")
-        self.assertEqual(context["express_findings"], {"top": [], "by_area": {}})
+        self.assertEqual(context["express_findings"], {"top": [], "by_area": {}, "unclassified": 0})
         self.assertEqual(len(context["excluded_by_agreement"]), 1)
         self.assertEqual(sorted(context["excluded_by_agreement"][0]), ["item", "reason"])
         self.assertEqual(context["excluded_by_agreement"][0]["reason"], "Clinical network freeze")

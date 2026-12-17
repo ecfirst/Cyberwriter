@@ -2,11 +2,32 @@
 
 from import_export import resources
 
-from ghostwriter.rolodex.matrix_text import normalize_matrix_text
+from ghostwriter.rolodex.matrix_text import (
+    neutralize_csv_cell,
+    normalize_matrix_text,
+    strip_csv_neutralization,
+)
 from ghostwriter.rolodex.models import VulnerabilityMatrixEntry, WebIssueMatrixEntry
 
 
-class VulnerabilityMatrixEntryResource(resources.ModelResource):
+class SpreadsheetSafeTextMixin:
+    """Keep matrix text spreadsheet-safe on export and restore it on import.
+
+    Exported text that a spreadsheet would run as a formula gets a leading
+    apostrophe (see ``neutralize_csv_cell``). The same apostrophe is removed on
+    import, so both a matrix export and a "Download Missing" CSV round-trip.
+    """
+
+    def export_field(self, field, instance, **kwargs):
+        return neutralize_csv_cell(super().export_field(field, instance, **kwargs))
+
+    def before_import_row(self, row, **kwargs):
+        for key in list(row.keys()):
+            row[key] = strip_csv_neutralization(row[key])
+        super().before_import_row(row, **kwargs)
+
+
+class VulnerabilityMatrixEntryResource(SpreadsheetSafeTextMixin, resources.ModelResource):
     """Import/export configuration for :model:`rolodex.VulnerabilityMatrixEntry`."""
 
     class Meta:
@@ -24,6 +45,7 @@ class VulnerabilityMatrixEntryResource(resources.ModelResource):
         export_order = fields
 
     def before_import_row(self, row, **kwargs):
+        super().before_import_row(row, **kwargs)
         # Defensive normalization: a CSV exported from a database with
         # already-corrupted (HTML-wrapped) matrix entries should not
         # round-trip that HTML straight back in on re-import.
@@ -32,7 +54,7 @@ class VulnerabilityMatrixEntryResource(resources.ModelResource):
                 row[field_name] = normalize_matrix_text(row[field_name])
 
 
-class WebIssueMatrixEntryResource(resources.ModelResource):
+class WebIssueMatrixEntryResource(SpreadsheetSafeTextMixin, resources.ModelResource):
     """Import/export configuration for :model:`rolodex.WebIssueMatrixEntry`."""
 
     class Meta:
@@ -48,6 +70,7 @@ class WebIssueMatrixEntryResource(resources.ModelResource):
         export_order = fields
 
     def before_import_row(self, row, **kwargs):
+        super().before_import_row(row, **kwargs)
         for field_name in ("title", "impact", "fix"):
             if field_name in row:
                 row[field_name] = normalize_matrix_text(row[field_name])

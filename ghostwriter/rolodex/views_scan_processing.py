@@ -14,7 +14,6 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
 from django.urls import reverse
-from django.utils import timezone
 from django.views.generic import View
 
 # 3rd Party Libraries
@@ -102,12 +101,14 @@ def build_page_context(token: str) -> Dict[str, Any]:
 
     web_metrics = artifacts.get(store.WEB_METRICS_KEY)
     web_section = workbook.get("web") or {}
+    web_processing = processing.get(store.UPLOAD_FIELD_BURP)
     web = {
         "slot": store.SLOT_WEB,
         "upload_field": store.UPLOAD_FIELD_BURP,
         "has_result": isinstance(web_metrics, dict),
         "file_name": artifacts.get(store.WEB_FILE_NAME_KEY) or "",
-        "processing": False,
+        "processing": bool(web_processing),
+        "processing_filename": (web_processing or {}).get("filename") or "",
         "error": errors.get(store.UPLOAD_FIELD_BURP) or "",
         "sites": web_section.get("sites") or [],
         "combined": _field_rows(web_section, WEB_COMBINED_FIELDS),
@@ -140,7 +141,7 @@ def build_page_context(token: str) -> Dict[str, Any]:
             "token": token,
             "nexpose": nexpose,
             "web": web,
-            "any_processing": nexpose["processing"],
+            "any_processing": nexpose["processing"] or web["processing"],
         },
         "scan_processing_urls": urls,
     }
@@ -170,49 +171,86 @@ class ScanProcessingState(LoginRequiredMixin, View):
 
 
 class ScanProcessingUpload(LoginRequiredMixin, View):
-    """Accept a Nexpose XML (queued) or Burp XML (processed inline) upload."""
+    """Accept a Nexpose or Burp XML upload and queue it for background processing."""
 
     http_method_names = ["post"]
 
     def post(self, request, *args, **kwargs):
         token = store.get_or_create_token(request)
+
+        # Refuse a body no supported upload could have before looking at the form.
+        try:
+            content_length = int(request.META.get("CONTENT_LENGTH") or 0)
+        except (TypeError, ValueError):
+            content_length = 0
+        if content_length > store.max_request_bytes():
+            return JsonResponse({"error": "That file is too large to upload."}, status=413)
+
         form = ScanProcessingUploadForm(request.POST, request.FILES)
         if not form.is_valid():
-            return JsonResponse({"error": _first_form_error(form)}, status=400)
+            status = 413 if form.has_error("file", code="too_large") else 400
+            return JsonResponse({"error": _first_form_error(form)}, status=status)
 
-        upload_field = form.cleaned_data["upload_field"]
-        upload = form.cleaned_data["file"]
-        if upload_field == store.UPLOAD_FIELD_NEXPOSE:
-            return self._queue_nexpose(request, token, upload)
-        return self._process_burp(token, upload)
+        return self._queue(
+            request, token, form.cleaned_data["upload_field"], form.cleaned_data["file"]
+        )
 
-    def _queue_nexpose(self, request, token: str, upload) -> JsonResponse:
-        if store.get_processing_uploads(token).get(store.UPLOAD_FIELD_NEXPOSE):
+    def _queue(self, request, token: str, upload_field: str, upload) -> JsonResponse:
+        slot = store.UPLOAD_FIELD_SLOTS[upload_field]
+        label = store.UPLOAD_FIELD_LABELS[upload_field]
+        job_id = store.new_job_id()
+
+        # Atomic: at most one of several simultaneous requests for a slot gets past here.
+        if not store.acquire_slot(token, slot, job_id, filename=upload.name):
             return JsonResponse(
-                {"error": "A Nexpose XML is already being processed. Wait for it to finish."},
+                {"error": f"A {label} is already being processed. Wait for it to finish."},
                 status=409,
             )
 
-        store.cleanup_stale_uploads()
-        store.delete_result(token, store.SLOT_NEXPOSE)
-        storage_path = store.save_temp_upload(upload)
-        # Mark processing *before* queueing: the worker can start (and finish, in
-        # sync mode) before async_task returns, and it clears this marker itself.
-        store.set_processing(token, store.SLOT_NEXPOSE, filename=upload.name)
+        admission_keys, refused = store.acquire_admission(request.user.pk, job_id)
+        if admission_keys is None:
+            store.release_slot(token, slot, job_id)
+            if refused == "user":
+                message = (
+                    "You already have the maximum number of uploads being processed. "
+                    "Wait for one to finish."
+                )
+            else:
+                message = "The server is busy processing other uploads. Try again in a few minutes."
+            response = JsonResponse({"error": message}, status=429)
+            response["Retry-After"] = "60"
+            return response
+
+        storage_path = None
         try:
+            store.cleanup_stale_uploads()
+            storage_path = store.save_temp_upload(upload)
+            # Make this job the slot's current generation *before* queueing: the worker
+            # can start (and finish, in sync mode) before async_task returns.
+            if not store.begin_job(token, slot, job_id, filename=upload.name):
+                store.delete_temp_upload(storage_path)
+                store.release_admission(admission_keys, job_id)
+                return JsonResponse(
+                    {"error": "The session was cleared. Reload the page and try again."},
+                    status=409,
+                )
             task_id = async_task(
                 "ghostwriter.rolodex.tasks.process_scan_processing_upload",
                 token=token,
                 username=request.user.get_clean_username(),
-                upload_field=store.UPLOAD_FIELD_NEXPOSE,
+                upload_field=upload_field,
                 storage_path=storage_path,
                 original_filename=upload.name,
+                job_id=job_id,
+                admission_keys=admission_keys,
                 group="Scan Processing",
+                timeout=store.job_timeout(),
             )
         except Exception:
             logger.exception("Failed to queue Scan Processing upload %s", upload.name)
             store.delete_temp_upload(storage_path)
-            store.clear_processing(token, store.SLOT_NEXPOSE)
+            store.abort_job(token, slot, job_id)
+            store.release_admission(admission_keys, job_id)
             return JsonResponse(
                 {"error": "The upload could not be queued for processing. Try again."},
                 status=503,
@@ -222,45 +260,11 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
             {
                 "queued": True,
                 "task_id": task_id,
-                "upload_field": store.UPLOAD_FIELD_NEXPOSE,
+                "upload_field": upload_field,
                 "message": "Upload received. Processing in the background…",
             },
             status=202,
         )
-
-    def _process_burp(self, token: str, upload) -> JsonResponse:
-        try:
-            payload, xlsx_bytes = store.process_burp_upload(upload)
-        except Exception:
-            logger.exception("Failed to process Scan Processing Burp upload %s", upload.name)
-            return JsonResponse(
-                {
-                    "error": (
-                        f"Something went wrong while processing {upload.name}. "
-                        "Check the server logs for details."
-                    )
-                },
-                status=500,
-            )
-
-        payload["file_name"] = upload.name
-        payload["processed_at"] = timezone.now().isoformat()
-        if not store.write_result(token, store.SLOT_WEB, payload, xlsx_bytes):
-            return JsonResponse(
-                {"error": "The results could not be stored. Try again in a moment."},
-                status=503,
-            )
-
-        data = _build_state(token)
-        total = payload.get("total_findings") or 0
-        if total:
-            data["message"] = f"{upload.name} processed successfully ({total} findings)."
-        else:
-            data["warning"] = (
-                f"No findings could be read from {upload.name}. "
-                "It may not be a valid Burp XML export."
-            )
-        return JsonResponse(data)
 
 
 class ScanProcessingRemove(LoginRequiredMixin, View):
@@ -272,13 +276,11 @@ class ScanProcessingRemove(LoginRequiredMixin, View):
         if slot not in store.SLOTS:
             return JsonResponse({"error": "Unknown data type."}, status=400)
         token = store.get_or_create_token(request)
-        upload_field = store.SLOT_UPLOAD_FIELDS[slot]
-        if store.get_processing_uploads(token).get(upload_field):
+        if not store.remove_result(token, slot):
             return JsonResponse(
                 {"error": "That upload is still being processed. Wait for it to finish."},
                 status=409,
             )
-        store.delete_result(token, slot)
         return JsonResponse(_build_state(token))
 
 
@@ -303,10 +305,10 @@ class _ScanProcessingDownload(LoginRequiredMixin, View):
 class ScanProcessingNexposeDataDownload(_ScanProcessingDownload):
     def get(self, request, *args, **kwargs):
         token = store.get_or_create_token(request)
-        workbook_bytes = store.read_xlsx(token, store.SLOT_NEXPOSE)
-        if not workbook_bytes:
+        # One read of the slot's current job: the workbook always matches the result.
+        result, workbook_bytes = store.read_slot(token, store.SLOT_NEXPOSE)
+        if not result or not workbook_bytes:
             return self.redirect_with_error(request, "No Nexpose data file is available.")
-        result = store.read_result(token, store.SLOT_NEXPOSE) or {}
         metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
         filename = metrics.get("xlsx_filename") or store.NEXPOSE_DEFAULT_XLSX_FILENAME
         response = HttpResponse(workbook_bytes, content_type=XLSX_CONTENT_TYPE)
@@ -317,10 +319,10 @@ class ScanProcessingNexposeDataDownload(_ScanProcessingDownload):
 class ScanProcessingWebDataDownload(_ScanProcessingDownload):
     def get(self, request, *args, **kwargs):
         token = store.get_or_create_token(request)
-        workbook_bytes = store.read_xlsx(token, store.SLOT_WEB)
-        if not workbook_bytes:
+        # One read of the slot's current job: the workbook always matches the result.
+        result, workbook_bytes = store.read_slot(token, store.SLOT_WEB)
+        if not result or not workbook_bytes:
             return self.redirect_with_error(request, "No Web data file is available.")
-        result = store.read_result(token, store.SLOT_WEB) or {}
         metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
         filename = metrics.get("xlsx_filename") or store.WEB_DEFAULT_XLSX_FILENAME
         response = HttpResponse(workbook_bytes, content_type=XLSX_CONTENT_TYPE)

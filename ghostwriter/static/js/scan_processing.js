@@ -3,8 +3,8 @@
  * Every card is server-rendered; after any state change the page reloads the
  * contents of #scan-processing-root from the same URL (the project page does the
  * same for its tabs). Handlers are delegated on `document` so they survive that
- * replacement. The Nexpose upload is processed in the background: the page learns
- * it finished through the `ghostwriter:notification` event that base_generic.html
+ * replacement. Both uploads are processed in the background: the page learns
+ * one finished through the `ghostwriter:notification` event that base_generic.html
  * dispatches for every WebSocket message, with a 30 s polling fallback.
  */
 (function () {
@@ -20,7 +20,6 @@
   const stateUrl = root.dataset.stateUrl;
   const clearUrl = root.dataset.clearUrl;
   const token = root.dataset.token || '';
-  const NEXPOSE_FIELD = 'nexpose_xml';
 
   let pollTimer = null;
   let refreshing = false;
@@ -81,6 +80,8 @@
         if (!response.ok && (!data || !data.error)) {
           if (response.status === 413) {
             message = 'That file is too large to upload.';
+          } else if (response.status === 429) {
+            message = 'Too many uploads are being processed. Try again in a few minutes.';
           } else if (response.status === 504 || response.status === 502 || response.status === 503) {
             message = 'The server took too long to process that file. It may be too large.';
           } else if (response.status === 403) {
@@ -103,8 +104,11 @@
   };
 
   const syncProcessingFlagFromDom = function () {
-    const notice = root.querySelector('[data-scan-processing]');
-    root.dataset.processing = (notice && !notice.hidden) ? '1' : '0';
+    const active = Array.prototype.some.call(
+      root.querySelectorAll('[data-scan-processing]'),
+      function (notice) { return !notice.hidden; }
+    );
+    root.dataset.processing = active ? '1' : '0';
   };
 
   const showColumnError = function (column, message) {
@@ -115,23 +119,32 @@
     }
   };
 
-  const setProcessing = function (active) {
+  // `uploadField` names the upload that started processing; turning processing
+  // off applies to every column (the refresh that follows re-renders them anyway).
+  const setProcessing = function (active, uploadField) {
     root.dataset.processing = active ? '1' : '0';
-    const notice = root.querySelector('[data-scan-processing]');
-    if (notice) {
-      notice.hidden = !active;
-    }
+    root.querySelectorAll('[data-scan-processing]').forEach(function (notice) {
+      if (!active) {
+        notice.hidden = true;
+      } else if (!uploadField || notice.getAttribute('data-scan-processing') === uploadField) {
+        notice.hidden = false;
+      }
+    });
     document.querySelectorAll('[data-scan-disable-while-processing]').forEach(function (button) {
       button.disabled = active;
     });
-    const column = document.getElementById('scan-nexpose-column');
-    if (column) {
-      if (active) {
+    ['scan-nexpose-column', 'scan-web-column'].forEach(function (id) {
+      const column = document.getElementById(id);
+      if (!column) {
+        return;
+      }
+      const notice = column.querySelector('[data-scan-processing]');
+      if (active && notice && !notice.hidden) {
         column.setAttribute('aria-busy', 'true');
       } else {
         column.removeAttribute('aria-busy');
       }
-    }
+    });
   };
 
   let refreshQueued = false;
@@ -180,7 +193,7 @@
       .then(function (data) {
         const artifacts = (data && data.data_artifacts) || {};
         const stillProcessing = artifacts.processing_uploads || {};
-        if (stillProcessing[NEXPOSE_FIELD]) {
+        if (Object.keys(stillProcessing).length) {
           scheduleStatePoll();
           return;
         }
@@ -223,7 +236,7 @@
       })
       .then(function (data) {
         if (data.__status === 202 && data.queued) {
-          setProcessing(true);
+          setProcessing(true, uploadField);
           toast('info', data.message || 'Upload received. Processing in the background…');
           refreshRoot();
           return;

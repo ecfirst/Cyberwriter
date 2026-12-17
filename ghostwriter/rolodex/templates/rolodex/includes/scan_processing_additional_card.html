@@ -52,7 +52,7 @@ Expected context: label, column (nexpose|web), input_id, missing_text, missing_u
             type="submit"
             class="btn btn-primary btn-sm"
             data-default-text="Upload"
-            {% if column.slot == 'nexpose' %}data-scan-disable-while-processing{% endif %}
+            data-scan-disable-while-processing
             {% if column.processing %}disabled{% endif %}
           >
             Upload

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 # Django Imports
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
 from django.db import models
 from django.urls import reverse
@@ -31,6 +32,7 @@ from ghostwriter.rolodex.validators import validate_ip_range
 from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
     CLOUD_MANAGEMENT_FILE_NAME_KEY,
+    FIREWALL_AUDITS_KEY,
     FIREWALL_XML_FILE_NAME_KEY,
     IAM_MANAGEMENT_FILE_NAME_KEY,
     SYSTEM_CONFIGURATION_FILE_NAME_KEY,
@@ -1048,15 +1050,127 @@ class Project(models.Model):
 
         return project_scoping_configuration(self.is_ca_model)
 
-    def apply_ca_scope(self, scope: Optional[Dict[str, Any]], *, set_scoping: bool = True) -> None:
-        """Store a scope record and, by default, set ``scoping`` to what it resolves to."""
+    def apply_ca_scope(
+        self, scope: Optional[Dict[str, Any]], *, set_scoping: bool = True, user=None
+    ) -> None:
+        """Store a scope record and, by default, set ``scoping`` to what it resolves to.
 
-        from ghostwriter.rolodex.ca_scope import rebuild_scope
+        The record is checked by ``ca_scope.validated_scope``, which raises
+        ``CaScopeError`` for one that cannot be saved. ``None`` clears it.
+        """
 
-        rebuilt = rebuild_scope(scope)
+        from ghostwriter.rolodex.ca_scope import validated_scope
+
+        if not scope:
+            self.ca_scope = None
+            return
+        rebuilt = validated_scope(scope, user=user, existing=self.ca_scope)
         self.ca_scope = rebuilt
-        if rebuilt and set_scoping:
+        self._ca_scope_validated = rebuilt
+        if set_scoping:
             self.scoping = normalize_project_scoping(rebuilt["resolved"]["scoping"])
+
+    def _stored_ca_state(self):
+        """Return ``(project_type_id, ca_scope)`` as saved, or ``None`` for a new project."""
+
+        if not self.pk:
+            return None
+        return (
+            type(self).objects.filter(pk=self.pk).values_list("project_type_id", "ca_scope").first()
+        )
+
+    def clean(self):
+        """Keep the project type and the scope record in step.
+
+        Only a "Cybersecurity Assessment" project carries a scope, it cannot
+        be saved without a valid one, and no other type keeps one. A project
+        whose type and scope are both as they were saved is left alone, so
+        an older record is not refused when something else is edited.
+        """
+
+        super().clean()
+        from ghostwriter.rolodex.ca_scope import (
+            CA_PROJECT_TYPE_NAME,
+            CaScopeError,
+            validated_scope,
+        )
+
+        scope = self.ca_scope if isinstance(self.ca_scope, dict) and self.ca_scope else None
+        if not self.project_type_id:
+            return
+        stored = self._stored_ca_state()
+        stored_scope = stored[1] if stored else None
+        if stored and stored[0] == self.project_type_id and (stored_scope or None) == scope:
+            return
+        type_name = (self.project_type.project_type or "").strip()
+        if type_name != CA_PROJECT_TYPE_NAME:
+            if scope:
+                raise ValidationError(
+                    {"ca_scope": "Only a Cybersecurity Assessment project carries a scope record."}
+                )
+            return
+        if not scope:
+            raise ValidationError(
+                {
+                    "ca_scope": "Enter the scope: the profile answers, the depth "
+                    "and the number of enabled users."
+                }
+            )
+        if getattr(self, "_ca_scope_validated", None) == scope:
+            return
+        try:
+            self.ca_scope = validated_scope(scope, existing=stored_scope)
+        except CaScopeError as exc:
+            raise ValidationError({"ca_scope": exc.messages}) from exc
+
+    @property
+    def ca_firewall_audits(self):
+        """The Nipper audits this project's scope allows. ``None`` on a legacy project."""
+
+        from ghostwriter.rolodex.ca_scope import firewall_audits
+
+        return firewall_audits(self._ca_scope_record())
+
+    def firewall_data_file_ids(self) -> Set[int]:
+        if not self.pk:
+            return set()
+        return set(
+            self.data_files.filter(
+                Q(requirement_label__iexact="firewall_xml.xml")
+                | Q(requirement_label="", file__iendswith="firewall_xml.xml")
+            ).values_list("pk", flat=True)
+        )
+
+    @property
+    def firewall_artifacts_stale(self) -> bool:
+        """``True`` when the stored firewall results were read under another scope.
+
+        The results record the audits they were read under. When the scope
+        now allows a different set, the findings, the CAP and the workbook
+        values that came from the firewall report no longer match what was
+        sold, and have to be read again from the uploaded report.
+        """
+
+        allowed = self.ca_firewall_audits
+        if allowed is None:
+            return False
+        artifacts = self.data_artifacts if isinstance(self.data_artifacts, dict) else {}
+        recorded = artifacts.get(FIREWALL_AUDITS_KEY)
+        if isinstance(recorded, list):
+            return list(recorded) != list(allowed)
+        # Nothing recorded: stale only if there is a firewall report to read.
+        return bool(self.firewall_data_file_ids())
+
+    def refresh_stale_firewall_artifacts(self) -> bool:
+        """Read the firewall report again when the scope has changed. Returns whether it did.
+
+        The uploaded report is kept: only what was derived from it is rebuilt.
+        """
+
+        if not self.firewall_artifacts_stale:
+            return False
+        self.rebuild_data_artifacts(changed_file_ids=self.firewall_data_file_ids())
+        return True
 
     class Meta:
         ordering = ["-start_date", "end_date", "client", "project_type"]

@@ -426,3 +426,35 @@ class ScanProcessingUploadForm(forms.Form):
         if not getattr(upload, "size", 0):
             raise forms.ValidationError(_("The uploaded file is empty."))
         return upload
+
+    def clean(self):
+        """Apply the scanner-specific size limit, then check the file really is that export."""
+        # Imported here: scan_processing pulls in the report parsers.
+        from ghostwriter.rolodex import scan_processing
+
+        cleaned_data = super().clean()
+        upload = cleaned_data.get("file")
+        upload_field = cleaned_data.get("upload_field")
+        if not upload or not upload_field:
+            return cleaned_data
+
+        limit = scan_processing.max_upload_bytes(upload_field)
+        if upload.size > limit:
+            self.add_error(
+                "file",
+                forms.ValidationError(
+                    _("The file is too large. %(label)s uploads are limited to %(limit)s."),
+                    code="too_large",
+                    params={
+                        "label": scan_processing.UPLOAD_FIELD_LABELS[upload_field],
+                        "limit": scan_processing.format_bytes(limit),
+                    },
+                ),
+            )
+            return cleaned_data
+
+        try:
+            scan_processing.validate_scan_xml(upload, upload_field)
+        except scan_processing.InvalidScanXML as exc:
+            self.add_error("file", forms.ValidationError(str(exc), code="invalid_xml"))
+        return cleaned_data

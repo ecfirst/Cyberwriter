@@ -69,7 +69,7 @@ class LintSampleTests(SimpleTestCase):
         project = LINTER_CONTEXT["project"]
         for key in CA_CONTEXT_KEYS:
             self.assertIn(key, project, key)
-        self.assertEqual(sorted(project["express_findings"]), ["by_area", "top"])
+        self.assertEqual(sorted(project["express_findings"]), ["by_area", "top", "unclassified"])
         for option in ("shares", "virt_backup", "system_configuration", "db_benchmark"):
             self.assertIn(option, project["scoping"]["internal"])
         self.assertIn("entra_identity", project["scoping"]["iam"])
@@ -114,7 +114,7 @@ class SerializerTests(TestCase):
         self.assertFalse(full["ca_is_express"])
         self.assertEqual(full["ca_depth"], "comprehensive")
         self.assertEqual(full["not_performed"], [])
-        self.assertEqual(full["express_findings"], {"top": [], "by_area": {}})
+        self.assertEqual(full["express_findings"], {"top": [], "by_area": {}, "unclassified": 0})
 
 
 class ExpressCapTests(TestCase):

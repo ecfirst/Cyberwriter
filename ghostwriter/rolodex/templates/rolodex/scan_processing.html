@@ -155,7 +155,7 @@
 
         {# -------------------------------------------------------------------- Web #}
         {% with column=scan_processing.web %}
-        <div class="col-lg-6" id="scan-web-column">
+        <div class="col-lg-6" id="scan-web-column" {% if column.processing %}aria-busy="true"{% endif %}>
 
           <div class="card mb-3" id="scan-web-area">
             <div class="card-body">
@@ -188,10 +188,19 @@
                 </dl>
               {% elif column.has_result %}
                 <p class="text-muted">No sites were found in the uploaded Burp XML.</p>
-              {% else %}
+              {% elif not column.processing %}
                 <p class="text-muted">No sites have been added yet.</p>
               {% endif %}
-              {% if column.missing_entries %}
+              <div
+                class="alert alert-info small py-2 px-3 mt-2"
+                role="status"
+                aria-live="polite"
+                data-scan-processing="{{ column.upload_field }}"
+                {% if not column.processing %}hidden{% endif %}
+              >
+                <span class="spinner-border spinner-border-sm mr-2" aria-hidden="true"></span>Processing upload — this can take several minutes for a large file. This card will update automatically when it finishes.
+              </div>
+              {% if column.missing_entries and not column.processing %}
                 <div class="alert alert-warning small py-2 px-3 mt-2">Missing Web issues identified! Update the matrix and re-upload.</div>
               {% endif %}
               <div class="mt-3">
@@ -201,6 +210,8 @@
                   class="btn btn-outline-primary btn-sm js-scan-pick"
                   data-target="#scan-web-file"
                   data-default-text="Upload Burp XML"
+                  data-scan-disable-while-processing
+                  {% if column.processing %}disabled{% endif %}
                 >
                   Upload Burp XML
                 </button>
@@ -210,12 +221,13 @@
                   data-remove-url="{{ scan_processing_urls.remove_web }}"
                   data-default-text="Remove Web Data"
                   data-scan-column="web"
-                  {% if not column.has_result %}disabled{% endif %}
+                  data-scan-disable-while-processing
+                  {% if column.processing or not column.has_result %}disabled{% endif %}
                 >
                   Remove Web Data
                 </button>
                 <div class="small text-muted mt-2">
-                  {% if column.file_name %}Uploaded file: {{ column.file_name }}{% else %}No Burp XML uploaded.{% endif %}
+                  {% if column.processing %}Uploaded file: {{ column.processing_filename }}{% elif column.file_name %}Uploaded file: {{ column.file_name }}{% else %}No Burp XML uploaded.{% endif %}
                 </div>
               </div>
             </div>

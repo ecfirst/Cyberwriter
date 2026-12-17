@@ -833,6 +833,12 @@ class ReportTemplateDownload(RoleBasedAccessControlMixin, SingleObjectMixin, Vie
             )
         raise Http404
 
+STALE_FIREWALL_MESSAGE = (
+    "The firewall results were read under a different scope and could not be read again. "
+    "Open the project, upload the firewall report again, then generate the report."
+)
+
+
 class GenerateReportBase(RoleBasedAccessControlMixin, SingleObjectMixin, View):
     """Base class for report generation"""
     model = Report
@@ -860,6 +866,17 @@ class GenerateReportBase(RoleBasedAccessControlMixin, SingleObjectMixin, View):
     def dispatch(self, request, *args, **kwargs):
         self.object = self.get_object()
         self.include_bloodhound = self.object.include_bloodhound_data
+        # Firewall results read under a scope the project no longer has are
+        # read again from the uploaded report before anything is generated,
+        # so a report never carries results from outside the scope.
+        project = getattr(self.object, "project", None)
+        if project is not None and request.user.is_authenticated:
+            try:
+                project.refresh_stale_firewall_artifacts()
+            except Exception:  # pylint: disable=broad-except
+                logger.exception("Could not refresh the firewall results for project %s", project.pk)
+                messages.error(request, STALE_FIREWALL_MESSAGE, extra_tags="alert-danger")
+                return redirect("reporting:report_detail", pk=self.object.pk)
         return super().dispatch(request, *args, **kwargs)
 
 class GenerateReportJSON(GenerateReportBase):

@@ -159,7 +159,13 @@ array_relationships:
 insert_permissions:
   - role: manager
     permission:
-      check: {}
+      # A Cybersecurity Assessment project carries a scope record that only the
+      # project form can check and write, so one cannot be created here.
+      check:
+        _not:
+          projectType:
+            project_type:
+              _eq: Cybersecurity Assessment
       set:
         operator_id: x-hasura-User-Id
       columns:
@@ -243,7 +249,25 @@ update_permissions:
         - start_time
         - timezone
       filter: {}
-      check: {}
+      # The project type and the scope record stay in step: a project is a
+      # Cybersecurity Assessment with a scope, or another type without one.
+      # Changing the type to or from Cybersecurity Assessment is done in the
+      # project form, which checks the scope.
+      check:
+        _or:
+          - _and:
+              - projectType:
+                  project_type:
+                    _eq: Cybersecurity Assessment
+              - ca_scope:
+                  _is_null: false
+          - _and:
+              - _not:
+                  projectType:
+                    project_type:
+                      _eq: Cybersecurity Assessment
+              - ca_scope:
+                  _is_null: true
 delete_permissions:
   - role: manager
     permission:

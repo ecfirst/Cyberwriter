@@ -414,6 +414,23 @@ Q_CLUSTER = {
     "redis": env("QCLUSTER_CONNECTION", default={"host": "redis", "port": 6379, "db": 0}),
 }
 
+# SCAN PROCESSING
+# ------------------------------------------------------------------------------
+# Limits for the project-less Scan Processing page (rolodex/scan_processing.py).
+# The parsers load a whole export into memory, so the size limits also bound worker RAM.
+SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES = env.int(
+    "SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES", default=200 * 1024 * 1024
+)
+SCAN_PROCESSING_BURP_MAX_UPLOAD_BYTES = env.int(
+    "SCAN_PROCESSING_BURP_MAX_UPLOAD_BYTES", default=100 * 1024 * 1024
+)
+# Uploads being processed at once, per account (across all of its sessions) and in total
+SCAN_PROCESSING_MAX_ACTIVE_JOBS_PER_USER = env.int("SCAN_PROCESSING_MAX_ACTIVE_JOBS_PER_USER", default=2)
+SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL = env.int("SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL", default=4)
+# Seconds an upload may wait in the queue, and seconds a worker may spend on it
+SCAN_PROCESSING_QUEUE_TIMEOUT = env.int("SCAN_PROCESSING_QUEUE_TIMEOUT", default=15 * 60)
+SCAN_PROCESSING_JOB_TIMEOUT = env.int("SCAN_PROCESSING_JOB_TIMEOUT", default=60 * 60)
+
 # SETTINGS
 # ------------------------------------------------------------------------------
 # All settings are stored in singleton models in the CommandCenter app
