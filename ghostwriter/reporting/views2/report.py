@@ -55,9 +55,15 @@ from ghostwriter.rolodex.workbook import (
     SYSTEM_CONFIGURATION_REQUIREMENT_SLUG,
     WIRELESS_DATA_REQUIREMENT_SLUG,
     _slugify_identifier,
+    scoping_option_selected,
 )
 
 logger = logging.getLogger(__name__)
+
+EXPRESS_NO_CAP_MESSAGE = (
+    "An Express Cybersecurity Assessment has no Corrective Action Plan. "
+    "Its report carries the findings summary instead."
+)
 channel_layer = get_channel_layer()
 
 class ReportListView(RoleBasedAccessControlMixin, ListView):
@@ -355,13 +361,25 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
             if not has_data_file(firewall_slug):
                 missing.append("Nipper XML")
 
-        if cloud_scope.get("iam_management") and not has_data_file(IAM_MANAGEMENT_REQUIREMENT_SLUG):
+        if (
+            cloud_scope.get("iam_management") or scoping_option_selected(scoping, "cloud", "iam_management")
+        ) and not has_data_file(
+            IAM_MANAGEMENT_REQUIREMENT_SLUG
+        ):
             missing.append("IAM Management Benchmark XLSX")
 
-        if cloud_scope.get("cloud_management") and not has_data_file(CLOUD_MANAGEMENT_REQUIREMENT_SLUG):
+        if (
+            cloud_scope.get("cloud_management") or scoping_option_selected(scoping, "cloud", "cloud_management")
+        ) and not has_data_file(
+            CLOUD_MANAGEMENT_REQUIREMENT_SLUG
+        ):
             missing.append("Cloud Management Benchmark XLSX")
 
-        if cloud_scope.get("system_configuration") and not has_data_file(SYSTEM_CONFIGURATION_REQUIREMENT_SLUG):
+        if (
+            cloud_scope.get("system_configuration") or scoping_option_selected(scoping, "cloud", "system_configuration")
+        ) and not has_data_file(
+            SYSTEM_CONFIGURATION_REQUIREMENT_SLUG
+        ):
             missing.append("System Configuration Benchmark XLSX")
 
         return missing
@@ -990,6 +1008,14 @@ class GenerateReportXLSX(GenerateReportBase):
             self.request.user,
         )
 
+        if getattr(obj.project, "ca_is_express", False):
+            messages.warning(
+                self.request,
+                EXPRESS_NO_CAP_MESSAGE,
+                extra_tags="alert-warning",
+            )
+            return HttpResponseRedirect(reverse("reporting:report_detail", kwargs={"pk": obj.pk}) + "#generate")
+
         try:
             exporter = ExportReportXlsx(obj)
             report_name = exporter.render_filename(
@@ -1199,6 +1225,13 @@ class GenerateReportAll(GenerateReportBase):
                 (ExportReportXlsx(obj, include_bloodhound=self.include_bloodhound), report_config.report_filename),
                 (ExportReportJson(obj, include_bloodhound=self.include_bloodhound), report_config.report_filename),
             ]
+            if getattr(obj.project, "ca_is_express", False):
+                # An Express assessment has no Corrective Action Plan spreadsheet.
+                exporters_and_filename_templates = [
+                    entry
+                    for entry in exporters_and_filename_templates
+                    if not isinstance(entry[0], ExportReportXlsx)
+                ]
 
             zip_filename = exporters_and_filename_templates[0][0].render_filename(
                 report_config.report_filename, ext="zip"

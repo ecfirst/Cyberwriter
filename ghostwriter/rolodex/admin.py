@@ -65,14 +65,14 @@ class DNSImpactMappingAdmin(admin.ModelAdmin):
 
 @admin.register(DNSCapMapping)
 class DNSCapMappingAdmin(admin.ModelAdmin):
-    list_display = ("issue_text", "cap_text")
-    search_fields = ("issue_text", "cap_text")
+    list_display = ("issue_text", "cap_text", "short_action")
+    search_fields = ("issue_text", "cap_text", "short_action")
 
 
 @admin.register(GeneralCapMapping)
 class GeneralCapMappingAdmin(admin.ModelAdmin):
-    list_display = ("issue_text", "score", "recommendation_text")
-    search_fields = ("issue_text", "recommendation_text")
+    list_display = ("issue_text", "score", "recommendation_text", "short_action")
+    search_fields = ("issue_text", "recommendation_text", "short_action")
 
 
 @admin.register(DNSSOACapMapping)
@@ -187,7 +187,9 @@ class ProjectAdmin(admin.ModelAdmin):
 
 @admin.register(ProjectType)
 class ProjectTypeAdmin(admin.ModelAdmin):
-    pass
+    list_display = ("project_type", "is_active")
+    list_filter = ("is_active",)
+    list_editable = ("is_active",)
 
 
 @admin.register(ProjectAssignment)

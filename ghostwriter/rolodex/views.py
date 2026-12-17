@@ -114,6 +114,7 @@ from ghostwriter.rolodex.models import (
 
 from ghostwriter.shepherd.external.bloodhound.client import APIClient as BhAPIClient, Credentials as BhCredentials, APIException as BhAPIException
 
+from ghostwriter.rolodex import ca_scope as ca_scope_rules
 from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, IP_ARTIFACT_ORDER
 from ghostwriter.rolodex.ad_attack_paths_scoring import count_laps_not_covered
 from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported for callers/tests
@@ -171,7 +172,7 @@ from ghostwriter.rolodex.workbook_defaults import (
     ensure_data_responses_defaults,
     normalize_workbook_payload,
 )
-from ghostwriter.rolodex.workbook import _slugify_identifier
+from ghostwriter.rolodex.workbook import _slugify_identifier, scoping_option_selected
 from ghostwriter.rolodex.workbook_entry import OSINT_FIELDS, build_workbook_entry_payload
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
@@ -188,12 +189,7 @@ def _build_ai_review_sections(scoping_state: Mapping[str, Any], ai_review_payloa
     normalized_scoping = scoping_state if isinstance(scoping_state, Mapping) else {}
 
     for key, label, scoping_category, scoping_key in AI_REVIEW_SECTIONS:
-        category_scope = (
-            normalized_scoping.get(scoping_category, {})
-            if isinstance(normalized_scoping, Mapping)
-            else {}
-        )
-        if category_scope.get("selected") and category_scope.get(scoping_key):
+        if scoping_option_selected(normalized_scoping, scoping_category, scoping_key):
             sections.append(
                 {
                     "key": key,
@@ -3371,8 +3367,24 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         }
         ctx["project_scoping_config_json"] = {
             key: {"label": value.get("label"), "options": value.get("options", {})}
-            for key, value in PROJECT_SCOPING_CONFIGURATION.items()
+            for key, value in object.get_scoping_configuration().items()
         }
+        ca_resolved = object._ca_resolved() if object.is_ca_model else {}
+        ctx["ca_scope_json"] = (
+            {
+                "depth": object.ca_depth,
+                "is_express": object.ca_is_express,
+                "band": object.ca_band,
+                "item_ids": ca_resolved.get("item_ids") or [],
+                "option_flags": ca_resolved.get("option_flags") or {},
+                "not_performed": ca_resolved.get("not_performed") or [],
+            }
+            if object.is_ca_model
+            else None
+        )
+        ctx["ca_scope_differences"] = ca_scope_rules.scoping_differences(
+            getattr(object, "ca_scope", None), scoping_state
+        )
         ctx["ai_review_sections"] = _build_ai_review_sections(scoping_state, getattr(object, "ai_review", {}))
         _log_memory_checkpoint("after _build_ai_review_sections")
         ctx["risk_score_map_json"] = {

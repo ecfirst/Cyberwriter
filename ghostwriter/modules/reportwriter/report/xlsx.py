@@ -1,8 +1,14 @@
 import io
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from ghostwriter.modules.reportwriter.base.xlsx import ExportXlsxBase
+from ghostwriter.modules.reportwriter.cap_rows import (
+    DEFAULT_PRIORITY_RULES,
+    PRIORITY_OVERRIDES,
+    collect_cap_rows,
+    stringify,
+)
 from ghostwriter.modules.reportwriter.report.base import ExportReportBase
 
 
@@ -47,11 +53,8 @@ class ExportReportXlsx(ExportXlsxBase, ExportReportBase):
         },
     ]
 
-    DEFAULT_PRIORITY_RULES = {"high": 8.0, "med": 4.0}
-    PRIORITY_OVERRIDES = {
-        "firewall": {"high": 7.0, "med": 4.0},
-        "web": {"high": 8.0, "med": 5.0},
-    }
+    DEFAULT_PRIORITY_RULES = DEFAULT_PRIORITY_RULES
+    PRIORITY_OVERRIDES = PRIORITY_OVERRIDES
 
     def run(self) -> io.BytesIO:
         cap_data = self._get_project_cap_data()
@@ -127,280 +130,22 @@ class ExportReportXlsx(ExportXlsxBase, ExportReportBase):
         if not cap_data:
             return rows
 
-        self._append_dns_rows(cap_data, rows)
-        self._append_osint_rows(cap_data, rows)
-        self._append_sql_rows(cap_data, rows)
-        self._append_snmp_rows(cap_data, rows)
-        self._append_password_rows(cap_data, rows)
-        self._append_ad_rows(cap_data, rows)
-        self._append_ad_attack_paths_rows(cap_data, rows)
-        self._append_endpoint_rows(cap_data, rows)
-        self._append_wireless_rows(cap_data, rows)
-        self._append_nexpose_rows(cap_data, rows)
-        self._append_firewall_rows(cap_data, rows)
-        self._append_web_rows(cap_data, rows)
+        # The rows come from ``cap_rows.collect_cap_rows`` so the Express
+        # findings summary reads the same issues with the same scores.
+        for row in collect_cap_rows(cap_data):
+            self._add_row(
+                rows,
+                row["section"],
+                row["score"],
+                row["system"],
+                row["issue"],
+                row["recommendation"],
+            )
 
         return rows
 
-    def _append_dns_rows(self, cap_data: Dict[str, Any], rows: Dict[str, List[Dict[str, str]]]):
-        dns_section = cap_data.get("dns")
-        if not isinstance(dns_section, dict):
-            return
-        self._append_domain_issue_map(rows, "dns", dns_section.get("dns_cap_map"))
-
-    def _append_osint_rows(self, cap_data: Dict[str, Any], rows):
-        osint_section = cap_data.get("osint")
-        if not isinstance(osint_section, dict):
-            return
-        self._append_issue_entries(
-            rows,
-            "osint",
-            osint_section.get("osint_cap_map"),
-            lambda _issue: "Various Systems",
-        )
-
-    def _append_sql_rows(self, cap_data: Dict[str, Any], rows):
-        sql_section = cap_data.get("sql")
-        if not isinstance(sql_section, dict):
-            return
-        self._append_issue_entries(
-            rows,
-            "sql",
-            sql_section.get("sql_cap_map"),
-            lambda _issue: "Various Systems",
-        )
-
-    def _append_snmp_rows(self, cap_data: Dict[str, Any], rows):
-        snmp_section = cap_data.get("snmp")
-        if not isinstance(snmp_section, dict):
-            return
-        self._append_issue_entries(
-            rows,
-            "snmp",
-            snmp_section.get("snmp_cap_map"),
-            lambda _issue: "Various Systems",
-        )
-
-    def _append_password_rows(self, cap_data: Dict[str, Any], rows):
-        password_section = cap_data.get("password")
-        if not isinstance(password_section, dict):
-            return
-
-        policy_map = password_section.get("policy_cap_map")
-        if isinstance(policy_map, dict):
-            for domain, details in policy_map.items():
-                if not isinstance(details, dict):
-                    continue
-                policy_details = details.get("policy")
-                if isinstance(policy_details, dict):
-                    recommendation = self._build_policy_recommendation(policy_details)
-                    score = policy_details.get("score")
-                    self._add_row(
-                        rows,
-                        "password",
-                        score,
-                        self._stringify(domain),
-                        "Password policy doesn't follow best practice",
-                        recommendation,
-                    )
-                fgpp_details = details.get("fgpp")
-                if isinstance(fgpp_details, dict):
-                    for fgpp_name, fgpp_policy in fgpp_details.items():
-                        if not isinstance(fgpp_policy, dict):
-                            continue
-                        recommendation = self._build_policy_recommendation(fgpp_policy)
-                        score = fgpp_policy.get("score")
-                        system_label = self._combine_labels(domain, fgpp_name)
-                        self._add_row(
-                            rows,
-                            "password",
-                            score,
-                            system_label,
-                            "Password policy doesn't follow best practice",
-                            recommendation,
-                        )
-
-        badpass_map = password_section.get("badpass_cap_map")
-        if isinstance(badpass_map, dict):
-            for system, issues in badpass_map.items():
-                if system == "global":
-                    continue
-                self._append_issue_entries(
-                    rows,
-                    "password",
-                    issues,
-                    lambda _issue, label=self._stringify(system): label,
-                )
-
-    def _append_ad_rows(self, cap_data: Dict[str, Any], rows):
-        ad_section = cap_data.get("ad")
-        if not isinstance(ad_section, dict):
-            return
-        self._append_domain_issue_map(rows, "ad", ad_section.get("ad_cap_map"))
-
-    def _append_ad_attack_paths_rows(self, cap_data: Dict[str, Any], rows):
-        attack_paths_section = cap_data.get("ad_attack_paths")
-        if not isinstance(attack_paths_section, dict):
-            return
-        self._append_domain_issue_map(
-            rows, "ad_attack_paths", attack_paths_section.get("ad_attack_paths_cap_map")
-        )
-
-    def _append_endpoint_rows(self, cap_data: Dict[str, Any], rows):
-        endpoint_section = cap_data.get("endpoint")
-        if not isinstance(endpoint_section, dict):
-            return
-        self._append_domain_issue_map(rows, "endpoint", endpoint_section.get("endpoint_cap_map"))
-
-    def _append_wireless_rows(self, cap_data: Dict[str, Any], rows):
-        wireless_section = cap_data.get("wireless")
-        if not isinstance(wireless_section, dict):
-            return
-        cap_map = wireless_section.get("wireless_cap_map")
-        if not isinstance(cap_map, dict):
-            return
-        for key, value in cap_map.items():
-            if not isinstance(value, dict):
-                continue
-            if "score" in value or "recommendation" in value:
-                self._append_issue_entry(rows, "wireless", key, "Wireless", value)
-            else:
-                self._append_issue_entries(rows, "wireless", value, lambda _issue: "Wireless")
-
-    def _append_nexpose_rows(self, cap_data: Dict[str, Any], rows):
-        nexpose_section = cap_data.get("nexpose")
-        if not isinstance(nexpose_section, dict):
-            return
-        entries = nexpose_section.get("nexpose_cap_map")
-        if not isinstance(entries, list):
-            return
-        distilled = bool(nexpose_section.get("distilled"))
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            action_text = self._stringify(entry.get("action"))
-            issue_text = self._stringify(entry.get("issue"))
-            if distilled and action_text:
-                issue_text = f"Action needed: {action_text}"
-            elif not issue_text and action_text:
-                issue_text = action_text
-            self._add_row(
-                rows,
-                "nexpose",
-                entry.get("score"),
-                self._stringify(entry.get("systems")),
-                issue_text,
-                action_text,
-            )
-
-    def _append_firewall_rows(self, cap_data: Dict[str, Any], rows):
-        firewall_section = cap_data.get("firewall")
-        if not isinstance(firewall_section, dict):
-            return
-        cap_entries = firewall_section.get("firewall_cap_map")
-        if isinstance(cap_entries, list):
-            for entry in cap_entries:
-                if not isinstance(entry, dict):
-                    continue
-                recommendation = self._stringify(entry.get("solution"))
-                if not recommendation:
-                    recommendation = self._stringify(entry.get("recommendation"))
-                self._add_row(
-                    rows,
-                    "firewall",
-                    entry.get("score"),
-                    self._stringify(entry.get("devices")),
-                    self._stringify(entry.get("issue")),
-                    recommendation,
-                )
-        global_entries = firewall_section.get("global")
-        if isinstance(global_entries, dict):
-            self._append_issue_entries(rows, "firewall", global_entries, lambda _issue: "Firewall(s)")
-
-    def _append_web_rows(self, cap_data: Dict[str, Any], rows):
-        web_section = cap_data.get("web")
-        if not isinstance(web_section, dict):
-            return
-        entries = web_section.get("web_cap_map")
-        if not isinstance(entries, list):
-            return
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            self._add_row(
-                rows,
-                "web",
-                entry.get("score"),
-                self._stringify(entry.get("hosts")),
-                self._stringify(entry.get("issue")),
-                self._stringify(entry.get("action")),
-            )
-
-    def _append_domain_issue_map(self, rows, section_name: str, domain_map: Dict[str, Any]):
-        if not isinstance(domain_map, dict):
-            return
-        for domain, issues in domain_map.items():
-            if not isinstance(issues, dict):
-                continue
-            label = self._stringify(domain)
-            self._append_issue_entries(rows, section_name, issues, lambda _issue, label=label: label)
-
-    def _append_issue_entries(
-        self,
-        rows: Dict[str, List[Dict[str, str]]],
-        section_name: str,
-        issue_map: Dict[str, Any],
-        system_func: Callable[[str], str],
-    ):
-        if not isinstance(issue_map, dict):
-            return
-        for issue_name, entry in issue_map.items():
-            self._append_issue_entry(rows, section_name, issue_name, system_func(issue_name), entry)
-
-    def _append_issue_entry(
-        self,
-        rows: Dict[str, List[Dict[str, str]]],
-        section_name: str,
-        issue_name: str,
-        system_value: str,
-        entry: Dict[str, Any],
-    ):
-        if not isinstance(entry, dict):
-            return
-        self._add_row(
-            rows,
-            section_name,
-            entry.get("score"),
-            self._stringify(system_value),
-            self._stringify(issue_name),
-            self._stringify(entry.get("recommendation")),
-        )
-
-    def _build_policy_recommendation(self, policy_details: Dict[str, Any]) -> str:
-        lines: List[str] = []
-        for key, value in policy_details.items():
-            if key == "score" or value in (None, ""):
-                continue
-            text = self._stringify(value)
-            if text:
-                lines.append(text)
-        return "\n".join(lines)
-
-    def _combine_labels(self, first: Any, second: Any) -> str:
-        first_text = self._stringify(first)
-        second_text = self._stringify(second)
-        if first_text and second_text:
-            return f"{first_text}: {second_text}"
-        return first_text or second_text
-
     def _stringify(self, value: Any) -> str:
-        if value is None:
-            return ""
-        if isinstance(value, (list, tuple, set)):
-            parts = [self._stringify(item) for item in value if item not in (None, "")]
-            return ", ".join(part for part in parts if part)
-        text = str(value).strip()
-        return text
+        return stringify(value)
 
     def _add_row(
         self,

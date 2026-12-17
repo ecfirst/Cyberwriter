@@ -3068,8 +3068,26 @@ def _extract_common_weakness_impact(section: "ElementTree.Element") -> str:
     return ""
 
 
+def _nipper_tier_for_depth(depth: Optional[str]) -> Optional[int]:
+    """Return the Nipper audit tier for an assessment depth, or ``None`` for a legacy project.
+
+    Express reads the vulnerability audit and the security audit.
+    Comprehensive adds the complexity (rule) review.
+    """
+
+    normalized_depth = (depth or "").strip().lower()
+    if normalized_depth == "express":
+        return 2
+    if normalized_depth == "comprehensive":
+        return 3
+    return None
+
+
 def parse_nipper_firewall_report_report_root(
-    root: "ElementTree.Element", project_type: Optional[str], raw_bytes: Optional[bytes] = None
+    root: "ElementTree.Element",
+    project_type: Optional[str],
+    raw_bytes: Optional[bytes] = None,
+    depth: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Parse report-root Nipper firewall exports into normalized findings."""
 
@@ -3082,6 +3100,12 @@ def parse_nipper_firewall_report_report_root(
     }
     normalized_tier = (project_type or "").strip().lower()
     tier = tier_map.get(normalized_tier, 3)
+    depth_tier = _nipper_tier_for_depth(depth)
+    if depth_tier is not None:
+        # A project scoped by Profile, Depth and Size: depth decides, and the
+        # project type name is not consulted.
+        tier = depth_tier
+        normalized_tier = f"depth:{depth}"
 
     logger.info(
         "Parsing Nipper firewall report (report-root; tier=%s); bytes_read=%s",
@@ -3258,7 +3282,7 @@ def parse_nipper_firewall_report_report_root(
 
 
 def parse_nipper_firewall_report(
-    file_obj: File, project_type: Optional[str] = None
+    file_obj: File, project_type: Optional[str] = None, depth: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """Parse a Nipper XML export into normalized firewall findings."""
 
@@ -3289,7 +3313,9 @@ def parse_nipper_firewall_report(
     document_node = _find_child_element(root, "document")
     if not (root_tag == "document" or normalized_root_tag == "document" or document_node is not None):
         if root_tag == "report" or normalized_root_tag == "report":
-            return parse_nipper_firewall_report_report_root(root, project_type, raw_bytes=raw_bytes)
+            return parse_nipper_firewall_report_report_root(
+                root, project_type, raw_bytes=raw_bytes, depth=depth
+            )
 
     document = document_node or root
     info_block = _find_child_element(document, "information")
@@ -3310,6 +3336,12 @@ def parse_nipper_firewall_report(
     }
     normalized_tier = (project_type or "").strip().lower()
     tier = tier_map.get(normalized_tier, 3)
+    depth_tier = _nipper_tier_for_depth(depth)
+    if depth_tier is not None:
+        # A project scoped by Profile, Depth and Size: depth decides, and the
+        # project type name is not consulted.
+        tier = depth_tier
+        normalized_tier = f"depth:{depth}"
 
     logger.info(
         "Parsing Nipper firewall report (tier=%s); bytes_read=%s", normalized_tier or "auto", len(raw_bytes)
@@ -6429,6 +6461,10 @@ def build_project_artifacts(
         return None
 
     project_type_value = _resolve_project_type()
+    # ``None`` on a legacy (tier) project, which keeps the tier map above.
+    project_depth = getattr(project, "ca_depth", None)
+    if not isinstance(project_depth, str):
+        project_depth = None
 
     vulnerability_matrix = load_vulnerability_matrix()
     web_issue_matrix = load_web_issue_matrix()
@@ -6494,10 +6530,16 @@ def build_project_artifacts(
                     missing_web_issue_matrix.add(issue_name)
         elif label == "firewall_xml.xml":
             firewall_cache_key = f"firewall_xml:{data_file.pk}"
+            if project_depth:
+                # Depth decides which audits are read, so a parse cached at
+                # one depth must not be reused at the other.
+                firewall_cache_key = f"{firewall_cache_key}:{project_depth}"
             parsed_firewall_xml, firewall_was_cached = _resolve_cached_or_fresh_parse(
                 data_file,
                 firewall_cache_key,
-                lambda: parse_nipper_firewall_report(data_file.file, project_type_value),
+                lambda: parse_nipper_firewall_report(
+                    data_file.file, project_type_value, depth=project_depth
+                ),
             )
             if firewall_was_cached:
                 logger.info(

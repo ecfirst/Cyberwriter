@@ -33,6 +33,22 @@
 
   <div class="container offset-col-1 col-10">
     <h2>{{ project.client }} {{ project.project_type }}</h2>
+    {% if project.is_ca_model %}
+      <p class="lead mb-1">
+        {{ project.ca_engagement_name }}
+        <small class="text-muted">{{ project.ca_profile_label }} &middot; Band {{ project.ca_band }}{% if project.ca_users %} &middot; {{ project.ca_users }} enabled users{% endif %}</small>
+      </p>
+      {% if ca_scope_differences %}
+        <div class="alert alert-warning text-left" role="alert">
+          <strong>The scoping options differ from the scope that was sold.</strong>
+          <ul class="mb-0">
+            {% for difference in ca_scope_differences %}
+              <li>{{ difference.label }}: {% if difference.in_scope %}in the scope but not selected{% else %}selected but not in the scope{% endif %}</li>
+            {% endfor %}
+          </ul>
+        </div>
+      {% endif %}
+    {% endif %}
     <h3>{{ project.start_date }}</h3>
   </div>
   {% if project.tags.all %}
@@ -497,6 +513,7 @@
         {{ project_scoping_json|json_script:"project-scoping-data" }}
         {{ project_scoping_weights_json|json_script:"project-scoping-weights" }}
         {{ project_scoping_config_json|json_script:"project-scoping-config" }}
+        {{ ca_scope_json|json_script:"project-ca-scope" }}
         {{ risk_score_map_json|json_script:"project-risk-score-map" }}
         {{ scoring_config_json|json_script:"project-scoring-config" }}
         {{ ad_threshold_map_json|json_script:"project-ad-thresholds" }}
@@ -1587,6 +1604,16 @@
         const scopingState = parseJsonScript('project-scoping-data') || {};
         const scopingWeights = parseJsonScript('project-scoping-weights') || {};
         const scopingConfig = parseJsonScript('project-scoping-config') || {};
+        // Profile, Depth and Size scope. Null on a project scoped by tier, where
+        // every item counts as in scope and nothing below changes.
+        const caScope = parseJsonScript('project-ca-scope');
+        const caItemInScope = function(itemId) {
+          if (!caScope) {
+            return true;
+          }
+          return (caScope.item_ids || []).indexOf(itemId) >= 0;
+        };
+        const CA_CLOUD_PLATFORM_OPTIONS = ['m365', 'azure', 'aws', 'oci', 'gcp'];
         const riskScoreMap = parseJsonScript('project-risk-score-map') || {};
         const scoringConfig = parseJsonScript('project-scoring-config') || {};
         const toPositiveNumber = function(value, fallback) {
@@ -3400,9 +3427,12 @@
               devicesContainer.appendChild(makeNumberGroup('Second-majority Vulnerability Count - All devices', firewallState.minority_count, function(val) {
                 firewallState.minority_count = val;
               }));
-              devicesContainer.appendChild(makeNumberGroup('Complexity Count', firewallState.complexity_count, function(val) {
-                firewallState.complexity_count = val;
-              }));
+              // Rule and complexity review is Comprehensive only.
+              if (caItemInScope('fw-rules')) {
+                devicesContainer.appendChild(makeNumberGroup('Complexity Count', firewallState.complexity_count, function(val) {
+                  firewallState.complexity_count = val;
+                }));
+              }
             }
           };
 
@@ -3982,9 +4012,17 @@
           },
         };
 
+        // On a new-model project the CIS configuration benchmark sits under
+        // Internal. It is the same card and the same workbook data.
+        const areaSubsectionAliases = {
+          internal_system_configuration: 'cloud_system_configuration',
+        };
+
         const resolveAreaConfig = function(areaKey, subkey) {
           const compositeKey = areaKey + '_' + subkey;
-          return areaSubsectionConfig[compositeKey] || areaSubsectionConfig[subkey];
+          return areaSubsectionConfig[compositeKey]
+            || areaSubsectionConfig[areaSubsectionAliases[compositeKey]]
+            || areaSubsectionConfig[subkey];
         };
 
         const buildAreaFieldId = function(areaKey, subkey, fieldKey) {
@@ -4646,9 +4684,28 @@
 
         const getAreaSubkeys = function(areaKey) {
           const scope = scopingState[areaKey] || {};
-          return Object.keys(scope).filter(function(optionKey) {
+          let subkeys = Object.keys(scope).filter(function(optionKey) {
             return optionKey !== 'selected' && optionIsSelected(areaKey, optionKey);
           });
+          if (areaKey === 'cloud') {
+            // A new-model project has one Cloud option per platform. Until each
+            // platform has a card of its own, the platforms in scope share the
+            // Cloud Management and IAM Management cards.
+            const platforms = subkeys.filter(function(optionKey) {
+              return CA_CLOUD_PLATFORM_OPTIONS.indexOf(optionKey) >= 0;
+            });
+            if (platforms.length) {
+              subkeys = subkeys.filter(function(optionKey) {
+                return platforms.indexOf(optionKey) < 0;
+              });
+              ['cloud_management', 'iam_management'].forEach(function(optionKey) {
+                if (subkeys.indexOf(optionKey) < 0) {
+                  subkeys.push(optionKey);
+                }
+              });
+            }
+          }
+          return subkeys;
         };
 
         const hasPendingDocxUpdates = function() {
@@ -7591,9 +7648,10 @@
               titleWrap.className = 'font-weight-bold';
               const resolvedConfig = resolveAreaConfig(areaKey, subkey);
               const workbookKey = (resolvedConfig && resolvedConfig.workbookKey) || subkey;
+              const optionLabels = (scopingConfig[areaKey] && scopingConfig[areaKey].options) || {};
               const subkeyLabel = (resolvedConfig && resolvedConfig.label)
                 ? resolvedConfig.label
-                : subkey.toUpperCase();
+                : (!resolvedConfig && optionLabels[subkey] ? optionLabels[subkey].toUpperCase() : subkey.toUpperCase());
               titleWrap.textContent = subkeyLabel;
 
               const updateControls = document.createElement('div');
@@ -7788,7 +7846,7 @@
                 updateFileName();
                 subBody.appendChild(uploadWrapper);
               }
-              if (areaKey === 'cloud' && subkey === 'system_configuration') {
+              if ((areaKey === 'cloud' || areaKey === 'internal') && subkey === 'system_configuration') {
                 const removeButton = document.createElement('button');
                 removeButton.type = 'button';
                 removeButton.className = 'btn btn-outline-danger mt-2';

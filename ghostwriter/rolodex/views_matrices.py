@@ -281,7 +281,10 @@ class VulnerabilityMatrixImportView(MatrixImportView):
             raise ValueError(f"Missing required columns: {missing_list}.")
 
         allowed_categories = {"OOD", "ISC", "IWC"}
-        cleaned_dataset = Dataset(headers=required_fields)
+        # ``short_action`` is optional: a file exported before the column
+        # existed still imports, and leaves the stored value alone.
+        optional_fields = [field for field in ("short_action",) if field in headers]
+        cleaned_dataset = Dataset(headers=required_fields + optional_fields)
 
         for row_index, row in enumerate(dataset.dict, start=2):
             values = {}
@@ -318,7 +321,15 @@ class VulnerabilityMatrixImportView(MatrixImportView):
                 )
 
             values["category"] = category_value
-            cleaned_dataset.append([values[field] for field in required_fields])
+            for field in optional_fields:
+                optional_value = row.get(field, "")
+                optional_text = str(optional_value).strip() if optional_value is not None else ""
+                if len(optional_text) > 140:
+                    raise ValueError(
+                        f"Row {row_index}: '{field}' is longer than 140 characters."
+                    )
+                values[field] = optional_text
+            cleaned_dataset.append([values[field] for field in required_fields + optional_fields])
 
         return cleaned_dataset
 

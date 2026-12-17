@@ -1,0 +1,7390 @@
+[
+ {
+  "name": "On-Premises / express / S",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 200
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (32 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 200,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / express / M",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 600
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (64 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 600,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / express / L",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (128 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 3000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / express / XL",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 8000
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "XL",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (256 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [
+    "More than 5,000 enabled users (band XL)"
+   ],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 8000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / comprehensive / S",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 200
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 200,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / comprehensive / M",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 600
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 600,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / comprehensive / L",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 3000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "On-Premises / comprehensive / XL",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": false,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 8000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises",
+   "band": "XL",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [
+    "More than 5,000 enabled users (band XL)"
+   ],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 8000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / express / S",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 200
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (32 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 200,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / express / M",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 600
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (64 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 600,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / express / L",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (128 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 3000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / express / XL",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "express",
+   "users": 8000
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "XL",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (256 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [
+    "More than 5,000 enabled users (band XL)"
+   ],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 8000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / comprehensive / S",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 200
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 200,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / comprehensive / M",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 600
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 600,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / comprehensive / L",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 3000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Hybrid / comprehensive / XL",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 8000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid",
+   "band": "XL",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [
+    "More than 5,000 enabled users (band XL)"
+   ],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 8000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / express / S",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "express",
+   "users": 200
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "Azure CIS Level 1 benchmark (not picked)"
+   ],
+   "not_assessed": [],
+   "notes": [
+    "A second Level 1 benchmark cannot be added to an Express Cloud-Native assessment. Wanting both is the move to Comprehensive."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 200,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / express / M",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "express",
+   "users": 600
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "Azure CIS Level 1 benchmark (not picked)"
+   ],
+   "not_assessed": [],
+   "notes": [
+    "A second Level 1 benchmark cannot be added to an Express Cloud-Native assessment. Wanting both is the move to Comprehensive."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 600,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / express / L",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "express",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "Azure CIS Level 1 benchmark (not picked)"
+   ],
+   "not_assessed": [],
+   "notes": [
+    "A second Level 1 benchmark cannot be added to an Express Cloud-Native assessment. Wanting both is the move to Comprehensive."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 3000,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / express / XL",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "express",
+   "users": 8000
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "XL",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "Azure CIS Level 1 benchmark (not picked)"
+   ],
+   "not_assessed": [],
+   "notes": [
+    "A second Level 1 benchmark cannot be added to an Express Cloud-Native assessment. Wanting both is the move to Comprehensive."
+   ],
+   "custom": [
+    "More than 5,000 enabled users (band XL)"
+   ],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 8000,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / comprehensive / S",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 200
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    },
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365",
+    "azure"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 200,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / comprehensive / M",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 600
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    },
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365",
+    "azure"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 600,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / comprehensive / L",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    },
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365",
+    "azure"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 3000,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "Cloud-Native / comprehensive / XL",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 8000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "XL",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    },
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [
+    "More than 5,000 enabled users (band XL)"
+   ],
+   "l1": [
+    "m365",
+    "azure"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 8000,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "A",
+  "answers": {
+   "extDomains": 3,
+   "extAddr": "64",
+   "footholds": 2,
+   "cisSystems": 14,
+   "servers": 0,
+   "extraSites": 2,
+   "q1": true,
+   "facilities": 4,
+   "q2": true,
+   "adDomains": 2,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 2,
+   "q5": true,
+   "wifiSites": 2,
+   "q6": true,
+   "firewalls": 3,
+   "q7": true,
+   "iotAddresses": 20,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true,
+    "aws": true
+   },
+   "q10": true,
+   "depth": "comprehensive",
+   "users": 600,
+   "q11": true,
+   "includedProvider": "azure",
+   "extraProviders": {
+    "aws": true
+   },
+   "l2": {
+    "m365": true,
+    "azure": true
+   },
+   "dbEngines": 2,
+   "dbInstances": 5
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid, with cloud workloads, with cloud virtual machines",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    },
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [
+    {
+     "name": "Additional external domain",
+     "qty": 2
+    },
+    {
+     "name": "External addresses: up to 64 in place of 16",
+     "qty": 1
+    },
+    {
+     "name": "Additional web site or application",
+     "qty": 2
+    },
+    {
+     "name": "Additional AD domain, with hash cracking",
+     "qty": 1
+    },
+    {
+     "name": "Additional firewall, with rule and complexity review",
+     "qty": 2
+    },
+    {
+     "name": "Additional facility with wireless: survey, settings, PSK review and guest segmentation",
+     "qty": 1
+    },
+    {
+     "name": "Additional facility: survey and rogue detection",
+     "qty": 2
+    },
+    {
+     "name": "IoT and IoMT: further block of 8 addresses",
+     "qty": 2
+    },
+    {
+     "name": "Additional scanning foothold: a second client VM and its orchestration",
+     "qty": 1
+    },
+    {
+     "name": "CIS configuration benchmark: further block of 4 systems",
+     "qty": 2
+    },
+    {
+     "name": "Additional vCenter or hypervisor platform",
+     "qty": 1
+    }
+   ],
+   "addons": [
+    {
+     "name": "Additional cloud provider, CIS Level 1: AWS",
+     "qty": 1
+    },
+    {
+     "name": "CIS Level 2: Microsoft 365",
+     "qty": 1
+    },
+    {
+     "name": "CIS Level 2: Azure",
+     "qty": 1
+    },
+    {
+     "name": "CIS database benchmark: first instance of an engine",
+     "qty": 2
+    },
+    {
+     "name": "CIS database benchmark: further instance of the same engine",
+     "qty": 3
+    }
+   ],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [],
+   "l1": [
+    "m365",
+    "azure",
+    "aws"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 600,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": true,
+     "q10": true,
+     "q11": true,
+     "providers": [
+      "azure",
+      "aws"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 3,
+     "extAddr": "64",
+     "extraSites": 2,
+     "adDomains": 2,
+     "facilities": 4,
+     "wifiSites": 2,
+     "firewalls": 3,
+     "iotAddresses": 20,
+     "footholds": 2,
+     "cisSystems": 14,
+     "hvPlatforms": 2,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [
+      "aws"
+     ],
+     "l2": [
+      "m365",
+      "azure"
+     ],
+     "dbEngines": 2,
+     "dbInstances": 5
+    }
+   }
+  }
+ },
+ {
+  "name": "B",
+  "answers": {
+   "extDomains": 3,
+   "extAddr": "64",
+   "footholds": 2,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 2,
+   "q1": true,
+   "facilities": 4,
+   "q2": true,
+   "adDomains": 2,
+   "q3": true,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 2,
+   "q6": true,
+   "firewalls": 3,
+   "q7": true,
+   "iotAddresses": 20,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": true,
+   "depth": "express",
+   "users": 600,
+   "q11": true,
+   "expressPick": "m365",
+   "secondL1": true
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Hybrid",
+   "profile_label": "Hybrid, with cloud workloads, with cloud virtual machines",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (64 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-hybrid",
+     "area": "IAM",
+     "name": "Hybrid identity checks"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [
+    {
+     "name": "Additional external domain",
+     "qty": 2
+    },
+    {
+     "name": "External addresses: up to 64 in place of 16",
+     "qty": 1
+    },
+    {
+     "name": "Additional AD domain",
+     "qty": 1
+    },
+    {
+     "name": "Additional firewall: OS version and configuration review",
+     "qty": 2
+    },
+    {
+     "name": "Additional facility with wireless: survey plus settings and PSK review",
+     "qty": 1
+    },
+    {
+     "name": "Additional facility: survey and rogue detection",
+     "qty": 2
+    },
+    {
+     "name": "IoT and IoMT: further block of 8 addresses",
+     "qty": 2
+    },
+    {
+     "name": "Additional scanning foothold: a second client VM and its orchestration",
+     "qty": 1
+    }
+   ],
+   "addons": [
+    {
+     "name": "Second CIS Level 1 benchmark at Express: Azure",
+     "qty": 1
+    }
+   ],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "SQL Server access as an ordinary domain user",
+    "Share content sampling",
+    "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+    "Backup evidence review",
+    "Password hash cracking and analysis",
+    "Rogue access point validation against DHCP leases",
+    "Guest segmentation testing",
+    "PSK capture and cracking",
+    "Firewall rule review with business justification, and complexity review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "Web application scanning of 2 additional web sites or applications"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365",
+    "azure"
+   ],
+   "second_allowed": true,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 600,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": true,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": true,
+     "q10": true,
+     "q11": true,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 3,
+     "extAddr": "64",
+     "extraSites": 2,
+     "adDomains": 2,
+     "facilities": 4,
+     "wifiSites": 2,
+     "firewalls": 3,
+     "iotAddresses": 20,
+     "footholds": 2,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": true,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "C",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "depth": "express",
+   "users": 120,
+   "q1": true,
+   "facilities": 1,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "aws": true
+   },
+   "expressPick": "m365",
+   "secondL1": true
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, with an office",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-sample",
+     "area": "Internal",
+     "name": "Credentialed vulnerability scanning of a sample of hosts (32 hosts, picked by ecfirst)"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+    "Manual validation of internal vulnerabilities with known, available exploits",
+    "CIS configuration benchmark (operating systems)",
+    "SNMP write-access validation",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "AWS CIS Level 1 benchmark (not picked)"
+   ],
+   "not_assessed": [],
+   "notes": [
+    "A second Level 1 benchmark cannot be added to an Express Cloud-Native assessment. Wanting both is the move to Comprehensive."
+   ],
+   "custom": [],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 120,
+    "answers": {
+     "q1": true,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "aws"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 1,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "aws"
+    },
+    "addons": {
+     "secondL1": true,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "D",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "depth": "express",
+   "users": 50
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Custom combination",
+   "profile_label": "Custom combination, external only",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief"
+   ],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 50,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": false,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": null,
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "E",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "more",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 2000,
+   "extraSites": 0,
+   "q1": true,
+   "facilities": 1,
+   "q2": true,
+   "adDomains": 1,
+   "q3": false,
+   "q4": true,
+   "hvPlatforms": 1,
+   "q5": true,
+   "wifiSites": 1,
+   "q6": true,
+   "firewalls": 1,
+   "q7": true,
+   "iotAddresses": 8,
+   "q8": true,
+   "q9": false,
+   "providers": {},
+   "q10": false,
+   "depth": "comprehensive",
+   "users": 3000
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises, with Microsoft 365",
+   "band": "L",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-iot",
+     "area": "Internal",
+     "name": "IoT and IoMT, up to 8 addresses"
+    },
+    {
+     "id": "int-db",
+     "area": "Internal",
+     "name": "SNMP and database discovery, database exposure review, SQL Server inventory"
+    },
+    {
+     "id": "int-snmp-write",
+     "area": "Internal",
+     "name": "SNMP write-access validation"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-virt",
+     "area": "Internal",
+     "name": "Virtualization and backup: AD evidence and management-plane inventory"
+    },
+    {
+     "id": "int-hv-review",
+     "area": "Internal",
+     "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "wl-survey",
+     "area": "Wireless",
+     "name": "Survey and rogue detection, one facility"
+    },
+    {
+     "id": "wl-rogue-check",
+     "area": "Wireless",
+     "name": "Rogue access point validation against DHCP leases"
+    },
+    {
+     "id": "wl-settings",
+     "area": "Wireless",
+     "name": "Security settings and PSK review, one facility"
+    },
+    {
+     "id": "wl-segmentation",
+     "area": "Wireless",
+     "name": "Guest segmentation testing, one facility"
+    },
+    {
+     "id": "wl-psk-crack",
+     "area": "Wireless",
+     "name": "PSK capture and cracking"
+    },
+    {
+     "id": "fw-config",
+     "area": "Firewall",
+     "name": "OS version and configuration review, one firewall"
+    },
+    {
+     "id": "fw-rules",
+     "area": "Firewall",
+     "name": "Rule review with business justification, and complexity review, one firewall"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [
+    "Comprehensive includes SNMP write testing, which changes and then restores settings on the client's devices. Name it in the SOW.",
+    "Comprehensive includes wireless key capture, which can briefly disconnect devices from the client's wireless networks. Name it in the SOW."
+   ],
+   "custom": [
+    "More than 256 external IP addresses",
+    "More than 1,024 servers and infrastructure devices at Comprehensive"
+   ],
+   "l1": [
+    "m365"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 3000,
+    "answers": {
+     "q1": true,
+     "q2": true,
+     "q3": false,
+     "q4": true,
+     "q5": true,
+     "q6": true,
+     "q7": true,
+     "q8": true,
+     "q9": false,
+     "q10": false,
+     "q11": false,
+     "providers": [],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "more",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 1,
+     "wifiSites": 1,
+     "firewalls": 1,
+     "iotAddresses": 8,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 1,
+     "servers": 2000
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": null
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "F",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "depth": "comprehensive",
+   "users": 300,
+   "q1": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true
+   },
+   "q10": true,
+   "q2": true,
+   "adDomains": 1
+  },
+  "expected": {
+   "engagement_name": "Comprehensive Cybersecurity Assessment",
+   "profile_base": "On-Premises",
+   "profile_label": "On-Premises, AD on hosted or cloud servers, with Microsoft 365, with cloud workloads, with cloud virtual machines",
+   "band": "M",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "ext-osint-depth",
+     "area": "External",
+     "name": "OSINT depth passes (breach credentials, usernames)"
+    },
+    {
+     "id": "ext-validation",
+     "area": "External",
+     "name": "Manual validation of external vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-discovery",
+     "area": "Internal",
+     "name": "Live discovery of all internal hosts, sample selection"
+    },
+    {
+     "id": "int-full",
+     "area": "Internal",
+     "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build"
+    },
+    {
+     "id": "int-validation",
+     "area": "Internal",
+     "name": "Manual validation of internal vulnerabilities with known, available exploits"
+    },
+    {
+     "id": "int-cis",
+     "area": "Internal",
+     "name": "CIS configuration benchmark, up to 8 systems"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Active Directory)"
+    },
+    {
+     "id": "int-sql-user",
+     "area": "Internal",
+     "name": "SQL Server access as an ordinary domain user"
+    },
+    {
+     "id": "int-shares",
+     "area": "Internal",
+     "name": "Share permission validation and share discovery"
+    },
+    {
+     "id": "int-share-content",
+     "area": "Internal",
+     "name": "Share content sampling"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "int-backup-ev",
+     "area": "Internal",
+     "name": "Backup evidence review"
+    },
+    {
+     "id": "iam-ad",
+     "area": "IAM",
+     "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols"
+    },
+    {
+     "id": "iam-hash",
+     "area": "IAM",
+     "name": "Password hash cracking and analysis"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    },
+    {
+     "id": "rep-extra",
+     "area": "Reporting",
+     "name": "Additional report content for Comprehensive items"
+    },
+    {
+     "id": "rep-cap",
+     "area": "Reporting",
+     "name": "Formal Corrective Action Plan"
+    },
+    {
+     "id": "rep-brief",
+     "area": "Reporting",
+     "name": "Executive Brief"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-m365",
+     "name": "Microsoft 365 CIS Level 1 benchmark"
+    },
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [],
+   "not_assessed": [],
+   "notes": [],
+   "custom": [],
+   "l1": [
+    "m365",
+    "azure"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "comprehensive",
+    "users": 300,
+    "answers": {
+     "q1": false,
+     "q2": true,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": true,
+     "q11": false,
+     "providers": [
+      "azure"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 1,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 1,
+     "cisSystems": 8,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "m365",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ },
+ {
+  "name": "G",
+  "answers": {
+   "extDomains": 1,
+   "extAddr": "16",
+   "footholds": 1,
+   "cisSystems": 8,
+   "servers": 0,
+   "extraSites": 0,
+   "q1": false,
+   "q2": false,
+   "q3": false,
+   "q4": false,
+   "q5": false,
+   "q6": false,
+   "q7": false,
+   "q8": true,
+   "q9": true,
+   "providers": {
+    "azure": true,
+    "gcp": true
+   },
+   "q10": false,
+   "depth": "express",
+   "users": 200,
+   "expressPick": "azure"
+  },
+  "expected": {
+   "engagement_name": "Express Cybersecurity Assessment",
+   "profile_base": "Cloud-Native",
+   "profile_label": "Cloud-Native, fully remote",
+   "band": "S",
+   "items": [
+    {
+     "id": "eng-kickoff",
+     "area": "Engagement",
+     "name": "Kickoff, scheduling, access setup, client coordination"
+    },
+    {
+     "id": "eng-prep",
+     "area": "Engagement",
+     "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review"
+    },
+    {
+     "id": "ext-osint",
+     "area": "External",
+     "name": "OSINT standard pass"
+    },
+    {
+     "id": "ext-dns",
+     "area": "External",
+     "name": "DNS health and email security records"
+    },
+    {
+     "id": "ext-vuln",
+     "area": "External",
+     "name": "Vulnerability scanning, up to 16 addresses"
+    },
+    {
+     "id": "ext-web",
+     "area": "External",
+     "name": "Web application scanning, one web site"
+    },
+    {
+     "id": "int-endpoint",
+     "area": "Internal",
+     "name": "Endpoint (from Entra and Intune)"
+    },
+    {
+     "id": "int-backup-q",
+     "area": "Internal",
+     "name": "Backup questionnaire"
+    },
+    {
+     "id": "iam-entra",
+     "area": "IAM",
+     "name": "Entra identity baseline"
+    },
+    {
+     "id": "iam-entra-hygiene",
+     "area": "IAM",
+     "name": "Entra account hygiene and password policy"
+    },
+    {
+     "id": "rep-report",
+     "area": "Reporting",
+     "name": "Assessment report, quality review and delivery call"
+    }
+   ],
+   "cloud": [
+    {
+     "id": "cloud-l1-azure",
+     "name": "Azure CIS Level 1 benchmark"
+    }
+   ],
+   "units": [],
+   "addons": [],
+   "not_performed": [
+    "OSINT depth passes (breach credentials, usernames)",
+    "Manual validation of external vulnerabilities with known, available exploits",
+    "Backup evidence review",
+    "Formal Corrective Action Plan",
+    "Executive Brief",
+    "Microsoft 365 CIS Level 1 benchmark (not picked)",
+    "GCP CIS Level 1 benchmark (not picked)"
+   ],
+   "not_assessed": [],
+   "notes": [
+    "More than one cloud provider at Express is handled case by case.",
+    "A second Level 1 benchmark cannot be added to an Express Cloud-Native assessment. Wanting both is the move to Comprehensive."
+   ],
+   "custom": [],
+   "l1": [
+    "azure"
+   ],
+   "second_allowed": false,
+   "scoping_file": {
+    "schema": "ecfirst.ca.scoping",
+    "schema_version": 1,
+    "model_version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+    "created": "2026-12-16T00:00:00.000Z",
+    "source": "staff-tool",
+    "contact": {
+     "organization": "",
+     "name": "",
+     "title": "",
+     "email": "",
+     "phone": "",
+     "notes": ""
+    },
+    "depth": "express",
+    "users": 200,
+    "answers": {
+     "q1": false,
+     "q2": false,
+     "q3": false,
+     "q4": false,
+     "q5": false,
+     "q6": false,
+     "q7": false,
+     "q8": true,
+     "q9": true,
+     "q10": false,
+     "q11": false,
+     "providers": [
+      "azure",
+      "gcp"
+     ],
+     "otherProvider": false
+    },
+    "counts": {
+     "extDomains": 1,
+     "extAddr": "16",
+     "extraSites": 0,
+     "adDomains": 0,
+     "facilities": 0,
+     "wifiSites": 0,
+     "firewalls": 0,
+     "iotAddresses": 0,
+     "footholds": 0,
+     "cisSystems": 0,
+     "hvPlatforms": 0,
+     "servers": 0
+    },
+    "cloud": {
+     "expressPick": "azure",
+     "includedProvider": "azure"
+    },
+    "addons": {
+     "secondL1": false,
+     "extraProviders": [],
+     "l2": [],
+     "dbEngines": 0,
+     "dbInstances": 0
+    }
+   }
+  }
+ }
+]

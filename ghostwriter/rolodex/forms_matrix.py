@@ -43,6 +43,7 @@ class VulnerabilityMatrixEntryForm(BaseMatrixEntryForm):
             "remediation_impact",
             "vulnerability_threat",
             "category",
+            "short_action",
         )
         widgets = {
             "vulnerability": _no_tinymce_textarea(rows=2),
@@ -68,6 +69,7 @@ class WebIssueMatrixEntryForm(BaseMatrixEntryForm):
             "title",
             "impact",
             "fix",
+            "short_action",
         )
         widgets = {
             "title": _no_tinymce_textarea(rows=2),

@@ -1,0 +1,169 @@
+"""Project-level values the report template reads for the Profile, Depth and Size model.
+
+The keys are those of section 5.8 of ``Cyberwriter_CA_Model_Spec.md``. They are
+named once, here. Every key is present on every project: a legacy (tier)
+project gets false or empty values, so one template serves both.
+"""
+
+# Standard Libraries
+from typing import Any, Dict, List
+
+# Ghostwriter Libraries
+from ghostwriter.rolodex import ca_scope as ca_scope_rules
+from ghostwriter.rolodex.express_findings import (
+    build_express_findings,
+    empty_express_findings,
+)
+
+KEY_DEPTH = "ca_depth"
+KEY_BAND = "ca_band"
+KEY_PROFILE_LABEL = "ca_profile_label"
+KEY_IS_EXPRESS = "ca_is_express"
+KEY_USERS = "ca_users"
+KEY_ENGAGEMENT_NAME = "ca_engagement_name"
+KEY_ENGAGEMENT_NAME_ARTICLE = "ca_engagement_name_article"
+KEY_EXPRESS_STATEMENT = "ca_express_statement"
+KEY_PRIOR_WAS_TIER = "ca_prior_was_tier"
+KEY_NOT_PERFORMED = "not_performed"
+KEY_EXCLUDED_BY_AGREEMENT = "excluded_by_agreement"
+KEY_CLOUD_NOT_ASSESSED = "cloud_not_assessed"
+KEY_CIS_LEVELS = "cis_levels"
+KEY_INTERNAL_COVERAGE = "internal_coverage"
+KEY_BACKUP_EVIDENCE = "backup_evidence"
+KEY_EXPRESS_FINDINGS = "express_findings"
+
+CA_CONTEXT_KEYS = (
+    KEY_DEPTH,
+    KEY_BAND,
+    KEY_PROFILE_LABEL,
+    KEY_IS_EXPRESS,
+    KEY_USERS,
+    KEY_ENGAGEMENT_NAME,
+    KEY_ENGAGEMENT_NAME_ARTICLE,
+    KEY_EXPRESS_STATEMENT,
+    KEY_PRIOR_WAS_TIER,
+    KEY_NOT_PERFORMED,
+    KEY_EXCLUDED_BY_AGREEMENT,
+    KEY_CLOUD_NOT_ASSESSED,
+    KEY_CIS_LEVELS,
+    KEY_INTERNAL_COVERAGE,
+    KEY_BACKUP_EVIDENCE,
+    KEY_EXPRESS_FINDINGS,
+)
+
+CIS_LEVEL_ONE = "Level 1"
+CIS_LEVEL_ONE_AND_TWO = "Levels 1 and 2"
+BACKUP_SELF_REPORTED = "self_reported"
+BACKUP_REVIEWED = "reviewed"
+
+
+def empty_internal_coverage() -> Dict[str, Any]:
+    """The shape of ``internal_coverage``. Its counts arrive with sample selection (7.2)."""
+
+    return {"hosts_discovered": None, "hosts_scanned": None, "selection": "", "exclusions": []}
+
+
+def empty_ca_report_context() -> Dict[str, Any]:
+    return {
+        KEY_DEPTH: "",
+        KEY_BAND: "",
+        KEY_PROFILE_LABEL: "",
+        KEY_IS_EXPRESS: False,
+        KEY_USERS: None,
+        KEY_ENGAGEMENT_NAME: "",
+        KEY_ENGAGEMENT_NAME_ARTICLE: "",
+        KEY_EXPRESS_STATEMENT: "",
+        KEY_PRIOR_WAS_TIER: False,
+        KEY_NOT_PERFORMED: [],
+        KEY_EXCLUDED_BY_AGREEMENT: [],
+        KEY_CLOUD_NOT_ASSESSED: [],
+        KEY_CIS_LEVELS: [],
+        KEY_INTERNAL_COVERAGE: empty_internal_coverage(),
+        KEY_BACKUP_EVIDENCE: "",
+        KEY_EXPRESS_FINDINGS: empty_express_findings(),
+    }
+
+
+def prior_project_was_tier(project) -> bool:
+    """True when the client's most recent earlier assessment was sold as a tier."""
+
+    from ghostwriter.rolodex.models import Project
+
+    client_id = getattr(project, "client_id", None)
+    if not client_id:
+        return False
+    earlier = Project.objects.filter(client_id=client_id).select_related("project_type")
+    if getattr(project, "pk", None):
+        earlier = earlier.exclude(pk=project.pk)
+    start_date = getattr(project, "start_date", None)
+    if start_date:
+        earlier = earlier.filter(start_date__lte=start_date)
+    ca_name = ca_scope_rules.CA_PROJECT_TYPE_NAME.lower()
+    for candidate in earlier.order_by("-start_date", "-pk"):
+        type_name = str(getattr(candidate.project_type, "project_type", "") or "").strip().lower()
+        if type_name in ca_scope_rules.LEGACY_TIER_TYPE_NAMES:
+            return True
+        if type_name == ca_name:
+            # A project of the new type that still has no scope was a tier project.
+            return not candidate.is_ca_model
+    return False
+
+
+def _text_list(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item) for item in value if item not in (None, "")]
+
+
+def build_ca_report_context(project) -> Dict[str, Any]:
+    """Return every 5.8 project-level key for ``project``."""
+
+    context = empty_ca_report_context()
+    context[KEY_PRIOR_WAS_TIER] = prior_project_was_tier(project)
+    if not getattr(project, "is_ca_model", False):
+        return context
+
+    scope = project.ca_scope if isinstance(project.ca_scope, dict) else {}
+    resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
+    option_flags = resolved.get("option_flags") if isinstance(resolved.get("option_flags"), dict) else {}
+    is_express = project.ca_is_express
+
+    context[KEY_DEPTH] = project.ca_depth or ""
+    context[KEY_BAND] = project.ca_band or ""
+    context[KEY_PROFILE_LABEL] = project.ca_profile_label or ""
+    context[KEY_IS_EXPRESS] = is_express
+    context[KEY_USERS] = project.ca_users
+    context[KEY_ENGAGEMENT_NAME] = project.ca_engagement_name or ""
+    context[KEY_ENGAGEMENT_NAME_ARTICLE] = project.ca_engagement_name_article or ""
+    context[KEY_EXPRESS_STATEMENT] = ca_scope_rules.EXPRESS_STATEMENT if is_express else ""
+    context[KEY_NOT_PERFORMED] = _text_list(resolved.get("not_performed")) if is_express else []
+    context[KEY_CLOUD_NOT_ASSESSED] = _text_list(resolved.get("not_assessed"))
+
+    excluded = resolved.get("excluded_by_agreement")
+    if isinstance(excluded, list):
+        context[KEY_EXCLUDED_BY_AGREEMENT] = [
+            {"item": str(row.get("item") or ""), "reason": str(row.get("reason") or "")}
+            for row in excluded
+            if isinstance(row, dict) and row.get("item")
+        ]
+
+    level_two = set(_text_list(resolved.get("l2")))
+    context[KEY_CIS_LEVELS] = [
+        {
+            "platform": platform,
+            "benchmark": ca_scope_rules.platform_name(platform),
+            "level": CIS_LEVEL_ONE_AND_TWO if platform in level_two else CIS_LEVEL_ONE,
+        }
+        for platform in _text_list(resolved.get("l1"))
+    ]
+
+    coverage = empty_internal_coverage()
+    if project.ca_item_in_scope("int-sample") or project.ca_item_in_scope("int-full"):
+        nexpose_flags = option_flags.get("internal.nexpose")
+        if isinstance(nexpose_flags, dict):
+            coverage["selection"] = str(nexpose_flags.get("selection") or "")
+    context[KEY_INTERNAL_COVERAGE] = coverage
+
+    context[KEY_BACKUP_EVIDENCE] = BACKUP_SELF_REPORTED if is_express else BACKUP_REVIEWED
+    context[KEY_EXPRESS_FINDINGS] = build_express_findings(project)
+    return context

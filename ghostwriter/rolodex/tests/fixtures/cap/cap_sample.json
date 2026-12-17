@@ -1,0 +1,29 @@
+{
+  "dns": {"dns_cap_map": {"example.com": {"No DMARC record found": "Publish a DMARC record. Start with a policy of none.", "No SPF record found": "Publish an SPF record."}, "example.org": {"No DMARC record found": "Publish a DMARC record. Start with a policy of none."}}},
+  "osint": {"osint_cap_map": {"Exposed buckets found": {"recommendation": "Restrict access to cloud storage buckets. Review each one.", "score": 6}}},
+  "sql": {"sql_cap_map": {"Weak database credentials": {"recommendation": "Change default database passwords.", "score": "9"}}},
+  "snmp": {"snmp_cap_map": {"Default SNMP community strings": {"recommendation": "Change default community strings.", "score": 5}}},
+  "password": {
+    "policy_cap_map": {"corp.example.com": {"policy": {"score": 4, "length": "Raise the minimum length to 15.", "history": "Remember 24 passwords.", "skip": ""}, "fgpp": {"Admins": {"score": 7, "lockout": "Set a lockout threshold."}}}},
+    "badpass_cap_map": {"global": {"ignored": {"recommendation": "x", "score": 1}}, "corp.example.com": {"Administrator passwords cracked": {"recommendation": "Reset every cracked administrator password.", "score": 10}}, "lab.example.com": {"Administrator passwords cracked": {"recommendation": "Reset every cracked administrator password.", "score": 8}}}
+  },
+  "ad": {"ad_cap_map": {"corp.example.com": {"Stale accounts": {"recommendation": "Disable accounts unused for 90 days.", "score": 3}}, "lab.example.com": {"Stale accounts": {"recommendation": "Disable accounts unused for 90 days.", "score": 5}}}},
+  "ad_attack_paths": {"ad_attack_paths_cap_map": {"corp.example.com": {"Kerberoastable administrators": {"recommendation": "Remove SPNs from privileged accounts.", "score": 8}}}},
+  "endpoint": {"endpoint_cap_map": {"corp.example.com": {"Systems without antivirus": {"recommendation": "Deploy endpoint protection to every system.", "score": 7}}}},
+  "wireless": {"wireless_cap_map": {"Open networks": {"recommendation": "Remove or isolate open networks.", "score": 6}, "PSK": {"Weak PSK": {"recommendation": "Use a long random pre-shared key.", "score": 4}}, "junk": "ignored"}},
+  "nexpose": {"distilled": false, "nexpose_cap_map": [
+    {"issue": "Unsupported Windows Server", "action": "Replace unsupported operating systems.", "score": 9, "systems": "10.0.0.5\n10.0.0.6\n10.0.0.7"},
+    {"issue": "TLS 1.0 enabled", "action": "Disable TLS 1.0 and 1.1.", "score": 4, "systems": "203.0.113.10"},
+    {"issue": "", "action": "Apply vendor patches.", "score": 2, "systems": ["10.0.0.9", "10.0.0.10"]},
+    "junk"
+  ]},
+  "firewall": {"firewall_cap_map": [
+    {"issue": "Any-to-any rule", "solution": "Replace any-to-any rules with specific rules.", "score": 7, "devices": "FW-EDGE, FW-CORE"},
+    {"issue": "Telnet enabled", "recommendation": "Disable Telnet.", "score": 3.5, "devices": "FW-EDGE"}
+  ], "global": {"Firewall firmware is out of date": {"recommendation": "Upgrade firmware.", "score": 6}}},
+  "web": {"web_cap_map": [
+    {"issue": "SQL injection", "action": "Use parameterized queries.", "score": 8, "hosts": "portal.example.com"},
+    {"issue": "Missing security headers", "action": "Add the missing response headers.", "score": 5, "hosts": "portal.example.com, intranet.example.com"},
+    {"issue": "Verbose errors", "action": "Return generic error pages.", "score": null, "hosts": "portal.example.com"}
+  ]}
+}

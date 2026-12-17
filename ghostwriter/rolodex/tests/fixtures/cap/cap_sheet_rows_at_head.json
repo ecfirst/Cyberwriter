@@ -1,0 +1,162 @@
+{
+  "High Priority": [
+    {
+      "Issue": "Weak database credentials",
+      "Recommendation": "Change default database passwords.",
+      "Sev": "9",
+      "System(s)/Resource": "Various Systems",
+      "_score": 9.0
+    },
+    {
+      "Issue": "Administrator passwords cracked",
+      "Recommendation": "Reset every cracked administrator password.",
+      "Sev": "10",
+      "System(s)/Resource": "corp.example.com",
+      "_score": 10.0
+    },
+    {
+      "Issue": "Administrator passwords cracked",
+      "Recommendation": "Reset every cracked administrator password.",
+      "Sev": "8",
+      "System(s)/Resource": "lab.example.com",
+      "_score": 8.0
+    },
+    {
+      "Issue": "Kerberoastable administrators",
+      "Recommendation": "Remove SPNs from privileged accounts.",
+      "Sev": "8",
+      "System(s)/Resource": "corp.example.com",
+      "_score": 8.0
+    },
+    {
+      "Issue": "Unsupported Windows Server",
+      "Recommendation": "Replace unsupported operating systems.",
+      "Sev": "9",
+      "System(s)/Resource": "10.0.0.5\n10.0.0.6\n10.0.0.7",
+      "_score": 9.0
+    },
+    {
+      "Issue": "Any-to-any rule",
+      "Recommendation": "Replace any-to-any rules with specific rules.",
+      "Sev": "7",
+      "System(s)/Resource": "FW-EDGE, FW-CORE",
+      "_score": 7.0
+    },
+    {
+      "Issue": "SQL injection",
+      "Recommendation": "Use parameterized queries.",
+      "Sev": "8",
+      "System(s)/Resource": "portal.example.com",
+      "_score": 8.0
+    }
+  ],
+  "Lower Priority": [
+    {
+      "Issue": "Stale accounts",
+      "Recommendation": "Disable accounts unused for 90 days.",
+      "Sev": "3",
+      "System(s)/Resource": "corp.example.com",
+      "_score": 3.0
+    },
+    {
+      "Issue": "Apply vendor patches.",
+      "Recommendation": "Apply vendor patches.",
+      "Sev": "2",
+      "System(s)/Resource": "10.0.0.9, 10.0.0.10",
+      "_score": 2.0
+    },
+    {
+      "Issue": "Telnet enabled",
+      "Recommendation": "Disable Telnet.",
+      "Sev": "3.5",
+      "System(s)/Resource": "FW-EDGE",
+      "_score": 3.5
+    },
+    {
+      "Issue": "Verbose errors",
+      "Recommendation": "Return generic error pages.",
+      "Sev": "",
+      "System(s)/Resource": "portal.example.com",
+      "_score": null
+    }
+  ],
+  "Med Priority": [
+    {
+      "Issue": "Exposed buckets found",
+      "Recommendation": "Restrict access to cloud storage buckets. Review each one.",
+      "Sev": "6",
+      "System(s)/Resource": "Various Systems",
+      "_score": 6.0
+    },
+    {
+      "Issue": "Default SNMP community strings",
+      "Recommendation": "Change default community strings.",
+      "Sev": "5",
+      "System(s)/Resource": "Various Systems",
+      "_score": 5.0
+    },
+    {
+      "Issue": "Password policy doesn't follow best practice",
+      "Recommendation": "Raise the minimum length to 15.\nRemember 24 passwords.",
+      "Sev": "4",
+      "System(s)/Resource": "corp.example.com",
+      "_score": 4.0
+    },
+    {
+      "Issue": "Password policy doesn't follow best practice",
+      "Recommendation": "Set a lockout threshold.",
+      "Sev": "7",
+      "System(s)/Resource": "corp.example.com: Admins",
+      "_score": 7.0
+    },
+    {
+      "Issue": "Stale accounts",
+      "Recommendation": "Disable accounts unused for 90 days.",
+      "Sev": "5",
+      "System(s)/Resource": "lab.example.com",
+      "_score": 5.0
+    },
+    {
+      "Issue": "Systems without antivirus",
+      "Recommendation": "Deploy endpoint protection to every system.",
+      "Sev": "7",
+      "System(s)/Resource": "corp.example.com",
+      "_score": 7.0
+    },
+    {
+      "Issue": "Open networks",
+      "Recommendation": "Remove or isolate open networks.",
+      "Sev": "6",
+      "System(s)/Resource": "Wireless",
+      "_score": 6.0
+    },
+    {
+      "Issue": "Weak PSK",
+      "Recommendation": "Use a long random pre-shared key.",
+      "Sev": "4",
+      "System(s)/Resource": "Wireless",
+      "_score": 4.0
+    },
+    {
+      "Issue": "TLS 1.0 enabled",
+      "Recommendation": "Disable TLS 1.0 and 1.1.",
+      "Sev": "4",
+      "System(s)/Resource": "203.0.113.10",
+      "_score": 4.0
+    },
+    {
+      "Issue": "Firewall firmware is out of date",
+      "Recommendation": "Upgrade firmware.",
+      "Sev": "6",
+      "System(s)/Resource": "Firewall(s)",
+      "_score": 6.0
+    },
+    {
+      "Issue": "Missing security headers",
+      "Recommendation": "Add the missing response headers.",
+      "Sev": "5",
+      "System(s)/Resource": "portal.example.com, intranet.example.com",
+      "_score": 5.0
+    }
+  ]
+}

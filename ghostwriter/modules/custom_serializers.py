@@ -41,6 +41,7 @@ from ghostwriter.reporting.models import (
     Severity,
 )
 from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_METRIC_KEYS
+from ghostwriter.rolodex.ca_report_context import build_ca_report_context
 from ghostwriter.rolodex.data_parsers import (
     build_ad_risk_contrib,
     build_password_cap_display_map,
@@ -762,6 +763,8 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         raw_responses = instance.data_responses or {}
         workbook_data = instance.workbook_data or {}
         data["data_responses"] = self._format_data_responses(raw_responses, workbook_data)
+        # Profile, Depth and Size values (spec 5.8). Present on every project.
+        data.update(build_ca_report_context(instance))
         risk_rich_text_map = RiskScoreRangeMapping.get_risk_rich_text_map()
         self._apply_project_risk_rich_text(data.get("risks"), risk_rich_text_map)
         self._apply_workbook_risk_rich_text(data.get("workbook_data"), risk_rich_text_map)

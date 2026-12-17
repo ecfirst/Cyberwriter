@@ -74,6 +74,10 @@ PROJECT_SCOPING_CONFIGURATION: "OrderedDict[str, Dict[str, Any]]" = OrderedDict(
                         ("endpoint", "Endpoint"),
                         ("snmp", "SNMP"),
                         ("sql", "SQL"),
+                        ("shares", "File Shares"),
+                        ("virt_backup", "Virtualization & Backup"),
+                        ("system_configuration", "System Configuration"),
+                        ("db_benchmark", "Database Benchmark"),
                     ]
                 ),
             },
@@ -87,6 +91,7 @@ PROJECT_SCOPING_CONFIGURATION: "OrderedDict[str, Dict[str, Any]]" = OrderedDict(
                         ("ad", "AD"),
                         ("ad_attack_paths", "AD Attack Paths"),
                         ("password", "Password"),
+                        ("entra_identity", "Entra Identity"),
                     ]
                 ),
             },
@@ -111,6 +116,7 @@ PROJECT_SCOPING_CONFIGURATION: "OrderedDict[str, Dict[str, Any]]" = OrderedDict(
                     [
                         ("os", "OS"),
                         ("configuration", "Configuration"),
+                        ("rules", "Rule Review"),
                     ]
                 ),
             },
@@ -124,12 +130,70 @@ PROJECT_SCOPING_CONFIGURATION: "OrderedDict[str, Dict[str, Any]]" = OrderedDict(
                         ("cloud_management", "Cloud Management"),
                         ("iam_management", "IAM Management"),
                         ("system_configuration", "System Configuration"),
+                        ("m365", "Microsoft 365"),
+                        ("azure", "Azure"),
+                        ("aws", "AWS"),
+                        ("oci", "OCI"),
+                        ("gcp", "GCP"),
                     ]
                 ),
             },
         ),
     ]
 )
+
+# Cloud options of the Profile, Depth and Size model: one per benchmarked platform.
+CA_CLOUD_PLATFORM_OPTIONS: Tuple[str, ...] = ("m365", "azure", "aws", "oci", "gcp")
+
+# Options that exist only on a project with ``ca_scope`` set. A legacy (tier)
+# project never shows or selects them.
+CA_MODEL_ONLY_OPTIONS: "frozenset[Tuple[str, str]]" = frozenset(
+    {
+        ("internal", "shares"),
+        ("internal", "virt_backup"),
+        ("internal", "system_configuration"),
+        ("internal", "db_benchmark"),
+        ("iam", "entra_identity"),
+        ("firewall", "rules"),
+    }
+    | {("cloud", platform) for platform in CA_CLOUD_PLATFORM_OPTIONS}
+)
+
+# Options a new-model project replaces: Cloud is one option per platform, and
+# the CIS configuration benchmark sits under Internal.
+LEGACY_ONLY_OPTIONS: "frozenset[Tuple[str, str]]" = frozenset(
+    {
+        ("cloud", "cloud_management"),
+        ("cloud", "iam_management"),
+        ("cloud", "system_configuration"),
+    }
+)
+
+# Labels that differ on a new-model project.
+CA_MODEL_OPTION_LABELS: Dict[Tuple[str, str], str] = {
+    ("internal", "sql"): "Database",
+}
+
+
+def project_scoping_configuration(new_model: bool = False) -> "OrderedDict[str, Dict[str, Any]]":
+    """Return the scoping categories and options that apply to a project.
+
+    A legacy project gets today's options. A project with ``ca_scope`` set
+    gets the new-model options in place of the ones they replace.
+    """
+
+    hidden = LEGACY_ONLY_OPTIONS if new_model else CA_MODEL_ONLY_OPTIONS
+    configuration: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+    for category_key, category_data in PROJECT_SCOPING_CONFIGURATION.items():
+        options: "OrderedDict[str, str]" = OrderedDict()
+        for option_key, option_label in category_data.get("options", {}).items():
+            if (category_key, option_key) in hidden:
+                continue
+            if new_model:
+                option_label = CA_MODEL_OPTION_LABELS.get((category_key, option_key), option_label)
+            options[option_key] = option_label
+        configuration[category_key] = {"label": category_data.get("label", category_key), "options": options}
+    return configuration
 
 
 def default_project_scoping() -> Dict[str, Dict[str, bool]]:
@@ -165,6 +229,7 @@ def normalize_project_scoping(payload: Optional[Dict[str, Any]]) -> Dict[str, Di
             and normalized_category.get("selected")
             and "system_configuration" in normalized_category
             and "system_configuration" not in category_payload
+            and not any(category_payload.get(platform) for platform in CA_CLOUD_PLATFORM_OPTIONS)
         ):
             normalized_category["system_configuration"] = True
     return normalized
@@ -391,6 +456,11 @@ class ProjectType(models.Model):
         unique=True,
         help_text="Enter a project type (e.g. red team, penetration test)",
     )
+    is_active = models.BooleanField(
+        "Active",
+        default=True,
+        help_text="Clear to keep this type on the projects that have it but stop it being chosen for a new project",
+    )
 
     class Meta:
         ordering = ["project_type"]
@@ -485,6 +555,14 @@ class GeneralCapMapping(models.Model):
         help_text="Numeric score representing the severity or priority of the issue.",
     )
 
+    short_action = models.CharField(
+        "Short action",
+        max_length=140,
+        blank=True,
+        default="",
+        help_text="One line of action for the Express findings summary (140 characters at most)",
+    )
+
     class Meta:
         ordering = ["issue_text"]
         verbose_name = "General CAP mapping"
@@ -505,6 +583,14 @@ class DNSCapMapping(models.Model):
     cap_text = models.TextField(
         "Corrective action plan",
         help_text="Prescribed DNS CAP guidance displayed with the DNS finding.",
+    )
+
+    short_action = models.CharField(
+        "Short action",
+        max_length=140,
+        blank=True,
+        default="",
+        help_text="One line of action for the Express findings summary (140 characters at most)",
     )
 
     class Meta:
@@ -530,6 +616,14 @@ class DNSSOACapMapping(models.Model):
         help_text="Guidance presented when the SOA field is selected in DNS responses.",
     )
 
+    short_action = models.CharField(
+        "Short action",
+        max_length=140,
+        blank=True,
+        default="",
+        help_text="One line of action for the Express findings summary (140 characters at most)",
+    )
+
     class Meta:
         ordering = ["soa_field"]
         verbose_name = "DNS SOA CAP mapping"
@@ -551,6 +645,14 @@ class PasswordCapMapping(models.Model):
     cap_text = models.TextField(
         "Corrective action plan",
         help_text="Guidance presented when the setting is outside recommended bounds.",
+    )
+
+    short_action = models.CharField(
+        "Short action",
+        max_length=140,
+        blank=True,
+        default="",
+        help_text="One line of action for the Express findings summary (140 characters at most)",
     )
 
     class Meta:
@@ -637,6 +739,14 @@ class VulnerabilityMatrixEntry(models.Model):
         help_text="Optional grouping or category for the vulnerability.",
     )
 
+    short_action = models.CharField(
+        "Short action",
+        max_length=140,
+        blank=True,
+        default="",
+        help_text="One line of action for the Express findings summary (140 characters at most)",
+    )
+
     class Meta:
         ordering = ["vulnerability"]
         verbose_name = "Vulnerability matrix entry"
@@ -665,6 +775,14 @@ class WebIssueMatrixEntry(models.Model):
         blank=True,
         default="",
         help_text="Recommended fix or remediation guidance for the issue.",
+    )
+
+    short_action = models.CharField(
+        "Short action",
+        max_length=140,
+        blank=True,
+        default="",
+        help_text="One line of action for the Express findings summary (140 characters at most)",
     )
 
     class Meta:
@@ -738,6 +856,13 @@ class Project(models.Model):
         default=default_project_scoping,
         blank=True,
         help_text="Track the selected scoping categories and their sub-options",
+    )
+    ca_scope = models.JSONField(
+        "Cybersecurity Assessment Scope",
+        null=True,
+        blank=True,
+        default=None,
+        help_text="The Profile, Depth and Size scope record. Empty on a project scoped by tier",
     )
     slack_channel = models.CharField(
         "Project Slack Channel",
@@ -840,6 +965,98 @@ class Project(models.Model):
         return build_scoping_weight_distribution(getattr(self, "scoping", None))
 
     scoping_weights = property(get_scoping_weights)
+
+    # ------------------------------------------------------------------
+    # Profile, Depth and Size scope. Everything else reads these helpers,
+    # never the raw ``ca_scope`` JSON.
+    # ------------------------------------------------------------------
+
+    def _ca_scope_record(self) -> Dict[str, Any]:
+        scope = getattr(self, "ca_scope", None)
+        return scope if isinstance(scope, dict) and scope else {}
+
+    def _ca_resolved(self) -> Dict[str, Any]:
+        resolved = self._ca_scope_record().get("resolved")
+        return resolved if isinstance(resolved, dict) else {}
+
+    @property
+    def is_ca_model(self) -> bool:
+        """``True`` when this project is scoped by Profile, Depth and Size."""
+
+        return bool(self._ca_scope_record())
+
+    @property
+    def ca_depth(self) -> Optional[str]:
+        if not self.is_ca_model:
+            return None
+        depth = self._ca_scope_record().get("depth")
+        return "comprehensive" if depth == "comprehensive" else "express"
+
+    @property
+    def ca_is_express(self) -> bool:
+        return self.ca_depth == "express"
+
+    @property
+    def ca_users(self) -> Optional[int]:
+        if not self.is_ca_model:
+            return None
+        users = self._ca_scope_record().get("users")
+        return users if isinstance(users, int) and not isinstance(users, bool) else None
+
+    @property
+    def ca_band(self) -> Optional[str]:
+        if not self.is_ca_model:
+            return None
+        band = self._ca_resolved().get("band")
+        if band:
+            return str(band)
+        from ghostwriter.rolodex.ca_scope import band_for_users
+
+        return band_for_users(self.ca_users or 1)["id"]
+
+    @property
+    def ca_profile_label(self) -> Optional[str]:
+        if not self.is_ca_model:
+            return None
+        return self._ca_resolved().get("profile_label") or None
+
+    @property
+    def ca_engagement_name(self) -> Optional[str]:
+        if not self.is_ca_model:
+            return None
+        from ghostwriter.rolodex.ca_scope import engagement_name
+
+        return engagement_name(self.ca_depth)
+
+    @property
+    def ca_engagement_name_article(self) -> Optional[str]:
+        if not self.is_ca_model:
+            return None
+        from ghostwriter.rolodex.ca_scope import engagement_name_with_article
+
+        return engagement_name_with_article(self.ca_depth)
+
+    def ca_item_in_scope(self, item_id: str) -> bool:
+        """Return whether a model item is in scope. Always ``True`` on a legacy project."""
+
+        if not self.is_ca_model:
+            return True
+        return item_id in (self._ca_resolved().get("item_ids") or [])
+
+    def get_scoping_configuration(self):
+        """Return the scoping categories and options that apply to this project."""
+
+        return project_scoping_configuration(self.is_ca_model)
+
+    def apply_ca_scope(self, scope: Optional[Dict[str, Any]], *, set_scoping: bool = True) -> None:
+        """Store a scope record and, by default, set ``scoping`` to what it resolves to."""
+
+        from ghostwriter.rolodex.ca_scope import rebuild_scope
+
+        rebuilt = rebuild_scope(scope)
+        self.ca_scope = rebuilt
+        if rebuilt and set_scoping:
+            self.scoping = normalize_project_scoping(rebuilt["resolved"]["scoping"])
 
     class Meta:
         ordering = ["-start_date", "end_date", "client", "project_type"]

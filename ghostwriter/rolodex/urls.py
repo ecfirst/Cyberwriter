@@ -5,7 +5,7 @@ from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 
 # Ghostwriter Libraries
-from ghostwriter.rolodex import views, views_matrices, views_scan_processing
+from ghostwriter.rolodex import views, views_ca_scope, views_matrices, views_scan_processing
 
 app_name = "rolodex"
 
@@ -75,6 +75,16 @@ urlpatterns += [
         "ajax/codename/roll",
         views.roll_codename,
         name="ajax_roll_codename",
+    ),
+    path(
+        "ajax/ca-scope/preview",
+        views_ca_scope.ca_scope_preview,
+        name="ajax_ca_scope_preview",
+    ),
+    path(
+        "ajax/ca-scope/import",
+        views_ca_scope.ca_scope_import,
+        name="ajax_ca_scope_import",
     ),
     path(
         "ajax/project/toggle/<int:pk>",

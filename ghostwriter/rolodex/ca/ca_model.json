@@ -1,0 +1,403 @@
+{
+  "version": "Offering Structure Draft 2, pricing proposed 2026-12-14",
+  "source": "CybersecurityAssessments Docs/CA_ScopingForm_Reference.html (MODEL), pricing removed",
+  "bands": [
+    {
+      "id": "S",
+      "maxUsers": 250,
+      "sample": 32,
+      "label": "up to 250"
+    },
+    {
+      "id": "M",
+      "maxUsers": 1000,
+      "sample": 64,
+      "label": "251 to 1,000"
+    },
+    {
+      "id": "L",
+      "maxUsers": 5000,
+      "sample": 128,
+      "label": "1,001 to 5,000"
+    },
+    {
+      "id": "XL",
+      "maxUsers": null,
+      "sample": 256,
+      "label": "above 5,000",
+      "custom": true
+    }
+  ],
+  "providers": [
+    {
+      "id": "azure",
+      "name": "Azure"
+    },
+    {
+      "id": "aws",
+      "name": "AWS"
+    },
+    {
+      "id": "oci",
+      "name": "OCI"
+    },
+    {
+      "id": "gcp",
+      "name": "GCP"
+    }
+  ],
+  "items": [
+    {
+      "id": "eng-kickoff",
+      "area": "Engagement",
+      "name": "Kickoff, scheduling, access setup, client coordination",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "eng-prep",
+      "area": "Engagement",
+      "name": "Prep-work: client VM build and distribution, tool updates and configuration, connectivity troubleshooting, DCF review",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "ext-osint",
+      "area": "External",
+      "name": "OSINT standard pass",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "ext-dns",
+      "area": "External",
+      "name": "DNS health and email security records",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "ext-vuln",
+      "area": "External",
+      "name": "Vulnerability scanning, up to 16 addresses",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "ext-web",
+      "area": "External",
+      "name": "Web application scanning, one web site",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "ext-osint-depth",
+      "area": "External",
+      "name": "OSINT depth passes (breach credentials, usernames)",
+      "depth": "comprehensive",
+      "when": "always"
+    },
+    {
+      "id": "ext-validation",
+      "area": "External",
+      "name": "Manual validation of external vulnerabilities with known, available exploits",
+      "depth": "comprehensive",
+      "when": "always"
+    },
+    {
+      "id": "int-discovery",
+      "area": "Internal",
+      "name": "Live discovery of all internal hosts, sample selection",
+      "depth": "both",
+      "when": "internal"
+    },
+    {
+      "id": "int-sample",
+      "area": "Internal",
+      "name": "Credentialed vulnerability scanning of a sample of hosts",
+      "depth": "both",
+      "when": "internal"
+    },
+    {
+      "id": "int-full",
+      "area": "Internal",
+      "name": "Credentialed scanning of every server and infrastructure device, plus workstations sampled by build",
+      "depth": "comprehensive",
+      "when": "internal"
+    },
+    {
+      "id": "int-validation",
+      "area": "Internal",
+      "name": "Manual validation of internal vulnerabilities with known, available exploits",
+      "depth": "comprehensive",
+      "when": "internal"
+    },
+    {
+      "id": "int-cis",
+      "area": "Internal",
+      "name": "CIS configuration benchmark, up to 8 systems",
+      "npName": "CIS configuration benchmark (operating systems)",
+      "depth": "comprehensive",
+      "when": "internal"
+    },
+    {
+      "id": "int-endpoint",
+      "area": "Internal",
+      "name": "Endpoint",
+      "depth": "both",
+      "when": "endpoint"
+    },
+    {
+      "id": "int-iot",
+      "area": "Internal",
+      "name": "IoT and IoMT, up to 8 addresses",
+      "depth": "both",
+      "when": "q7"
+    },
+    {
+      "id": "int-db",
+      "area": "Internal",
+      "name": "SNMP and database discovery, database exposure review, SQL Server inventory",
+      "depth": "both",
+      "when": "q1"
+    },
+    {
+      "id": "int-snmp-write",
+      "area": "Internal",
+      "name": "SNMP write-access validation",
+      "depth": "comprehensive",
+      "when": "q1"
+    },
+    {
+      "id": "int-sql-user",
+      "area": "Internal",
+      "name": "SQL Server access as an ordinary domain user",
+      "depth": "comprehensive",
+      "when": "q2"
+    },
+    {
+      "id": "int-shares",
+      "area": "Internal",
+      "name": "Share permission validation and share discovery",
+      "depth": "both",
+      "when": "q2"
+    },
+    {
+      "id": "int-share-content",
+      "area": "Internal",
+      "name": "Share content sampling",
+      "depth": "comprehensive",
+      "when": "q2"
+    },
+    {
+      "id": "int-virt",
+      "area": "Internal",
+      "name": "Virtualization and backup: AD evidence and management-plane inventory",
+      "depth": "both",
+      "when": "q4"
+    },
+    {
+      "id": "int-hv-review",
+      "area": "Internal",
+      "name": "ESXi benchmark with vCenter and ESXi settings, or Hyper-V role review",
+      "depth": "comprehensive",
+      "when": "q4"
+    },
+    {
+      "id": "int-backup-q",
+      "area": "Internal",
+      "name": "Backup questionnaire",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "int-backup-ev",
+      "area": "Internal",
+      "name": "Backup evidence review",
+      "depth": "comprehensive",
+      "when": "always"
+    },
+    {
+      "id": "iam-ad",
+      "area": "IAM",
+      "name": "Active Directory audit, one domain: account hygiene, password policy, attack paths, ACL and legacy protocols",
+      "depth": "both",
+      "when": "q2"
+    },
+    {
+      "id": "iam-hash",
+      "area": "IAM",
+      "name": "Password hash cracking and analysis",
+      "depth": "comprehensive",
+      "when": "q2"
+    },
+    {
+      "id": "iam-entra",
+      "area": "IAM",
+      "name": "Entra identity baseline",
+      "depth": "both",
+      "when": "q8"
+    },
+    {
+      "id": "iam-hybrid",
+      "area": "IAM",
+      "name": "Hybrid identity checks",
+      "depth": "both",
+      "when": "q3"
+    },
+    {
+      "id": "iam-entra-hygiene",
+      "area": "IAM",
+      "name": "Entra account hygiene and password policy",
+      "depth": "both",
+      "when": "entraOnly"
+    },
+    {
+      "id": "wl-survey",
+      "area": "Wireless",
+      "name": "Survey and rogue detection, one facility",
+      "depth": "both",
+      "when": "q1"
+    },
+    {
+      "id": "wl-rogue-check",
+      "area": "Wireless",
+      "name": "Rogue access point validation against DHCP leases",
+      "depth": "comprehensive",
+      "when": "rogueCheck"
+    },
+    {
+      "id": "wl-settings",
+      "area": "Wireless",
+      "name": "Security settings and PSK review, one facility",
+      "depth": "both",
+      "when": "q5"
+    },
+    {
+      "id": "wl-segmentation",
+      "area": "Wireless",
+      "name": "Guest segmentation testing, one facility",
+      "npName": "Guest segmentation testing",
+      "depth": "comprehensive",
+      "when": "q5"
+    },
+    {
+      "id": "wl-psk-crack",
+      "area": "Wireless",
+      "name": "PSK capture and cracking",
+      "depth": "comprehensive",
+      "when": "q5"
+    },
+    {
+      "id": "fw-config",
+      "area": "Firewall",
+      "name": "OS version and configuration review, one firewall",
+      "depth": "both",
+      "when": "q6"
+    },
+    {
+      "id": "fw-rules",
+      "area": "Firewall",
+      "name": "Rule review with business justification, and complexity review, one firewall",
+      "npName": "Firewall rule review with business justification, and complexity review",
+      "depth": "comprehensive",
+      "when": "q6"
+    },
+    {
+      "id": "rep-report",
+      "area": "Reporting",
+      "name": "Assessment report, quality review and delivery call",
+      "depth": "both",
+      "when": "always"
+    },
+    {
+      "id": "rep-extra",
+      "area": "Reporting",
+      "name": "Additional report content for Comprehensive items",
+      "np": false,
+      "depth": "comprehensive",
+      "when": "always"
+    },
+    {
+      "id": "rep-cap",
+      "area": "Reporting",
+      "name": "Formal Corrective Action Plan",
+      "depth": "comprehensive",
+      "when": "always"
+    },
+    {
+      "id": "rep-brief",
+      "area": "Reporting",
+      "name": "Executive Brief",
+      "depth": "comprehensive",
+      "when": "always"
+    }
+  ],
+  "units": {
+    "extDomain": {
+      "name": "Additional external domain"
+    },
+    "extAddr64": {
+      "name": "External addresses: up to 64 in place of 16"
+    },
+    "extAddr256": {
+      "name": "External addresses: up to 256 in place of 16"
+    },
+    "webSite": {
+      "name": "Additional web site or application"
+    },
+    "adDomainExpress": {
+      "name": "Additional AD domain"
+    },
+    "adDomainComprehensive": {
+      "name": "Additional AD domain, with hash cracking"
+    },
+    "firewallExpress": {
+      "name": "Additional firewall: OS version and configuration review"
+    },
+    "firewallComprehensive": {
+      "name": "Additional firewall, with rule and complexity review"
+    },
+    "facility": {
+      "name": "Additional facility: survey and rogue detection"
+    },
+    "facilityWirelessExpress": {
+      "name": "Additional facility with wireless: survey plus settings and PSK review"
+    },
+    "facilityWirelessComprehensive": {
+      "name": "Additional facility with wireless: survey, settings, PSK review and guest segmentation"
+    },
+    "iotBlock": {
+      "name": "IoT and IoMT: further block of 8 addresses"
+    },
+    "foothold": {
+      "name": "Additional scanning foothold: a second client VM and its orchestration"
+    },
+    "cisBlock": {
+      "name": "CIS configuration benchmark: further block of 4 systems"
+    },
+    "hvPlatform": {
+      "name": "Additional vCenter or hypervisor platform"
+    }
+  },
+  "addons": {
+    "dbFirst": {
+      "name": "CIS database benchmark: first instance of an engine"
+    },
+    "dbFurther": {
+      "name": "CIS database benchmark: further instance of the same engine"
+    }
+  },
+  "included": {
+    "extDomains": 1,
+    "extAddresses": 16,
+    "webSites": 1,
+    "adDomains": 1,
+    "firewalls": 1,
+    "facilities": 1,
+    "iotAddresses": 8,
+    "footholds": 1,
+    "cisSystems": 8,
+    "hvPlatforms": 1
+  },
+  "scannedAssetCap": 1024
+}

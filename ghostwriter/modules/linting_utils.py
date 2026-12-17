@@ -22,6 +22,106 @@ LINTER_CONTEXT = {
         "end_day": 25,
         "end_year": 2021,
         "codename": "KABLE-01",
+        # Profile, Depth and Size values (rolodex/ca_report_context.py). The
+        # sample is an Express Hybrid assessment; a legacy project has the same
+        # keys with false or empty values.
+        "ca_depth": "express",
+        "ca_band": "M",
+        "ca_profile_label": "Hybrid",
+        "ca_is_express": True,
+        "ca_users": 600,
+        "ca_engagement_name": "Express Cybersecurity Assessment",
+        "ca_engagement_name_article": "an Express Cybersecurity Assessment",
+        "ca_express_statement": (
+            "This Express Cybersecurity Assessment covers every assessment area applicable to the "
+            "organization's environment, at reduced depth. It is not a comprehensive assessment. The "
+            "activities listed in Not Performed were outside the scope of this engagement and no "
+            "conclusion should be drawn about them."
+        ),
+        "ca_prior_was_tier": True,
+        "not_performed": [
+            "Manual validation of external vulnerabilities",
+            "Wireless segmentation testing",
+            "Firewall rule review and complexity analysis",
+        ],
+        "excluded_by_agreement": [
+            {"item": "IoT and IoMT device scanning", "reason": "Clinical network is under a change freeze"},
+        ],
+        "cloud_not_assessed": ["GCP"],
+        "cis_levels": [
+            {"platform": "m365", "benchmark": "Microsoft 365", "level": "Level 1"},
+            {"platform": "azure", "benchmark": "Azure", "level": "Levels 1 and 2"},
+        ],
+        "internal_coverage": {
+            "hosts_discovered": 412,
+            "hosts_scanned": 60,
+            "selection": "sample",
+            "exclusions": [{"host": "10.20.4.15", "reason": "Fragile medical device"}],
+        },
+        "backup_evidence": "self_reported",
+        "express_findings": {
+            "top": [
+                {
+                    "issue": "Domain administrator passwords were cracked",
+                    "area": "iam",
+                    "option": "password",
+                    "risk": "High",
+                    "affected": 1,
+                    "action": "Reset every cracked administrator password and require 15 or more characters.",
+                },
+                {
+                    "issue": "Unsupported operating systems are in use",
+                    "area": "internal",
+                    "option": "nexpose",
+                    "risk": "High",
+                    "affected": 7,
+                    "action": "Replace or isolate systems running operating systems the vendor no longer supports.",
+                },
+                {
+                    "issue": "No DMARC record is published",
+                    "area": "external",
+                    "option": "dns",
+                    "risk": "Low",
+                    "affected": 2,
+                    "action": "Publish a DMARC record with a policy of quarantine or reject.",
+                },
+            ],
+            "by_area": {
+                "external": [
+                    {
+                        "issue": "No DMARC record is published",
+                        "area": "external",
+                        "option": "dns",
+                        "risk": "Low",
+                        "affected": 2,
+                        "action": "Publish a DMARC record with a policy of quarantine or reject.",
+                    },
+                ],
+                "internal": [
+                    {
+                        "issue": "Unsupported operating systems are in use",
+                        "area": "internal",
+                        "option": "nexpose",
+                        "risk": "High",
+                        "affected": 7,
+                        "action": "Replace or isolate systems running operating systems the vendor no longer supports.",
+                    },
+                ],
+                "iam": [
+                    {
+                        "issue": "Domain administrator passwords were cracked",
+                        "area": "iam",
+                        "option": "password",
+                        "risk": "High",
+                        "affected": 1,
+                        "action": "Reset every cracked administrator password and require 15 or more characters.",
+                    },
+                ],
+                "wireless": [],
+                "firewall": [],
+                "cloud": [],
+            },
+        },
         "timezone": "America/Los_Angeles",
         "description": "<p>This is an assessment for Kabletown but targets NBC assets. The goal is to answer specific questions prior to Kabletown absorbing NBC.</p>",
         "description_rt": "",
@@ -64,12 +164,17 @@ LINTER_CONTEXT = {
                 "endpoint": True,
                 "snmp": False,
                 "sql": True,
+                "shares": True,
+                "virt_backup": True,
+                "system_configuration": True,
+                "db_benchmark": False,
             },
             "iam": {
                 "selected": True,
                 "ad": True,
                 "ad_attack_paths": True,
                 "password": True,
+                "entra_identity": True,
             },
             "wireless": {
                 "selected": True,
@@ -80,12 +185,18 @@ LINTER_CONTEXT = {
                 "selected": True,
                 "os": True,
                 "configuration": True,
+                "rules": False,
             },
             "cloud": {
                 "selected": True,
                 "cloud_management": True,
                 "iam_management": True,
                 "system_configuration": True,
+                "m365": True,
+                "azure": True,
+                "aws": False,
+                "oci": False,
+                "gcp": False,
             },
             "cloud_management": True,
             "iam_management": True,
@@ -214,7 +325,7 @@ LINTER_CONTEXT = {
                 ],
             },
             "sql": {
-                "subnets": "3 (Platinum)",
+                "subnets": "3",
                 "db_types": "MSSQL, MySQL, Oracle",
                 "total_open": 18,
                 "weak_creds": 4,
@@ -241,7 +352,7 @@ LINTER_CONTEXT = {
                 "combined_unique_high": 4,
             },
             "snmp": {
-                "subnets": "3 (Platinum)",
+                "subnets": "3",
                 "total_strings": 42,
                 "total_systems": 15,
                 "read_write_access": "yes",

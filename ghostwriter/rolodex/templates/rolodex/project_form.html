@@ -1,5 +1,5 @@
 {% extends "base_generic.html" %}
-{% load crispy_forms_tags %}
+{% load crispy_forms_tags static %}
 
 {% block pagetitle %}Project Form{% endblock %}
 
@@ -194,7 +194,8 @@
         const categoryKey = $(this).data('category');
         const categoryData = {selected: $(this).find('.scoping-category-toggle').prop('checked')};
         $(this).find('.scoping-option').each(function () {
-          categoryData[$(this).data('option')] = $(this).prop('checked');
+          const hidden = $(this).closest('.scoping-option-wrapper').hasClass('d-none');
+          categoryData[$(this).data('option')] = !hidden && $(this).prop('checked');
         });
         payload[categoryKey] = categoryData;
       });
@@ -208,7 +209,7 @@
       const $optionsWrapper = $(targetSelector);
       if ($toggle.prop('checked')) {
         $optionsWrapper.removeClass('d-none');
-        $optionsWrapper.find('.scoping-option').prop('checked', true);
+        $optionsWrapper.find('.scoping-option-wrapper').not('.d-none').find('.scoping-option').prop('checked', true);
       } else {
         $optionsWrapper.addClass('d-none');
         $optionsWrapper.find('.scoping-option').prop('checked', false);
@@ -262,20 +263,71 @@
     const projectTypeField = $('#id_project_type');
     const scopingHasExisting = $('#project-scoping').data('has-existing') === true || $('#project-scoping').data('has-existing') === 'true';
 
+    {% comment %}
+      A Cybersecurity Assessment is scoped by Profile, Depth and Size, not by a tier preset.
+      It shows the new-model options (one Cloud option per platform, the Internal additions)
+      in place of the ones they replace, and takes its ticks from the scope panel.
+    {% endcomment %}
+    const caTypeName = $('#project-ca-scope').data('type-name') || '';
+
+    function isCaProjectType() {
+      return !!caTypeName && projectTypeField.find('option:selected').text().trim() === caTypeName;
+    }
+
+    function setScopingModel(isCa) {
+      $('#project-scoping-groups .scoping-option-wrapper').each(function () {
+        const model = $(this).data('model');
+        const hide = (model === 'ca' && !isCa) || (model === 'legacy' && isCa);
+        $(this).toggleClass('d-none', hide);
+        if (hide) {
+          $(this).find('.scoping-option').prop('checked', false);
+        }
+        const $label = $(this).find('.form-check-label');
+        $label.text(isCa ? $label.data('ca-label') : $label.data('label'));
+      });
+      updateScopingField();
+    }
+
+    function applyScopingState(state) {
+      $('#project-scoping-groups .scoping-category').each(function () {
+        const categoryState = (state || {})[$(this).data('category')] || {};
+        const $toggle = $(this).find('.scoping-category-toggle');
+        const $optionsWrapper = $($toggle.data('target'));
+        $toggle.prop('checked', !!categoryState.selected);
+        $optionsWrapper.toggleClass('d-none', !categoryState.selected);
+        $optionsWrapper.find('.scoping-option').each(function () {
+          const hidden = $(this).closest('.scoping-option-wrapper').hasClass('d-none');
+          $(this).prop('checked', !hidden && !!categoryState[$(this).data('option')]);
+        });
+      });
+      updateScopingField();
+    }
+
+    window.caScopeForm = {
+      isCaProjectType: isCaProjectType,
+      applyScopingState: applyScopingState,
+      scopingHasExisting: scopingHasExisting,
+    };
+
     projectTypeField.on('change', function () {
       const selectedText = $(this).find('option:selected').text().trim();
-      if (selectedText) {
+      const isCa = isCaProjectType();
+      setScopingModel(isCa);
+      $(document).trigger('ca-scope:type-changed', [isCa]);
+      if (selectedText && !isCa) {
         applyScopingPreset(selectedText);
       }
     });
 
+    setScopingModel(isCaProjectType());
     if (!scopingHasExisting) {
       const initialType = projectTypeField.find('option:selected').text().trim();
-      if (initialType) {
+      if (initialType && !isCaProjectType()) {
         applyScopingPreset(initialType);
       }
     } else {
       updateScopingField();
     }
   </script>
+  <script src="{% static 'js/ca_scope_panel.js' %}"></script>
 {% endblock %}

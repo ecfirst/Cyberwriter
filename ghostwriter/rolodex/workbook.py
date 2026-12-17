@@ -841,6 +841,42 @@ QUESTION_SECTION_SCOPE_MAP: Dict[str, Tuple[str, str]] = {
 }
 
 
+# On a project scoped by Profile, Depth and Size, Cloud is one option per
+# benchmarked platform and the CIS configuration benchmark sits under
+# Internal. Each legacy option below is also treated as selected when one of
+# the listed new-model options is, so the code that gates on the legacy
+# option serves both kinds of project.
+_CLOUD_PLATFORM_OPTIONS: Tuple[Tuple[str, str], ...] = tuple(
+    ("cloud", platform) for platform in ("m365", "azure", "aws", "oci", "gcp")
+)
+SCOPING_OPTION_ALIASES: Dict[Tuple[str, str], Tuple[Tuple[str, str], ...]] = {
+    ("cloud", "cloud_management"): _CLOUD_PLATFORM_OPTIONS,
+    ("cloud", "iam_management"): _CLOUD_PLATFORM_OPTIONS,
+    ("cloud", "system_configuration"): (("internal", "system_configuration"),),
+}
+
+
+def scoping_option_selected(
+    scoping: Optional[Mapping[str, Any]], category_key: str, option_key: str
+) -> bool:
+    """Return ``True`` if ``option_key`` of ``category_key`` is selected in ``scoping``.
+
+    ``option_key`` may be ``"selected"`` to ask about the category itself. An
+    option is also selected when one of its ``SCOPING_OPTION_ALIASES`` is.
+    """
+
+    if not isinstance(scoping, Mapping):
+        return False
+    candidates = ((category_key, option_key),) + SCOPING_OPTION_ALIASES.get((category_key, option_key), ())
+    for candidate_category, candidate_option in candidates:
+        category = scoping.get(candidate_category)
+        if not isinstance(category, Mapping):
+            continue
+        if category.get("selected") and category.get(candidate_option):
+            return True
+    return False
+
+
 def has_any_scoping_selection(scoping: Optional[Mapping[str, Any]]) -> bool:
     """Return ``True`` if any scoping category or option has been selected.
 
@@ -876,10 +912,7 @@ def _section_in_scope(key: str, scoping: Optional[Mapping[str, Any]]) -> bool:
     if not has_any_scoping_selection(scoping):
         return True
     category_key, option_key = mapping
-    category = scoping.get(category_key) if isinstance(scoping, Mapping) else None
-    if not isinstance(category, Mapping):
-        return False
-    return bool(category.get("selected") and category.get(option_key))
+    return scoping_option_selected(scoping, category_key, option_key)
 
 
 DNS_SOA_FIELD_CHOICES = (

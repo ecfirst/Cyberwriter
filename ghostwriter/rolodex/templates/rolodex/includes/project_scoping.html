@@ -38,11 +38,12 @@
           <div class="p-3 scoping-options {% if not category.selected %}d-none{% endif %}" id="scoping-{{ category.key }}-options">
             <div class="row">
               {% for option in category.options %}
-                <div class="col-sm-6 col-md-4 mb-2">
+                <div class="col-sm-6 col-md-4 mb-2 scoping-option-wrapper" data-model="{{ option.model }}">
                   <div class="form-check">
                     <input class="form-check-input scoping-option" type="checkbox" id="scoping-{{ category.key }}-{{ option.key }}"
                            data-category="{{ category.key }}" data-option="{{ option.key }}" {% if option.selected %}checked{% endif %}>
-                    <label class="form-check-label" for="scoping-{{ category.key }}-{{ option.key }}">{{ option.label }}</label>
+                    <label class="form-check-label" for="scoping-{{ category.key }}-{{ option.key }}"
+                           data-label="{{ option.label }}" data-ca-label="{{ option.ca_label }}">{{ option.label }}</label>
                   </div>
                 </div>
               {% endfor %}

@@ -19,6 +19,7 @@ class VulnerabilityMatrixEntryResource(resources.ModelResource):
             "remediation_impact",
             "vulnerability_threat",
             "category",
+            "short_action",
         )
         export_order = fields
 
@@ -42,6 +43,7 @@ class WebIssueMatrixEntryResource(resources.ModelResource):
             "title",
             "impact",
             "fix",
+            "short_action",
         )
         export_order = fields
 

@@ -8,6 +8,7 @@ from collections import namedtuple
 from django import forms
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.db.models import Q
 from django.forms.models import BaseInlineFormSet, inlineformset_factory
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -32,8 +33,12 @@ from ghostwriter.commandcenter.forms import ExtraFieldsField
 from ghostwriter.commandcenter.models import GeneralConfiguration
 from ghostwriter.modules.custom_layout_object import CustomTab, Formset, SwitchToggle
 from ghostwriter.modules.reportwriter.forms import JinjaRichTextField
+from ghostwriter.rolodex import ca_scope as ca_scope_rules
 from ghostwriter.rolodex.models import (
+    CA_MODEL_ONLY_OPTIONS,
+    CA_MODEL_OPTION_LABELS,
     Deconfliction,
+    LEGACY_ONLY_OPTIONS,
     PROJECT_SCOPING_CONFIGURATION,
     Project,
     ProjectAssignment,
@@ -43,6 +48,7 @@ from ghostwriter.rolodex.models import (
     ProjectObjective,
     ProjectScope,
     ProjectTarget,
+    ProjectType,
     WhiteCard,
     default_project_scoping,
     normalize_project_scoping,
@@ -1319,6 +1325,7 @@ class ProjectForm(forms.ModelForm):
                 format="%Y-%m-%d",
             ),
             "scoping": forms.HiddenInput(),
+            "ca_scope": forms.HiddenInput(),
         }
         field_classes = {
             "description": JinjaRichTextField,
@@ -1327,6 +1334,14 @@ class ProjectForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         general_config = GeneralConfiguration.get_solo()
+        # A retired type stays on the projects that have it, and cannot be
+        # chosen for a new one.
+        current_type_id = getattr(self.instance, "project_type_id", None)
+        self.fields["project_type"].queryset = ProjectType.objects.filter(
+            Q(is_active=True) | Q(pk=current_type_id)
+        )
+        self.ca_project_type_name = ca_scope_rules.CA_PROJECT_TYPE_NAME
+        self.ca_scope_initial = self._build_ca_scope_initial()
         for field in self.fields:
             self.fields[field].widget.attrs["autocomplete"] = "off"
         self.fields["start_date"].widget.input_type = "date"
@@ -1369,6 +1384,9 @@ class ProjectForm(forms.ModelForm):
         self.scoping_display = self._build_scoping_display(scoping_initial)
         self.scoping_presets = PROJECT_TYPE_SCOPING_PRESETS
         self.scoping_has_existing = self._has_scoping_selection(scoping_initial)
+        self.ca_scope_differences = ca_scope_rules.scoping_differences(
+            getattr(self.instance, "ca_scope", None), scoping_initial
+        )
 
         # Design form layout with Crispy FormHelper
         self.helper = FormHelper()
@@ -1417,6 +1435,7 @@ class ProjectForm(forms.ModelForm):
                         Column("tags", css_class="form-group col-md-6 mb-0"),
                         css_class="form-row",
                     ),
+                    HTML("""{% include 'rolodex/includes/project_ca_scope.html' %}"""),
                     HTML("""{% include 'rolodex/includes/project_scoping.html' %}"""),
                     Field("description") if "description" in self.fields else None,
                     Field("collab_note") if "collab_note" in self.fields else None,
@@ -1459,10 +1478,19 @@ class ProjectForm(forms.ModelForm):
             options = []
             initial_data = scoping_payload.get(category_key, {})
             for option_key, option_label in category_data.get("options", {}).items():
+                option_id = (category_key, option_key)
+                if option_id in CA_MODEL_ONLY_OPTIONS:
+                    model = "ca"
+                elif option_id in LEGACY_ONLY_OPTIONS:
+                    model = "legacy"
+                else:
+                    model = "both"
                 options.append(
                     {
                         "key": option_key,
                         "label": option_label,
+                        "ca_label": CA_MODEL_OPTION_LABELS.get(option_id, option_label),
+                        "model": model,
                         "selected": bool(initial_data.get(option_key)),
                     }
                 )
@@ -1494,6 +1522,65 @@ class ProjectForm(forms.ModelForm):
                 code="invalid",
             ) from exc
         return self._coerce_scoping_payload(payload)
+
+    def _build_ca_scope_initial(self):
+        """Return what the scope panel needs to draw itself."""
+
+        scope = getattr(self.instance, "ca_scope", None)
+        if self.is_bound:
+            bound_value = self.data.get(self.add_prefix("ca_scope")) or self.data.get("ca_scope")
+            if bound_value:
+                try:
+                    scope = json.loads(bound_value)
+                except (TypeError, ValueError):
+                    pass
+        payload = {
+            "answers": None,
+            "adjustments": {},
+            "package_answers": None,
+            "providers": ca_scope_rules.load_model()["providers"],
+            "presets": ca_scope_rules.CA_PRESETS,
+        }
+        if isinstance(scope, dict) and scope:
+            payload["answers"] = ca_scope_rules.answers_from_record(scope)[0]
+            payload["adjustments"] = ca_scope_rules.clean_adjustments(scope.get("adjustments"))
+            if isinstance(scope.get("package_answers"), dict):
+                payload["package_answers"] = scope["package_answers"]
+        return payload
+
+    def clean_ca_scope(self):
+        scope_value = self.cleaned_data.get("ca_scope")
+        if isinstance(scope_value, str):
+            try:
+                scope_value = json.loads(scope_value) if scope_value.strip() else None
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    _("Unable to parse the provided scope."),
+                    code="invalid",
+                ) from exc
+        if not isinstance(scope_value, dict) or not scope_value:
+            return None
+        # Resolve again from the answers: nothing the browser sent as the
+        # resolved result is kept.
+        return ca_scope_rules.rebuild_scope(scope_value)
+
+    def clean(self):
+        cleaned_data = super().clean()
+        project_type = cleaned_data.get("project_type")
+        type_name = (getattr(project_type, "project_type", "") or "").strip()
+        if type_name == ca_scope_rules.CA_PROJECT_TYPE_NAME:
+            if not cleaned_data.get("ca_scope") and "ca_scope" not in self.errors:
+                self.add_error(
+                    "ca_scope",
+                    ValidationError(
+                        _("Enter the scope: the profile answers, the depth and the number of enabled users."),
+                        code="required",
+                    ),
+                )
+        elif "ca_scope" in cleaned_data:
+            # Only a Cybersecurity Assessment carries a scope record.
+            cleaned_data["ca_scope"] = None
+        return cleaned_data
 
     def clean_end_date(self):
         end_date = self.cleaned_data["end_date"]

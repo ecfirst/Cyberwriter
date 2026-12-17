@@ -1,0 +1,382 @@
+[
+  {
+    "name": "On-Premises / express",
+    "preset": "On-Premises",
+    "depth": "express",
+    "selected": [
+      "external.dns",
+      "external.nexpose",
+      "external.osint",
+      "external.web",
+      "firewall.configuration",
+      "firewall.os",
+      "iam.ad",
+      "iam.ad_attack_paths",
+      "iam.password",
+      "internal.endpoint",
+      "internal.iot_iomt",
+      "internal.nexpose",
+      "internal.shares",
+      "internal.snmp",
+      "internal.sql",
+      "internal.virt_backup",
+      "wireless.walkthru"
+    ],
+    "option_flags": {
+      "external.nexpose": {
+        "validation": false
+      },
+      "external.osint": {
+        "depth_pass": false
+      },
+      "internal.nexpose": {
+        "validation": false,
+        "selection": "sample",
+        "sample_size": 64
+      },
+      "internal.endpoint": {
+        "endpoint_mode": "ad"
+      },
+      "internal.snmp": {
+        "write_tested": false
+      },
+      "internal.sql": {
+        "user_access": false
+      },
+      "internal.shares": {
+        "content_sampling": false
+      },
+      "internal.virt_backup": {
+        "virtualization": true,
+        "platform_review": false,
+        "backup_evidence": "self_reported"
+      },
+      "iam.password": {
+        "hashes_cracked": false
+      },
+      "wireless.walkthru": {
+        "rogue_validation": false,
+        "client_networks": true,
+        "psk_crack": false
+      }
+    }
+  },
+  {
+    "name": "On-Premises / comprehensive",
+    "preset": "On-Premises",
+    "depth": "comprehensive",
+    "selected": [
+      "external.dns",
+      "external.nexpose",
+      "external.osint",
+      "external.web",
+      "firewall.configuration",
+      "firewall.os",
+      "firewall.rules",
+      "iam.ad",
+      "iam.ad_attack_paths",
+      "iam.password",
+      "internal.endpoint",
+      "internal.iot_iomt",
+      "internal.nexpose",
+      "internal.shares",
+      "internal.snmp",
+      "internal.sql",
+      "internal.system_configuration",
+      "internal.virt_backup",
+      "wireless.segmentation",
+      "wireless.walkthru"
+    ],
+    "option_flags": {
+      "external.nexpose": {
+        "validation": true
+      },
+      "external.osint": {
+        "depth_pass": true
+      },
+      "internal.nexpose": {
+        "validation": true,
+        "selection": "full",
+        "sample_size": 64
+      },
+      "internal.endpoint": {
+        "endpoint_mode": "ad"
+      },
+      "internal.snmp": {
+        "write_tested": true
+      },
+      "internal.sql": {
+        "user_access": true
+      },
+      "internal.shares": {
+        "content_sampling": true
+      },
+      "internal.virt_backup": {
+        "virtualization": true,
+        "platform_review": true,
+        "backup_evidence": "reviewed"
+      },
+      "iam.password": {
+        "hashes_cracked": true
+      },
+      "wireless.walkthru": {
+        "rogue_validation": true,
+        "client_networks": true,
+        "psk_crack": true
+      }
+    }
+  },
+  {
+    "name": "Hybrid / express",
+    "preset": "Hybrid",
+    "depth": "express",
+    "selected": [
+      "cloud.m365",
+      "external.dns",
+      "external.nexpose",
+      "external.osint",
+      "external.web",
+      "firewall.configuration",
+      "firewall.os",
+      "iam.ad",
+      "iam.ad_attack_paths",
+      "iam.entra_identity",
+      "iam.password",
+      "internal.endpoint",
+      "internal.iot_iomt",
+      "internal.nexpose",
+      "internal.shares",
+      "internal.snmp",
+      "internal.sql",
+      "internal.virt_backup",
+      "wireless.walkthru"
+    ],
+    "option_flags": {
+      "external.nexpose": {
+        "validation": false
+      },
+      "external.osint": {
+        "depth_pass": false
+      },
+      "internal.nexpose": {
+        "validation": false,
+        "selection": "sample",
+        "sample_size": 64
+      },
+      "internal.endpoint": {
+        "endpoint_mode": "ad"
+      },
+      "internal.snmp": {
+        "write_tested": false
+      },
+      "internal.sql": {
+        "user_access": false
+      },
+      "internal.shares": {
+        "content_sampling": false
+      },
+      "internal.virt_backup": {
+        "virtualization": true,
+        "platform_review": false,
+        "backup_evidence": "self_reported"
+      },
+      "iam.password": {
+        "hashes_cracked": false
+      },
+      "wireless.walkthru": {
+        "rogue_validation": false,
+        "client_networks": true,
+        "psk_crack": false
+      },
+      "cloud.m365": {
+        "cis_level": "1"
+      }
+    }
+  },
+  {
+    "name": "Hybrid / comprehensive",
+    "preset": "Hybrid",
+    "depth": "comprehensive",
+    "selected": [
+      "cloud.m365",
+      "external.dns",
+      "external.nexpose",
+      "external.osint",
+      "external.web",
+      "firewall.configuration",
+      "firewall.os",
+      "firewall.rules",
+      "iam.ad",
+      "iam.ad_attack_paths",
+      "iam.entra_identity",
+      "iam.password",
+      "internal.endpoint",
+      "internal.iot_iomt",
+      "internal.nexpose",
+      "internal.shares",
+      "internal.snmp",
+      "internal.sql",
+      "internal.system_configuration",
+      "internal.virt_backup",
+      "wireless.segmentation",
+      "wireless.walkthru"
+    ],
+    "option_flags": {
+      "external.nexpose": {
+        "validation": true
+      },
+      "external.osint": {
+        "depth_pass": true
+      },
+      "internal.nexpose": {
+        "validation": true,
+        "selection": "full",
+        "sample_size": 64
+      },
+      "internal.endpoint": {
+        "endpoint_mode": "ad"
+      },
+      "internal.snmp": {
+        "write_tested": true
+      },
+      "internal.sql": {
+        "user_access": true
+      },
+      "internal.shares": {
+        "content_sampling": true
+      },
+      "internal.virt_backup": {
+        "virtualization": true,
+        "platform_review": true,
+        "backup_evidence": "reviewed"
+      },
+      "iam.password": {
+        "hashes_cracked": true
+      },
+      "wireless.walkthru": {
+        "rogue_validation": true,
+        "client_networks": true,
+        "psk_crack": true
+      },
+      "cloud.m365": {
+        "cis_level": "1"
+      }
+    }
+  },
+  {
+    "name": "Cloud-Native / express",
+    "preset": "Cloud-Native",
+    "depth": "express",
+    "selected": [
+      "cloud.m365",
+      "external.dns",
+      "external.nexpose",
+      "external.osint",
+      "external.web",
+      "iam.entra_identity",
+      "internal.endpoint",
+      "internal.virt_backup"
+    ],
+    "option_flags": {
+      "external.nexpose": {
+        "validation": false
+      },
+      "external.osint": {
+        "depth_pass": false
+      },
+      "internal.nexpose": {
+        "validation": false,
+        "selection": "sample",
+        "sample_size": 64
+      },
+      "internal.endpoint": {
+        "endpoint_mode": "cloud"
+      },
+      "internal.snmp": {
+        "write_tested": false
+      },
+      "internal.sql": {
+        "user_access": false
+      },
+      "internal.shares": {
+        "content_sampling": false
+      },
+      "internal.virt_backup": {
+        "virtualization": false,
+        "platform_review": false,
+        "backup_evidence": "self_reported"
+      },
+      "iam.password": {
+        "hashes_cracked": false
+      },
+      "wireless.walkthru": {
+        "rogue_validation": false,
+        "client_networks": false,
+        "psk_crack": false
+      },
+      "cloud.m365": {
+        "cis_level": "1"
+      }
+    }
+  },
+  {
+    "name": "Cloud-Native / comprehensive",
+    "preset": "Cloud-Native",
+    "depth": "comprehensive",
+    "selected": [
+      "cloud.azure",
+      "cloud.m365",
+      "external.dns",
+      "external.nexpose",
+      "external.osint",
+      "external.web",
+      "iam.entra_identity",
+      "internal.endpoint",
+      "internal.virt_backup"
+    ],
+    "option_flags": {
+      "external.nexpose": {
+        "validation": true
+      },
+      "external.osint": {
+        "depth_pass": true
+      },
+      "internal.nexpose": {
+        "validation": false,
+        "selection": "sample",
+        "sample_size": 64
+      },
+      "internal.endpoint": {
+        "endpoint_mode": "cloud"
+      },
+      "internal.snmp": {
+        "write_tested": false
+      },
+      "internal.sql": {
+        "user_access": false
+      },
+      "internal.shares": {
+        "content_sampling": false
+      },
+      "internal.virt_backup": {
+        "virtualization": false,
+        "platform_review": false,
+        "backup_evidence": "reviewed"
+      },
+      "iam.password": {
+        "hashes_cracked": false
+      },
+      "wireless.walkthru": {
+        "rogue_validation": false,
+        "client_networks": false,
+        "psk_crack": false
+      },
+      "cloud.m365": {
+        "cis_level": "1"
+      },
+      "cloud.azure": {
+        "cis_level": "1"
+      }
+    }
+  }
+]

@@ -406,6 +406,69 @@ def default_if_none(value, default_value="", boolean=False):
     return value
 
 
+def plural(count, singular, plural_form=None):
+    """
+    Return the singular or plural word for a count: ``{{ count|plural("domain", "domains") }}``.
+
+    **Parameters**
+
+    ``count``
+        A number, or a list or other sized value whose length is the count
+    ``singular``
+        Word to return when the count is exactly one
+    ``plural_form``
+        Word to return otherwise (defaults to ``singular`` with an "s")
+    """
+    if plural_form is None:
+        plural_form = f"{singular}s"
+    if count is None or isinstance(count, jinja2.Undefined):
+        return plural_form
+    if isinstance(count, bool):
+        number = int(count)
+    elif isinstance(count, (int, float)):
+        number = count
+    elif isinstance(count, str):
+        try:
+            number = float(count.strip())
+        except ValueError as e:
+            raise InvalidFilterValue(f'Invalid count ("{count}") passed into the `plural()` filter') from e
+    else:
+        try:
+            number = len(count)
+        except TypeError as e:
+            raise InvalidFilterValue(f'Invalid count ("{count}") passed into the `plural()` filter') from e
+    return singular if number == 1 else plural_form
+
+
+def written_list(items, quote="'", conjunction="and"):
+    """
+    Write a list as prose: ``'a'``, ``'a' and 'b'``, ``'a', 'b' and 'c'``.
+
+    **Parameters**
+
+    ``items``
+        List of values to write out; empty values are skipped
+    ``quote``
+        Character placed on each side of every item (pass ``""`` for none)
+    ``conjunction``
+        Word placed before the last item
+    """
+    if items is None or isinstance(items, jinja2.Undefined):
+        return ""
+    if isinstance(items, str):
+        items = [items]
+    try:
+        values = [str(item).strip() for item in items if item not in (None, "")]
+    except TypeError as e:
+        raise InvalidFilterValue(f'Invalid list ("{items}") passed into the `written_list()` filter') from e
+    values = [f"{quote}{value}{quote}" for value in values if value]
+    if not values:
+        return ""
+    if len(values) == 1:
+        return values[0]
+    return f"{', '.join(values[:-1])} {conjunction} {values[-1]}"
+
+
 def filter_bhe_findings_by_domain(findings, domain_sid):
     """
     Filter a list of BloodHound Enterprise findings to return only those associated with a given domain.
