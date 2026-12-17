@@ -30,6 +30,10 @@
   var presets = initial.presets || {};
   var adjustments = initial.adjustments || {};
   var lastScope = null;
+  /* The options this panel last ticked from a resolved scope. Sent with the
+     form, so the server can tell a box the analyst changed from one that
+     only reflects an older set of answers. */
+  var appliedScoping = null;
   var requestNumber = 0;
   var timer = null;
 
@@ -141,7 +145,9 @@
       field.value = '';
       return;
     }
-    field.value = JSON.stringify({ form: readAnswers(), adjustments: submittedAdjustments() });
+    var submitted = { form: readAnswers(), adjustments: submittedAdjustments() };
+    if (appliedScoping) { submitted.applied_scoping = appliedScoping; }
+    field.value = JSON.stringify(submitted);
   }
 
   /* ---- controls that depend on the answers ---- */
@@ -342,6 +348,7 @@
   function useScope(data, applyOptions) {
     lastScope = data.scope;
     applyGates(data.gates, data.scope);
+    if (applyOptions) { appliedScoping = data.scope.resolved.scoping; }
     /* The add-on boxes are drawn again by the gates, so the field is too. */
     syncField();
     showMessages(data.errors || [], 'alert-warning', 'ca-scope-errors');
@@ -353,7 +360,8 @@
   }
 
   function preview(applyOptions, onDone) {
-    var number = ++requestNumber;
+    invalidate();
+    var number = requestNumber;
     var body = { answers: readAnswers(), adjustments: submittedAdjustments() };
     syncField();
     fetch(previewUrl, {
@@ -383,16 +391,25 @@
     });
   }
 
-  function schedule(applyOptions) {
+  function invalidate() {
+    /* Whatever is still on its way back was asked for before this moment:
+       its answer, its error and its message are all out of date. */
+    requestNumber += 1;
     window.clearTimeout(timer);
+  }
+
+  function schedule(applyOptions) {
+    /* The wait only puts off the request. What it replaces is out of date
+       now, not when the request finally goes. */
+    invalidate();
     timer = window.setTimeout(function () { preview(applyOptions); }, 250);
   }
 
   function importFile(file) {
     /* An import counts as a request: anything newer, a change to an input
        included, makes its answer out of date. */
-    var number = ++requestNumber;
-    window.clearTimeout(timer);
+    invalidate();
+    var number = requestNumber;
     var data = new FormData();
     data.append('file', file);
     fetch(importUrl, {
@@ -428,8 +445,7 @@
     panel.classList.toggle('d-none', !isCa);
     if (!isCa) {
       /* Leaving the type: whatever is still on its way back is out of date. */
-      requestNumber += 1;
-      window.clearTimeout(timer);
+      invalidate();
       field.value = '';
       return;
     }
@@ -472,6 +488,8 @@
   document.getElementById('ca-scope-apply').addEventListener('click', function () {
     if (lastScope) {
       form.applyScopingState(lastScope.resolved.scoping);
+      appliedScoping = lastScope.resolved.scoping;
+      syncField();
       renderDifferences(lastScope);
     }
   });

@@ -92,7 +92,9 @@ DOMAIN_STATUS = DomainStatus.objects.all()
 SERVER_STATUS = ServerStatus.objects.all()
 PROVIDERS = ServerProvider.objects.all()
 PROJECT_ROLES = ProjectRole.objects.all()
-PROJECT_TYPES = ProjectType.objects.all()
+# A "Cybersecurity Assessment" project cannot be saved without a scope, and
+# this command makes none, so it only picks the other types.
+PROJECT_TYPES = ProjectType.objects.exclude(project_type="Cybersecurity Assessment")
 SEVERITIES = Severity.objects.all()
 FINDING_TYPES = FindingType.objects.all()
 OBJ_PRIORITIES = ObjectivePriority.objects.all()

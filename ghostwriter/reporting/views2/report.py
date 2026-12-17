@@ -41,7 +41,7 @@ from ghostwriter.reporting.filters import ReportFilter, ReportTemplateFilter
 from ghostwriter.reporting.forms import ReportForm, ReportTemplateForm, SelectReportTemplateForm
 from ghostwriter.reporting.models import Archive, Finding, Report, ReportTemplate
 from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
-from ghostwriter.rolodex.models import Project, normalize_project_scoping
+from ghostwriter.rolodex.models import FirewallArtifactsError, Project, normalize_project_scoping
 from ghostwriter.rolodex.data_parsers import (
     has_open_nexpose_matrix_gaps,
     has_open_web_issue_matrix_gaps,
@@ -135,6 +135,9 @@ class ArchiveView(RoleBasedAccessControlMixin, DetailView):
                 "You do not have a Word or PowerPoint template selected and have not configured a default template.",
                 extra_tags="alert-danger",
             )
+        except FirewallArtifactsError:
+            logger.exception("Could not refresh the firewall results before archiving report %s", report_instance.id)
+            messages.error(self.request, STALE_FIREWALL_MESSAGE, extra_tags="alert-danger")
         except Exception:
             logger.exception("Error archiving report.")
             messages.error(
@@ -834,12 +837,48 @@ class ReportTemplateDownload(RoleBasedAccessControlMixin, SingleObjectMixin, Vie
         raise Http404
 
 STALE_FIREWALL_MESSAGE = (
-    "The firewall results were read under a different scope and could not be read again. "
+    "The firewall results are out of date and the uploaded firewall report could not be read again. "
     "Open the project, upload the firewall report again, then generate the report."
 )
 
 
-class GenerateReportBase(RoleBasedAccessControlMixin, SingleObjectMixin, View):
+class AuthorizedReportPreparationMixin:
+    """Prepare a report's project data, once the request is allowed to have the report.
+
+    This sits behind :class:`RoleBasedAccessControlMixin` in the class order,
+    so its ``dispatch`` is only reached after that mixin has checked the
+    login and the view's own ``test_func``. Anything that reads uploads
+    again, writes to the project or takes time belongs here, never before
+    the permission check.
+    """
+
+    def prepare_authorized_report(self, request, report):
+        """Bring the project's derived data up to date. Return a response to stop here."""
+
+        project = getattr(report, "project", None)
+        if project is None:
+            return None
+        # Firewall results read under a scope or tier the project no longer
+        # has are read again from the uploaded report before anything is
+        # generated, so a report never carries results from outside the scope.
+        try:
+            project.refresh_stale_firewall_artifacts()
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Could not refresh the firewall results for project %s", project.pk)
+            messages.error(request, STALE_FIREWALL_MESSAGE, extra_tags="alert-danger")
+            return redirect("reporting:report_detail", pk=report.pk)
+        return None
+
+    def dispatch(self, request, *args, **kwargs):
+        response = self.prepare_authorized_report(request, self.object)
+        if response is not None:
+            return response
+        return super().dispatch(request, *args, **kwargs)
+
+
+class GenerateReportBase(
+    RoleBasedAccessControlMixin, AuthorizedReportPreparationMixin, SingleObjectMixin, View
+):
     """Base class for report generation"""
     model = Report
     queryset = Report.objects.all().prefetch_related(
@@ -866,17 +905,9 @@ class GenerateReportBase(RoleBasedAccessControlMixin, SingleObjectMixin, View):
     def dispatch(self, request, *args, **kwargs):
         self.object = self.get_object()
         self.include_bloodhound = self.object.include_bloodhound_data
-        # Firewall results read under a scope the project no longer has are
-        # read again from the uploaded report before anything is generated,
-        # so a report never carries results from outside the scope.
-        project = getattr(self.object, "project", None)
-        if project is not None and request.user.is_authenticated:
-            try:
-                project.refresh_stale_firewall_artifacts()
-            except Exception:  # pylint: disable=broad-except
-                logger.exception("Could not refresh the firewall results for project %s", project.pk)
-                messages.error(request, STALE_FIREWALL_MESSAGE, extra_tags="alert-danger")
-                return redirect("reporting:report_detail", pk=self.object.pk)
+        # Nothing but reading happens here. The login and the report's own
+        # permission are checked next (RoleBasedAccessControlMixin), and only
+        # then is the project's data prepared (AuthorizedReportPreparationMixin).
         return super().dispatch(request, *args, **kwargs)
 
 class GenerateReportJSON(GenerateReportBase):

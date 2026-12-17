@@ -49,4 +49,9 @@ croniter==3.0.3
 cvss==3.2
 django-cryptography==1.1  # https://github.com/georgemarshall/django-cryptography
 openpyxl==3.1.5
+# Writes the Nexpose/Burp/firewall data workbooks (rolodex/data_parsers.py). Declared here
+# because it was only installed as a dependency of python-pptx, unpinned. Keep >= 3.3.1:
+# earlier releases turn "{=...}" strings into array formulas even with
+# strings_to_formulas=False (https://github.com/jmcnamara/XlsxWriter/issues/1212).
+XlsxWriter==3.3.6  # https://github.com/jmcnamara/XlsxWriter
 markdown==3.9

@@ -418,6 +418,12 @@ Q_CLUSTER = {
 # ------------------------------------------------------------------------------
 # Limits for the project-less Scan Processing page (rolodex/scan_processing.py).
 # The parsers load a whole export into memory, so the size limits also bound worker RAM.
+# Measured on a synthetic, finding-dense Nexpose export: about 7-8 MiB of worker RSS and
+# 0.45 s per MiB of XML (120 MiB -> 1.0 GiB peak, 52 s), and a stored result of about half
+# the XML size. Worst case for the queue container is therefore roughly
+# SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL x 8 x the Nexpose limit. Lower the limits or
+# the job count on small hosts; raise them only with that RAM available, and keep the
+# Scan Processing ``client_max_body_size`` in compose/production/nginx/nginx.conf in step.
 SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES = env.int(
     "SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES", default=200 * 1024 * 1024
 )
@@ -430,6 +436,38 @@ SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL = env.int("SCAN_PROCESSING_MAX_ACTIVE_JOB
 # Seconds an upload may wait in the queue, and seconds a worker may spend on it
 SCAN_PROCESSING_QUEUE_TIMEOUT = env.int("SCAN_PROCESSING_QUEUE_TIMEOUT", default=15 * 60)
 SCAN_PROCESSING_JOB_TIMEOUT = env.int("SCAN_PROCESSING_JOB_TIMEOUT", default=60 * 60)
+# Requests that may be in the upload/pre-validation stage at once (body being parsed and
+# checked, before a job is queued), per account and in total. The total also caps the
+# uploads one ASGI server process receives at once (rolodex/scan_processing_ingress.py).
+SCAN_PROCESSING_MAX_UPLOADING_PER_USER = env.int("SCAN_PROCESSING_MAX_UPLOADING_PER_USER", default=2)
+SCAN_PROCESSING_MAX_UPLOADING_GLOBAL = env.int("SCAN_PROCESSING_MAX_UPLOADING_GLOBAL", default=4)
+# Seconds an upload-stage reservation lives if its request never finishes
+SCAN_PROCESSING_UPLOAD_STAGE_TIMEOUT = env.int("SCAN_PROCESSING_UPLOAD_STAGE_TIMEOUT", default=10 * 60)
+# An upload's XML root element must start within this many bytes; only this much of a
+# file is parsed in the web request
+SCAN_PROCESSING_ROOT_SNIFF_BYTES = env.int("SCAN_PROCESSING_ROOT_SNIFF_BYTES", default=64 * 1024)
+# Largest result (generated workbook plus metrics) a single upload may produce. The
+# default leaves room for the result of a finding-dense export at the Nexpose limit.
+SCAN_PROCESSING_MAX_RESULT_BYTES = env.int("SCAN_PROCESSING_MAX_RESULT_BYTES", default=128 * 1024 * 1024)
+# Results kept in the cache (24 hours each) per account across all of its sessions, and
+# in total: both a count and a byte bound. The byte totals are Redis memory, so the
+# global byte bound is the most Redis RAM this feature can hold. A per-account byte
+# bound below SCAN_PROCESSING_MAX_RESULT_BYTES would make the largest results unkeepable.
+SCAN_PROCESSING_MAX_RETAINED_RESULTS_PER_USER = env.int(
+    "SCAN_PROCESSING_MAX_RETAINED_RESULTS_PER_USER", default=8
+)
+SCAN_PROCESSING_MAX_RETAINED_BYTES_PER_USER = env.int(
+    "SCAN_PROCESSING_MAX_RETAINED_BYTES_PER_USER", default=256 * 1024 * 1024
+)
+SCAN_PROCESSING_MAX_RETAINED_RESULTS_GLOBAL = env.int(
+    "SCAN_PROCESSING_MAX_RETAINED_RESULTS_GLOBAL", default=32
+)
+SCAN_PROCESSING_MAX_RETAINED_BYTES_GLOBAL = env.int(
+    "SCAN_PROCESSING_MAX_RETAINED_BYTES_GLOBAL", default=1024 * 1024 * 1024
+)
+# Total size of uploads parked on the media volume for workers. 0 derives it from the
+# limits above: SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL x the largest accepted upload.
+SCAN_PROCESSING_MAX_PARKED_BYTES = env.int("SCAN_PROCESSING_MAX_PARKED_BYTES", default=0)
 
 # SETTINGS
 # ------------------------------------------------------------------------------

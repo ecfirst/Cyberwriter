@@ -42,6 +42,8 @@ from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, parse_ip_t
 from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
     FIREWALL_AUDITS_KEY,
+    FIREWALL_PARSE_ERROR_KEY,
+    FIREWALL_SOURCE_KEY,
     FIREWALL_XML_FILE_NAME_KEY,
 )
 from ghostwriter.rolodex.workbook import AD_DOMAIN_METRICS
@@ -3130,6 +3132,29 @@ def _nipper_applicable_refs(
     return refs, normalized_tier
 
 
+def nipper_effective_audits(
+    project_type: Optional[str],
+    depth: Optional[str] = None,
+    audits: Optional[Iterable[str]] = None,
+) -> List[str]:
+    """Return the Nipper audits a firewall report is read under, whatever decides them.
+
+    This is the one value stored firewall results are compared with: it is the
+    same list for a scope, a depth or a legacy tier that read the same audits,
+    and a different one whenever the coverage differs.
+    """
+
+    return list(_nipper_applicable_refs(project_type, depth, audits)[0])
+
+
+class NipperParseError(Exception):
+    """The uploaded firewall report could not be read as a Nipper export.
+
+    Raised only when a caller asks for it (``strict=True``), so that a report
+    that could not be read is never mistaken for one with nothing to find.
+    """
+
+
 def parse_nipper_firewall_report_report_root(
     root: "ElementTree.Element",
     project_type: Optional[str],
@@ -3315,8 +3340,14 @@ def parse_nipper_firewall_report(
     project_type: Optional[str] = None,
     depth: Optional[str] = None,
     audits: Optional[Iterable[str]] = None,
+    strict: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Parse a Nipper XML export into normalized firewall findings."""
+    """Parse a Nipper XML export into normalized firewall findings.
+
+    With ``strict`` a report that cannot be read, is not XML, or is not a
+    Nipper export raises :class:`NipperParseError`. Without it those return
+    an empty list, as they always have.
+    """
 
     try:
         if hasattr(file_obj, "open"):
@@ -3332,12 +3363,20 @@ def parse_nipper_firewall_report(
         raw_bytes = file_obj.read()
     except Exception:  # pragma: no cover - unexpected I/O failure
         logger.info("Failed to read Nipper firewall report", exc_info=True)
+        if strict:
+            raise NipperParseError("The firewall report could not be read from storage.") from None
         return []
 
     try:
         root = ElementTree.fromstring(raw_bytes)
-    except ElementTree.ParseError:
+    except Exception as exc:  # pylint: disable=broad-except
+        # ParseError for malformed XML; defusedxml raises its own errors for
+        # entity and DTD tricks. Anything else is not expected here.
+        if not strict and not isinstance(exc, ElementTree.ParseError):
+            raise
         logger.info("Unable to parse Nipper firewall XML", exc_info=True)
+        if strict:
+            raise NipperParseError("The firewall report is not valid XML.") from None
         return []
 
     root_tag = getattr(root, "tag", "")
@@ -3348,6 +3387,12 @@ def parse_nipper_firewall_report(
             return parse_nipper_firewall_report_report_root(
                 root, project_type, raw_bytes=raw_bytes, depth=depth, audits=audits
             )
+
+    if strict and document_node is None and normalized_root_tag != "document":
+        # Neither export format. A file with no sections at all is not a
+        # Nipper report, and reading it as one would find nothing and say so.
+        if next(iter(root.iter("section")), None) is None:
+            raise NipperParseError("The firewall report is not a Nipper XML export.")
 
     document = document_node or root
     info_block = _find_child_element(document, "information")
@@ -4620,6 +4665,10 @@ def _format_system_label(finding: Dict[str, Any]) -> str:
     return label
 
 
+# Scanner identifiers kept for one vulnerability title in one scan.
+_NEXPOSE_IDS_PER_TITLE_MAX = 25
+
+
 def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Build summary metrics, top lists, and workbook bytes for Nexpose findings."""
 
@@ -4702,6 +4751,13 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
                 "count": 0,
             }
         unique_entries[unique_key]["count"] += 1
+        # The scanner's own identifier, so two vulnerabilities that share a
+        # title can still be told apart downstream.
+        vulnerability_id = str(entry.get("Vulnerability ID") or "").strip()
+        if vulnerability_id:
+            known_ids = unique_entries[unique_key].setdefault("ids", [])
+            if vulnerability_id not in known_ids and len(known_ids) < _NEXPOSE_IDS_PER_TITLE_MAX:
+                known_ids.append(vulnerability_id)
 
         cap_key = title.lower()
         cap_entry = cap_systems.get(cap_key)
@@ -4713,6 +4769,12 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
         if system_label and system_label not in cap_systems_seen[cap_key]:
             cap_systems_seen[cap_key].add(system_label)
             cap_entry["systems"].append(system_label)
+        if vulnerability_id and system_label:
+            id_systems = cap_entry.setdefault("ids", {})
+            if vulnerability_id in id_systems or len(id_systems) < _NEXPOSE_IDS_PER_TITLE_MAX:
+                labels = id_systems.setdefault(vulnerability_id, [])
+                if system_label not in labels:
+                    labels.append(system_label)
 
         bucket = host_counters.setdefault(host_identifier, {"high": 0, "med": 0, "low": 0})
         if severity >= 8:
@@ -4864,6 +4926,29 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
     return metrics_payload
 
 
+def _write_literal_cell(worksheet, row: int, col: int, value: Any, cell_format: Any = None):
+    """Write scanner-derived ``value`` to a worksheet cell without interpreting it (CW-12).
+
+    The Nexpose, Burp, and firewall workbooks hold untrusted text. ``worksheet.write()``
+    guesses a cell type from the value, and that guess is what turns ``=...`` (and, in
+    XlsxWriter releases before 3.3.1, ``{=...}`` even with ``strings_to_formulas``
+    disabled) into a formula, or a URL-looking string into a hyperlink. This picks the
+    type from the Python type instead: real numbers stay numeric, booleans stay
+    booleans, ``None`` is a blank formatted cell, and everything else is written with
+    ``write_string()``, which never produces a formula or a hyperlink. None of these
+    workbooks contain intentional formulas.
+    """
+    if value is None:
+        return worksheet.write_blank(row, col, None, cell_format)
+    if isinstance(value, bool):
+        return worksheet.write_boolean(row, col, value, cell_format)
+    if isinstance(value, (int, float)):
+        # NaN and infinity are not valid XLSX numbers; keep them as text.
+        if value == value and value not in (float("inf"), float("-inf")):
+            return worksheet.write_number(row, col, value, cell_format)
+    return worksheet.write_string(row, col, str(value), cell_format)
+
+
 def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Optional[str]:
     """Write an XLSX workbook for the processed Nexpose metrics to a temp file.
 
@@ -4896,9 +4981,18 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
     os.close(fd)
     # Cells hold scanner-derived text: never let xlsxwriter turn "=..." strings
     # into formulas or URL-looking strings into hyperlinks (CW-12).
+    # constant_memory keeps one row file per worksheet in ``tmpdir``. XlsxWriter does
+    # not remove the file of a sheet that never got a row, so they go to a private
+    # directory that is deleted below instead of accumulating in the system temp dir.
+    row_tmpdir = tempfile.TemporaryDirectory(prefix="nexpose_metrics_rows_")
     workbook = Workbook(
         output_path,
-        {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False},
+        {
+            "constant_memory": True,
+            "strings_to_formulas": False,
+            "strings_to_urls": False,
+            "tmpdir": row_tmpdir.name,
+        },
     )
 
     try:
@@ -4946,7 +5040,7 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
             width_tracker: Optional[Dict[int, int]] = None,
             sink: Optional[Callable[[int, int, Any, Any], None]] = None,
         ) -> None:
-            write_cell = sink or worksheet.write
+            write_cell = sink or (lambda r, c, v, f: _write_literal_cell(worksheet, r, c, v, f))
             for idx, header in enumerate(headers):
                 color = (header_colors[idx] if header_colors and idx < len(header_colors) else (header_colors[0] if header_colors else "#0066CC"))
                 write_cell(start_row, start_col + idx, header, get_header(color))
@@ -5087,7 +5181,7 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
         # Flush every buffered Executive Summary cell in row-major order --
         # required by constant_memory mode, see the docstring above.
         for (row, col), (value, fmt) in sorted(exec_cell_buffer.items()):
-            exec_ws.write(row, col, value, fmt)
+            _write_literal_cell(exec_ws, row, col, value, fmt)
 
         # autofit() requires the whole worksheet to be held in memory to
         # measure it, which constant_memory mode doesn't support.
@@ -5172,6 +5266,8 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
         except OSError:  # pragma: no cover - best-effort cleanup
             pass
         return None
+    finally:
+        row_tmpdir.cleanup()
 
     return output_path
 
@@ -5411,9 +5507,16 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
     os.close(fd)
     # Cells hold scanner-derived text: never let xlsxwriter turn "=..." strings
     # into formulas or URL-looking strings into hyperlinks (CW-12).
+    # Private directory for constant_memory row files; see the Nexpose renderer above.
+    row_tmpdir = tempfile.TemporaryDirectory(prefix="firewall_metrics_rows_")
     workbook = Workbook(
         output_path,
-        {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False},
+        {
+            "constant_memory": True,
+            "strings_to_formulas": False,
+            "strings_to_urls": False,
+            "tmpdir": row_tmpdir.name,
+        },
     )
 
     try:
@@ -5458,7 +5561,7 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
             width_tracker: Optional[Dict[int, int]] = None,
             sink: Optional[Callable[[int, int, Any, Any], None]] = None,
         ) -> None:
-            write_cell = sink or worksheet.write
+            write_cell = sink or (lambda r, c, v, f: _write_literal_cell(worksheet, r, c, v, f))
             for idx, header in enumerate(headers):
                 color = header_colors[idx] if header_colors and idx < len(header_colors) else "#0066CC"
                 write_cell(start_row, start_col + idx, header, get_header(color))
@@ -5544,7 +5647,7 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
         # Flush every buffered Executive Summary cell in row-major order --
         # required by constant_memory mode, see the docstring above.
         for (row, col), (value, fmt) in sorted(exec_cell_buffer.items()):
-            exec_ws.write(row, col, value, fmt)
+            _write_literal_cell(exec_ws, row, col, value, fmt)
 
         # autofit() requires the whole worksheet to be held in memory to
         # measure it, which constant_memory mode doesn't support -- the
@@ -5617,6 +5720,8 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
         except OSError:  # pragma: no cover - best-effort cleanup
             pass
         return None
+    finally:
+        row_tmpdir.cleanup()
 
     return output_path
 
@@ -5717,14 +5822,14 @@ def _render_web_metrics_workbook(metrics: Dict[str, Any]) -> Optional[bytes]:
             color = header_colors[idx] if header_colors and idx < len(header_colors) else (
                 header_colors[0] if header_colors else "#0066CC"
             )
-            worksheet.write(start_row, start_col + idx, header, get_header(color))
+            _write_literal_cell(worksheet, start_row, start_col + idx, header, get_header(color))
             if width_tracker is not None:
                 width_tracker[start_col + idx] = max(width_tracker.get(start_col + idx, 0), len(str(header)))
 
         for row_idx, row in enumerate(rows):
             fmt = band_fmt if row_idx % 2 == 1 else data_fmt
             for col_idx, value in enumerate(row):
-                worksheet.write(start_row + 1 + row_idx, start_col + col_idx, value, fmt)
+                _write_literal_cell(worksheet, start_row + 1 + row_idx, start_col + col_idx, value, fmt)
                 if width_tracker is not None:
                     width_tracker[start_col + col_idx] = max(
                         width_tracker.get(start_col + col_idx, 0), len(str(value or ""))
@@ -6356,6 +6461,39 @@ def _resolve_cached_or_fresh_parse(
     return result, False
 
 
+def resolve_project_type_name(project: "Project") -> Optional[str]:
+    """Return the tier or type name the parsers read a legacy project under."""
+
+    attribute_type = (getattr(project, "type", None) or "").strip()
+    if attribute_type:
+        return attribute_type
+
+    workbook_data = getattr(project, "workbook_data", None)
+    if isinstance(workbook_data, Mapping):
+        direct_type = (workbook_data.get("type") or "").strip()
+        if direct_type:
+            return direct_type
+
+        workbook_project = workbook_data.get("project")
+        if isinstance(workbook_project, Mapping):
+            project_type = (workbook_project.get("type") or "").strip()
+            if project_type:
+                return project_type
+
+    extra_fields = getattr(project, "extra_fields", None)
+    if isinstance(extra_fields, Mapping):
+        project_type = (extra_fields.get("type") or "").strip()
+        if project_type:
+            return project_type
+
+    project_type_obj = getattr(project, "project_type", None)
+    if project_type_obj:
+        project_type = (getattr(project_type_obj, "project_type", None) or "").strip()
+        if project_type:
+            return project_type
+    return None
+
+
 def build_project_artifacts(
     project: "Project", *, changed_file_ids: Optional[Set[int]] = None
 ) -> Dict[str, Any]:
@@ -6460,47 +6598,22 @@ def build_project_artifacts(
         for artifact_key, label in nexpose_definitions_by_key.items()
     }
 
-    def _resolve_project_type() -> Optional[str]:
-        attribute_type = (getattr(project, "type", None) or "").strip()
-        if attribute_type:
-            return attribute_type
-
-        workbook_data = getattr(project, "workbook_data", None)
-        if isinstance(workbook_data, Mapping):
-            direct_type = (workbook_data.get("type") or "").strip()
-            if direct_type:
-                return direct_type
-
-            workbook_project = workbook_data.get("project")
-            if isinstance(workbook_project, Mapping):
-                project_type = (workbook_project.get("type") or "").strip()
-                if project_type:
-                    return project_type
-
-        extra_fields = getattr(project, "extra_fields", None)
-        if isinstance(extra_fields, Mapping):
-            project_type = (extra_fields.get("type") or "").strip()
-            if project_type:
-                return project_type
-
-        project_type_obj = getattr(project, "project_type", None)
-        if project_type_obj:
-            project_type = (getattr(project_type_obj, "project_type", None) or "").strip()
-            if project_type:
-                return project_type
-        return None
-
-    project_type_value = _resolve_project_type()
+    project_type_value = resolve_project_type_name(project)
     # ``None`` on a legacy (tier) project, which keeps the tier map above.
     project_depth = getattr(project, "ca_depth", None)
     if not isinstance(project_depth, str):
         project_depth = None
     # The audits the scope allows, adjustments included. ``None`` on a legacy
-    # project. Recorded in the artifacts below, so a later change of scope can
-    # be told apart from the scope these results were read under.
+    # project, where the tier decides.
     firewall_audits = getattr(project, "ca_firewall_audits", None)
     if not isinstance(firewall_audits, list):
         firewall_audits = None
+    # What the firewall report is read under, whichever of those decides. It
+    # is recorded beside the results, so a later change of scope or of tier
+    # can be told apart from the policy these results were read under.
+    effective_firewall_audits = nipper_effective_audits(
+        project_type_value, project_depth, firewall_audits
+    )
 
     vulnerability_matrix = load_vulnerability_matrix()
     web_issue_matrix = load_web_issue_matrix()
@@ -6565,23 +6678,55 @@ def build_project_artifacts(
                 if issue_name:
                     missing_web_issue_matrix.add(issue_name)
         elif label == "firewall_xml.xml":
-            firewall_cache_key = f"firewall_xml:{data_file.pk}"
-            if firewall_audits is not None:
-                # The scope decides which audits are read, so a parse cached
-                # under one set of audits must not be reused under another.
-                firewall_cache_key = f"{firewall_cache_key}:{'+'.join(firewall_audits) or 'none'}"
-            elif project_depth:
-                firewall_cache_key = f"{firewall_cache_key}:{project_depth}"
-            parsed_firewall_xml, firewall_was_cached = _resolve_cached_or_fresh_parse(
-                data_file,
-                firewall_cache_key,
-                lambda: parse_nipper_firewall_report(
-                    data_file.file,
-                    project_type_value,
-                    depth=project_depth,
-                    audits=firewall_audits,
-                ),
+            # The audits decide what is read, for a scope and for a tier alike,
+            # so a parse cached under one set must not be reused under another.
+            firewall_cache_key = (
+                f"firewall_xml:{data_file.pk}:{'+'.join(effective_firewall_audits) or 'none'}"
             )
+            try:
+                firewall_modified = data_file.file.storage.get_modified_time(
+                    data_file.file.name
+                ).isoformat()
+            except Exception:  # pylint: disable=broad-except
+                firewall_modified = None
+            try:
+                # A failure raises, so it is never cached and never stored
+                # as a report with nothing in it.
+                parsed_firewall_xml, firewall_was_cached = _resolve_cached_or_fresh_parse(
+                    data_file,
+                    firewall_cache_key,
+                    lambda: parse_nipper_firewall_report(
+                        data_file.file,
+                        project_type_value,
+                        depth=project_depth,
+                        audits=firewall_audits,
+                        strict=True,
+                    ),
+                )
+            except NipperParseError as exc:
+                logger.warning(
+                    "Firewall XML upload '%s' for project ID=%s could not be read: %s",
+                    file_label,
+                    getattr(project, "id", "?"),
+                    exc,
+                )
+                artifacts[FIREWALL_XML_FILE_NAME_KEY] = data_file.filename
+                artifacts[FIREWALL_PARSE_ERROR_KEY] = {"file_id": data_file.pk, "message": str(exc)}
+                previous_source = previous_artifacts.get(FIREWALL_SOURCE_KEY)
+                if (
+                    isinstance(previous_source, dict)
+                    and previous_source.get("file_id") == data_file.pk
+                    and firewall_modified in (None, previous_source.get("modified"))
+                    and "firewall_findings" in previous_artifacts
+                ):
+                    # The same report, unreadable just now: what was read from
+                    # it before is kept, with the policy it was read under, so
+                    # it still shows as out of date if the policy has changed.
+                    artifacts["firewall_findings"] = previous_artifacts["firewall_findings"]
+                    artifacts[FIREWALL_SOURCE_KEY] = previous_source
+                    if isinstance(previous_artifacts.get(FIREWALL_AUDITS_KEY), list):
+                        artifacts[FIREWALL_AUDITS_KEY] = previous_artifacts[FIREWALL_AUDITS_KEY]
+                continue
             if firewall_was_cached:
                 logger.info(
                     "Reusing cached firewall XML parse for '%s' (project ID=%s, unchanged since last save)",
@@ -6597,8 +6742,13 @@ def build_project_artifacts(
                     len(parsed_firewall_xml) if parsed_firewall_xml is not None else "no",
                 )
             artifacts[FIREWALL_XML_FILE_NAME_KEY] = data_file.filename
-            if firewall_audits is not None:
-                artifacts[FIREWALL_AUDITS_KEY] = list(firewall_audits)
+            artifacts.pop(FIREWALL_PARSE_ERROR_KEY, None)
+            artifacts[FIREWALL_AUDITS_KEY] = list(effective_firewall_audits)
+            artifacts[FIREWALL_SOURCE_KEY] = {
+                "file_id": data_file.pk,
+                "modified": firewall_modified,
+                "policy": "scope" if firewall_audits is not None else "tier",
+            }
             if parsed_firewall_xml is not None:
                 artifacts["firewall_findings"] = parsed_firewall_xml
         elif label in NEXPOSE_ARTIFACT_DEFINITIONS:

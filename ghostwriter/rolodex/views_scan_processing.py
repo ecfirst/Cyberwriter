@@ -9,11 +9,15 @@ import logging
 from typing import Any, Dict, List, Optional
 
 # Django Imports
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.core.files import uploadhandler
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import render
 from django.urls import reverse
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from django.views.generic import View
 
 # 3rd Party Libraries
@@ -22,6 +26,7 @@ from django_q.tasks import async_task
 # Ghostwriter Libraries
 from ghostwriter.modules.shared import add_content_disposition_header
 from ghostwriter.rolodex import scan_processing as store
+from ghostwriter.rolodex import scan_processing_ingress as ingress
 from ghostwriter.rolodex.data_parsers import (
     summarize_nexpose_matrix_gaps,
     summarize_web_issue_matrix_gaps,
@@ -170,21 +175,78 @@ class ScanProcessingState(LoginRequiredMixin, View):
         return JsonResponse(_build_state(token))
 
 
+def _busy_response(message: str, status: int = 429) -> JsonResponse:
+    response = JsonResponse({"error": message}, status=status)
+    response["Retry-After"] = "60"
+    return response
+
+
+# ``csrf_exempt`` only moves the CSRF check, it does not remove it: the middleware's
+# own check reads ``request.POST``, which would parse (and spool to disk) the whole
+# multipart body with Django's default, unbounded upload handlers before this view
+# could install its own. The view therefore installs the bounded handler first and
+# then runs the same check through ``csrf_protect`` on ``_receive``. This is the
+# pattern Django documents for changing upload handlers on a CSRF-protected view.
+@method_decorator(csrf_exempt, name="dispatch")
 class ScanProcessingUpload(LoginRequiredMixin, View):
-    """Accept a Nexpose or Burp XML upload and queue it for background processing."""
+    """Accept a Nexpose or Burp XML upload and queue it for background processing.
+
+    Order of work, cheapest first, nothing expensive before a limit has been applied:
+    login (``LoginRequiredMixin``, no body read), declared ``Content-Length``, an
+    upload-stage reservation (per account and global, across sessions), then the
+    multipart parse through :class:`~ghostwriter.rolodex.scan_processing_ingress.ScanUploadHandler`
+    (which counts the bytes actually received), the CSRF check, form validation with
+    a bounded XML pre-read, and only then the processing admission and the queue.
+    """
 
     http_method_names = ["post"]
 
     def post(self, request, *args, **kwargs):
-        token = store.get_or_create_token(request)
-
-        # Refuse a body no supported upload could have before looking at the form.
+        # Refuse a body no supported upload could have before reading any of it.
         try:
             content_length = int(request.META.get("CONTENT_LENGTH") or 0)
         except (TypeError, ValueError):
             content_length = 0
         if content_length > store.max_request_bytes():
-            return JsonResponse({"error": "That file is too large to upload."}, status=413)
+            return JsonResponse({"error": ingress.TOO_LARGE_MESSAGE}, status=413)
+
+        request_id = store.new_job_id()
+        stage_keys, refused = store.acquire_upload_stage(request.user.pk, request_id)
+        if stage_keys is None:
+            if refused == "user":
+                return _busy_response(
+                    "You already have the maximum number of uploads in progress. "
+                    "Wait for one to finish."
+                )
+            return _busy_response(ingress.BUSY_MESSAGE)
+
+        try:
+            handler = ingress.ScanUploadHandler(
+                request,
+                max_file_bytes=max(store.max_upload_bytes(field) for field in store.UPLOAD_FIELD_SLOTS),
+                sniff_bytes=store.root_sniff_bytes(),
+            )
+            request.upload_handlers = [handler] + [
+                uploadhandler.load_handler(path, request) for path in settings.FILE_UPLOAD_HANDLERS
+            ]
+            return self._receive(request, handler)
+        finally:
+            store.release_upload_stage(stage_keys, request_id)
+
+    @method_decorator(csrf_protect)
+    def _receive(self, request, handler) -> JsonResponse:
+        """Runs after the CSRF check, which is what parsed the body."""
+        token = store.get_or_create_token(request)
+        upload_field = request.POST.get("upload_field")
+
+        if handler.refused == ingress.REFUSED_TOO_LARGE:
+            return JsonResponse({"error": handler.message}, status=413)
+        if handler.refused == ingress.REFUSED_INVALID:
+            label = store.UPLOAD_FIELD_LABELS.get(upload_field)
+            message = f"The file is not a {label} export." if label else handler.message
+            return JsonResponse({"error": message}, status=400)
+        if handler.refused:
+            return JsonResponse({"error": handler.message}, status=400)
 
         form = ScanProcessingUploadForm(request.POST, request.FILES)
         if not form.is_valid():
@@ -199,6 +261,11 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
         slot = store.UPLOAD_FIELD_SLOTS[upload_field]
         label = store.UPLOAD_FIELD_LABELS[upload_field]
         job_id = store.new_job_id()
+
+        # Do not accept (and parse) a file whose result could not be kept anyway.
+        full = store.retention_refusal(request.user.pk, token, slot)
+        if full:
+            return _busy_response(store.RETENTION_MESSAGES[full])
 
         # Atomic: at most one of several simultaneous requests for a slot gets past here.
         if not store.acquire_slot(token, slot, job_id, filename=upload.name):
@@ -224,10 +291,12 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
         storage_path = None
         try:
             store.cleanup_stale_uploads()
-            storage_path = store.save_temp_upload(upload)
+            storage_path = store.save_temp_upload(upload, job_id=job_id)
             # Make this job the slot's current generation *before* queueing: the worker
             # can start (and finish, in sync mode) before async_task returns.
             if not store.begin_job(token, slot, job_id, filename=upload.name):
+                # The workspace was cleared, or the slot lock was lost while the file
+                # was being stored; begin_job changed nothing and released the lock.
                 store.delete_temp_upload(storage_path)
                 store.release_admission(admission_keys, job_id)
                 return JsonResponse(
@@ -245,6 +314,15 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
                 admission_keys=admission_keys,
                 group="Scan Processing",
                 timeout=store.job_timeout(),
+            )
+        except store.ParkedStorageFull:
+            logger.warning("Scan Processing upload storage is full; refused %s", upload.name)
+            store.abort_job(token, slot, job_id)
+            store.release_admission(admission_keys, job_id)
+            return _busy_response(
+                "The server is out of space for uploads waiting to be processed. "
+                "Try again in a few minutes.",
+                status=503,
             )
         except Exception:
             logger.exception("Failed to queue Scan Processing upload %s", upload.name)

@@ -311,6 +311,22 @@ def process_scan_processing_upload(
             outcome = scan_processing.publish_result(token, slot, job_id, payload, xlsx_bytes)
             if outcome == scan_processing.PUBLISH_STALE:
                 status = "discarded"
+            elif outcome == scan_processing.PUBLISH_TOO_LARGE:
+                raise scan_processing.OutputTooLarge("Scan Processing result is too large to keep")
+            elif outcome in (
+                scan_processing.PUBLISH_QUOTA_USER,
+                scan_processing.PUBLISH_QUOTA_GLOBAL,
+            ):
+                scope = "user" if outcome == scan_processing.PUBLISH_QUOTA_USER else "global"
+                logger.warning(
+                    "Scan Processing result for %s not kept: %s retention quota reached",
+                    original_filename,
+                    scope,
+                )
+                error_message = (
+                    f"{original_filename} was processed, but its results could not be kept. "
+                    f"{scan_processing.RETENTION_MESSAGES[scope]}"
+                )
             elif outcome != scan_processing.PUBLISHED:
                 raise RuntimeError("Scan Processing results could not be stored in the cache")
             else:
@@ -321,6 +337,18 @@ def process_scan_processing_upload(
             "Rejected Scan Processing upload %s (field=%s): %s", original_filename, upload_field, exc
         )
         error_message = f"{original_filename} could not be processed. {exc}"
+    except scan_processing.OutputTooLarge as exc:
+        logger.warning(
+            "Scan Processing upload %s (field=%s) produced too much output: %s",
+            original_filename,
+            upload_field,
+            exc,
+        )
+        error_message = (
+            f"{original_filename} produced results larger than this server keeps "
+            f"({scan_processing.format_bytes(scan_processing.max_result_bytes())}). "
+            "Split the scan export and upload the parts separately."
+        )
     except Exception:
         logger.exception(
             "Failed to process Scan Processing upload %s (field=%s)",
@@ -375,3 +403,19 @@ def process_scan_processing_upload(
         status=status,
     )
     return {"status": status, "total_findings": total_findings}
+
+
+def scan_processing_housekeeping() -> Dict[str, int]:
+    """Reclaim what dead Scan Processing jobs left behind.
+
+    Runs on a Django-Q schedule (registered by ``ensure_scan_processing_schedule`` in
+    ``rolodex/signals.py`` after ``migrate``) and from the
+    ``scan_processing_housekeeping`` management command. It does not depend on any
+    further upload: parked files of workers that crashed or were killed at their time
+    limit, orphaned rendered workbooks, and retention-ledger entries whose results
+    the cache no longer holds are all removed here.
+    """
+    summary = scan_processing.run_housekeeping()
+    if any(summary.values()):
+        logger.info("Scan Processing housekeeping: %s", summary)
+    return summary

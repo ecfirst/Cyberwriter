@@ -383,3 +383,111 @@ test('an import that answers after a newer edit is dropped', async function () {
   assert.strictEqual(page.inputs.depth.value, 'comprehensive');
   assert.deepStrictEqual(page.messages(), []);
 });
+
+/* ---- second review (CW-07): out of date at once, not when the wait ends ---- */
+
+test('a newer edit invalidates outstanding import immediately, before debounce', async function () {
+  const page = makePage({ answers: SAVED });
+  page.chooseFile();
+  const upload = page.calls[page.calls.length - 1];
+  page.type('users', '955');
+  /* Deliberately do not call page.runTimers(). */
+  upload.answer(reply('imported', {
+    kind: 'scoping_file',
+    answers: { depth: 'express', users: 5 },
+    warnings: []
+  }));
+  await settle();
+  assert.strictEqual(page.submitted().form.users, '955');
+  assert.strictEqual(page.inputs.depth.value, 'comprehensive');
+  assert.deepStrictEqual(page.messages(), [], 'nothing is said to be loaded');
+});
+
+test('a newer edit invalidates an outstanding preview immediately, before debounce', async function () {
+  const page = makePage({ answers: SAVED });
+  page.calls[0].answer(reply('first'));
+  await settle();
+  page.type('users', '700');
+  page.runTimers();
+  const pending = page.calls[page.calls.length - 1];
+  const applied = page.state.applied.length;
+  const fieldBefore = page.inputs.extAddr.dataset.wanted;
+  page.type('users', '955');
+  /* The wait has not run: the request for 955 has not even been sent. */
+  pending.answer(reply('stale', {
+    errors: ['An old complaint.'],
+    gates: { open: {}, locked_yes: ['q1'], internal: false, platforms: [], providers: [] }
+  }));
+  await settle();
+  assert.strictEqual(page.byId['ca-scope-name'].textContent, 'first', 'the old result is not drawn');
+  assert.deepStrictEqual(page.messages('ca-scope-errors'), []);
+  assert.strictEqual(page.state.applied.length, applied, 'no options are ticked from it');
+  assert.strictEqual(page.inputs.extAddr.dataset.wanted, fieldBefore, 'no control is rebuilt from it');
+  assert.strictEqual(page.submitted().form.users, '955');
+  /* The request that replaces it still goes, and its answer is used. */
+  page.runTimers();
+  const latest = page.calls[page.calls.length - 1];
+  assert.strictEqual(latest.body.answers.users, '955');
+  latest.answer(reply('current'));
+  await settle();
+  assert.strictEqual(page.byId['ca-scope-name'].textContent, 'current');
+});
+
+test('a failed request that is out of date shows no error', async function () {
+  const page = makePage({ answers: SAVED });
+  page.calls[0].answer(reply('first'));
+  await settle();
+  page.chooseFile();
+  const upload = page.calls[page.calls.length - 1];
+  page.tick('q2', true);
+  upload.fail();
+  await settle();
+  assert.deepStrictEqual(page.messages(), []);
+  page.type('users', '701');
+  page.runTimers();
+  const pending = page.calls[page.calls.length - 1];
+  page.type('users', '702');
+  pending.fail();
+  await settle();
+  assert.deepStrictEqual(page.messages(), []);
+  assert.strictEqual(page.submitted().form.users, '702');
+});
+
+test('choosing a second file makes the first out of date', async function () {
+  const page = makePage({ answers: SAVED });
+  page.chooseFile();
+  const first = page.calls[page.calls.length - 1];
+  page.chooseFile();
+  const second = page.calls[page.calls.length - 1];
+  first.answer(reply('one', { kind: 'scoping_file', answers: { depth: 'express', users: 11 }, warnings: [] }));
+  await settle();
+  assert.strictEqual(page.submitted().form.users, 600);
+  second.answer(reply('two', { kind: 'scoping_file', answers: { depth: 'express', users: 22 }, warnings: [] }));
+  await settle();
+  assert.strictEqual(page.submitted().form.users, 22);
+});
+
+test('the options the panel ticked are sent, so the server can tell them from the analyst\'s', async function () {
+  const page = makePage({});
+  assert.ok(!('applied_scoping' in page.submitted()), 'nothing has been ticked from a scope yet');
+  const first = reply('first');
+  first.scope.resolved.scoping = { external: { selected: true, dns: true } };
+  page.calls[0].answer(first);
+  await settle();
+  assert.deepStrictEqual(page.state.applied, [{ external: { selected: true, dns: true } }]);
+  assert.deepStrictEqual(page.submitted().applied_scoping, { external: { selected: true, dns: true } });
+  /* A later edit whose preview never comes back: the answers are current,
+     and what was ticked is still said to come from the older scope. */
+  page.type('users', '955');
+  page.form.fire('submit', {});
+  assert.strictEqual(page.submitted().form.users, '955');
+  assert.deepStrictEqual(page.submitted().applied_scoping, { external: { selected: true, dns: true } });
+  /* An existing project is not ticked on opening, and sends no base. */
+  const saved = makePage({ answers: SAVED });
+  saved.state.scopingHasExisting = true;
+  saved.calls[0].answer(reply('saved'));
+  await settle();
+  assert.ok(!('applied_scoping' in saved.submitted()));
+  page.setType(false);
+  assert.strictEqual(page.field.value, '');
+});

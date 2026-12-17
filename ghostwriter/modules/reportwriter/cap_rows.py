@@ -294,9 +294,16 @@ class _Collector:
                     recommendation,
                     _system_names(entry.get("devices")),
                 )
+                # Which audit the finding came from: Vuln, Config, Rule or
+                # Complexity. The spreadsheet does not use it.
+                self.rows[-1]["source_type"] = stringify(entry.get("type"))
         global_entries = section.get("global")
         if isinstance(global_entries, dict):
+            first_global = len(self.rows)
             self.issue_entries("firewall", global_entries, lambda _issue: "Firewall(s)")
+            for row in self.rows[first_global:]:
+                # From the firewall questions, not from an uploaded report.
+                row["source_type"] = "questionnaire"
 
     def web(self, cap: Dict[str, Any]) -> None:
         section = cap.get("web")

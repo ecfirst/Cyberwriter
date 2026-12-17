@@ -17,6 +17,7 @@ from ghostwriter.modules.reportwriter import prepare_jinja2_env
 from ghostwriter.reporting.views2.report import EXPRESS_NO_CAP_MESSAGE
 from ghostwriter.rolodex import ca_scope
 from ghostwriter.rolodex.ca_report_context import CA_CONTEXT_KEYS
+from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 
 PASSWORD = "SuperNaturalReporting!"
 
@@ -91,7 +92,7 @@ class SerializerTests(TestCase):
         cls.org, cls.project, cls.report = GenerateMockProject()
 
     def data(self, scope):
-        self.project.apply_ca_scope(scope)
+        apply_scope(self.project, scope)
         self.project.save()
         return FullProjectSerializer(self.project).data["project"]
 
@@ -134,7 +135,7 @@ class ExpressCapTests(TestCase):
 
     def set_scope(self, scope):
         project = self.report.project
-        project.apply_ca_scope(scope)
+        apply_scope(project, scope)
         project.save()
 
     def test_xlsx_refused_on_express(self):

@@ -220,9 +220,11 @@
     }
 
     const formData = new FormData();
-    formData.append('file', file);
+    // The scanner goes before the file: the server may stop reading a file it refuses,
+    // and it can only word the reason precisely for fields it has already received.
     formData.append('upload_field', uploadField);
     formData.append('token', token);
+    formData.append('file', file);
 
     setButtonLoading(button, 'Uploading...');
     fetch(uploadUrl, {

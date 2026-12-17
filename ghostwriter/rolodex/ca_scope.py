@@ -1337,6 +1337,38 @@ def scoping_from_scope(scope: Any) -> Dict[str, Dict[str, bool]]:
     return rebuilt["resolved"]["scoping"]
 
 
+def merge_submitted_scoping(posted: Any, base: Any, derived: Any) -> Dict[str, Dict[str, bool]]:
+    """Return the scoping options to store for a submitted project form.
+
+    ``derived`` is what the scope just validated resolves to. ``posted`` is
+    the state of the checkboxes, and ``base`` is what those checkboxes were
+    last set to from a scope: the options the panel applied, or the stored
+    scope's, or nothing on a new project.
+
+    A box that differs from ``base`` was changed by the analyst, and is kept
+    as posted. A box that still matches ``base`` was not, so it only reflects
+    the answers ``base`` came from, and takes the value the final answers
+    give. That keeps a deliberate override and drops a stale tick left by a
+    preview that never came back.
+    """
+
+    from ghostwriter.rolodex.models import (  # pylint: disable=import-outside-toplevel
+        normalize_project_scoping,
+    )
+
+    posted_state = normalize_project_scoping(posted if isinstance(posted, Mapping) else None)
+    derived_state = normalize_project_scoping(derived if isinstance(derived, Mapping) else None)
+    base_state = normalize_project_scoping(base if isinstance(base, Mapping) else None)
+    merged: Dict[str, Dict[str, bool]] = {
+        category: dict(options) for category, options in derived_state.items()
+    }
+    for category, options in posted_state.items():
+        for option, value in options.items():
+            if bool(value) != bool(base_state.get(category, {}).get(option)):
+                merged.setdefault(category, {})[option] = bool(value)
+    return normalize_project_scoping(merged)
+
+
 def scoping_differences(scope: Any, scoping: Any) -> List[Dict[str, Any]]:
     """List the options where ``scoping`` differs from what ``scope`` resolves to."""
 

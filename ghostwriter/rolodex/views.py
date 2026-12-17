@@ -96,6 +96,7 @@ from ghostwriter.rolodex.models import (
     ClientInvite,
     ClientNote,
     Deconfliction,
+    FirewallArtifactsError,
     ObjectivePriority,
     ObjectiveStatus,
     Project,
@@ -8138,12 +8139,24 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
                 # Save the parent form – will rollback if a child fails validation
                 obj = form.save(commit=False)
                 obj.save()
-                # A change of scope can change which firewall audits are in
-                # scope. The results are read again from the uploaded report
-                # in this same transaction, so the scope and what was derived
-                # under it are saved together or not at all.
-                if obj.refresh_stale_firewall_artifacts():
-                    logger.info("Rebuilt firewall results for project %s after a scope change", obj.pk)
+                # A change of scope or of type can change which firewall
+                # audits are read. The results are read again from the
+                # uploaded report in this same transaction. If that fails the
+                # project is still saved: its results stay marked out of
+                # date, and no report is generated from them until the
+                # firewall report can be read.
+                try:
+                    if obj.refresh_stale_firewall_artifacts():
+                        logger.info("Rebuilt firewall results for project %s after a scope change", obj.pk)
+                except FirewallArtifactsError as exc:
+                    logger.warning("Firewall results for project %s are out of date: %s", obj.pk, exc)
+                    messages.warning(
+                        self.request,
+                        "The project was saved, but its firewall results are out of date and the uploaded "
+                        "firewall report could not be read again. Upload the firewall report again before "
+                        "generating a report.",
+                        extra_tags="alert-warning",
+                    )
                 try:
                     self.assignments.save()
                     form.save_m2m()

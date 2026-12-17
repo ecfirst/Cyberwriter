@@ -30,6 +30,7 @@ from ghostwriter.rolodex.ca_report_context import build_ca_report_context
 from ghostwriter.rolodex.constants import FIREWALL_AUDITS_KEY
 from ghostwriter.rolodex.forms_project import ProjectForm
 from ghostwriter.rolodex.models import Project, ProjectDataFile, ProjectType
+from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 
 PASSWORD = "SuperNaturalReporting!"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -275,18 +276,18 @@ class ProjectModelGuardTests(TestCase):
         self.assertIn("ca_scope", raised.exception.message_dict)
 
     def test_converting_a_scoped_project_to_a_tier_is_refused_until_the_scope_goes(self):
-        project = ProjectFactory(project_type=ca_type())
-        project.apply_ca_scope(record_for())
+        project = ProjectFactory()
+        apply_scope(project, record_for())
         project.save()
         project.project_type = ProjectTypeFactory(project_type="Platinum")
         with self.assertRaises(ValidationError):
             project.full_clean(exclude=["extra_fields"])
-        project.apply_ca_scope(None)
+        apply_scope(project, None)
         project.full_clean(exclude=["extra_fields"])
 
     def test_a_record_saved_as_it_is_now_is_left_alone(self):
         # A project of the new type saved before it had a scope.
-        project = ProjectFactory(project_type=ca_type())
+        project = ProjectFactory()
         project.codename = "RENAMED"
         project.full_clean(exclude=["extra_fields"])
         legacy = ProjectFactory()
@@ -295,7 +296,7 @@ class ProjectModelGuardTests(TestCase):
     def test_apply_scope_refuses_a_bad_record(self):
         project = ProjectFactory()
         with self.assertRaises(ca_scope.CaScopeError):
-            project.apply_ca_scope({"depth": "invalid", "users": 0})
+            apply_scope(project, {"depth": "invalid", "users": 0})
         self.assertIsNone(project.ca_scope)
 
 
@@ -586,8 +587,8 @@ class AdjustmentAttributionTests(TestCase):
 
 class BackupEvidenceTests(TestCase):
     def context(self, depth, adjustments=None):
-        project = ProjectFactory(project_type=ca_type())
-        project.apply_ca_scope({"form": answers_for("On-Premises", depth), "adjustments": adjustments or {}})
+        project = ProjectFactory()
+        apply_scope(project, {"form": answers_for("On-Premises", depth), "adjustments": adjustments or {}})
         project.save()
         flag = project.ca_scope["resolved"]["option_flags"]["internal.virt_backup"]["backup_evidence"]
         value = build_ca_report_context(project)["backup_evidence"]
@@ -712,8 +713,8 @@ class FirewallAuditTests(TestCase):
                 self.assertNotIn(complexity, parse(project_type="gold"))
 
     def project(self, depth, adjustments=None, xml=NIPPER_REPORT_ROOT):
-        project = ProjectFactory(project_type=ca_type())
-        project.apply_ca_scope({"form": answers_for("On-Premises", depth), "adjustments": adjustments or {}})
+        project = ProjectFactory()
+        apply_scope(project, {"form": answers_for("On-Premises", depth), "adjustments": adjustments or {}})
         project.save()
         ProjectDataFile.objects.create(
             project=project,
@@ -741,7 +742,7 @@ class FirewallAuditTests(TestCase):
     def test_a_change_of_scope_makes_the_results_stale_and_a_refresh_reads_them_again(self):
         project = self.project("comprehensive")
         self.assertEqual(len(self.complexity(project)), 1)
-        project.apply_ca_scope({"form": answers_for("On-Premises", "comprehensive"), "adjustments": REMOVE_RULES})
+        apply_scope(project, {"form": answers_for("On-Premises", "comprehensive"), "adjustments": REMOVE_RULES})
         project.save()
         self.assertTrue(project.firewall_artifacts_stale)
         self.assertTrue(project.refresh_stale_firewall_artifacts())
@@ -760,7 +761,7 @@ class FirewallAuditTests(TestCase):
         ) as spy:
             project.rebuild_data_artifacts()
             self.assertEqual(spy.call_count, 0, "an unchanged scope reuses the cached parse")
-            project.apply_ca_scope({"form": answers_for("On-Premises", "express"), "adjustments": ADD_RULES})
+            apply_scope(project, {"form": answers_for("On-Premises", "express"), "adjustments": ADD_RULES})
             project.save()
             self.assertTrue(project.refresh_stale_firewall_artifacts())
             self.assertEqual(spy.call_count, 1)
@@ -773,8 +774,8 @@ class FirewallAuditTests(TestCase):
         project.data_artifacts.pop(FIREWALL_AUDITS_KEY)
         self.assertTrue(project.firewall_artifacts_stale)
         # No firewall report, nothing to be stale.
-        bare = ProjectFactory(project_type=ca_type())
-        bare.apply_ca_scope({"form": answers_for("On-Premises", "express")})
+        bare = ProjectFactory()
+        apply_scope(bare, {"form": answers_for("On-Premises", "express")})
         self.assertFalse(bare.firewall_artifacts_stale)
         self.assertFalse(ProjectFactory().firewall_artifacts_stale)
 
@@ -807,7 +808,8 @@ class FirewallAuditTests(TestCase):
         project.rebuild_data_artifacts()
         project.refresh_from_db()
         self.assertEqual(types_found(project.data_artifacts["firewall_findings"]), ["Config", "Vuln"])
-        self.assertNotIn(FIREWALL_AUDITS_KEY, project.data_artifacts)
+        # The audits the tier read are recorded too, so a later change of tier shows.
+        self.assertEqual(project.data_artifacts[FIREWALL_AUDITS_KEY], ["VULNAUDIT", "SECURITYAUDIT"])
         self.assertFalse(project.refresh_stale_firewall_artifacts())
 
 
@@ -824,7 +826,7 @@ class StaleReportTests(TestCase):
         self.assertTrue(self.client_mgr.login(username=self.user.username, password=PASSWORD))
         project = Project.objects.get(pk=self.project.pk)
         project.project_type = ca_type()
-        project.apply_ca_scope({"form": answers_for("On-Premises", "comprehensive")})
+        apply_scope(project, {"form": answers_for("On-Premises", "comprehensive")})
         project.save()
         ProjectDataFile.objects.create(
             project=project,
@@ -832,7 +834,7 @@ class StaleReportTests(TestCase):
             requirement_label="firewall_xml.xml",
         )
         project.rebuild_data_artifacts()
-        project.apply_ca_scope({"form": answers_for("On-Premises", "comprehensive"), "adjustments": REMOVE_RULES})
+        apply_scope(project, {"form": answers_for("On-Premises", "comprehensive"), "adjustments": REMOVE_RULES})
         project.save()
         self.assertTrue(project.firewall_artifacts_stale)
 
@@ -849,7 +851,7 @@ class StaleReportTests(TestCase):
                 reverse("reporting:generate_json", kwargs={"pk": self.report.pk}), follow=True
             )
         self.assertEqual(response.redirect_chain[0][0], reverse("reporting:report_detail", kwargs={"pk": self.report.pk}))
-        self.assertTrue([m for m in response.context["messages"] if "different scope" in str(m)])
+        self.assertTrue([m for m in response.context["messages"] if "out of date" in str(m)])
 
 
 # ---------------------------------------------------------------------------
@@ -875,7 +877,7 @@ class ExportConfidentialityTests(TestCase):
         }
         self.parsed = ca_scope.parse_upload(json.dumps(package).encode())
         project = Project.objects.get(pk=self.project.pk)
-        project.apply_ca_scope(
+        apply_scope(project, 
             {"form": self.parsed["answers"], "adjustments": self.parsed["adjustments"],
              "package_answers": package["answers"]},
             user=UserFactory(username="importer"),

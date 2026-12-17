@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
-from django.db import models
+from django.db import models, transaction
 from django.urls import reverse
 from django.db.models import Q
 
@@ -33,6 +33,8 @@ from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
     CLOUD_MANAGEMENT_FILE_NAME_KEY,
     FIREWALL_AUDITS_KEY,
+    FIREWALL_PARSE_ERROR_KEY,
+    FIREWALL_SOURCE_KEY,
     FIREWALL_XML_FILE_NAME_KEY,
     IAM_MANAGEMENT_FILE_NAME_KEY,
     SYSTEM_CONFIGURATION_FILE_NAME_KEY,
@@ -796,7 +798,50 @@ class WebIssueMatrixEntry(models.Model):
         return self.title
 
 
+# The two fields that say whether a project is scoped by Profile, Depth and
+# Size, and what that scope is. They are only ever written together, checked.
+CA_PROTECTED_FIELDS = frozenset({"project_type", "project_type_id", "ca_scope"})
+
+
+class FirewallArtifactsError(Exception):
+    """The stored firewall results are out of date and could not be read again."""
+
+
+class ProjectQuerySet(models.QuerySet):
+    """Refuses bulk writes that would go round the type and scope check.
+
+    ``Project.save()`` keeps the project type and the scope record in step.
+    ``update()``, ``bulk_update()`` and ``bulk_create()`` do not call it, so
+    here they refuse to write either field, or check each row first.
+    """
+
+    @staticmethod
+    def _refuse(fields, how):
+        named = sorted(CA_PROTECTED_FIELDS.intersection(fields))
+        if named:
+            raise ValidationError(
+                f"{', '.join(named)} cannot be written with {how}: save each project instead, "
+                "so its type and scope are checked together."
+            )
+
+    def update(self, **kwargs):
+        self._refuse(kwargs, "update()")
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, *args, **kwargs):
+        self._refuse(fields, "bulk_update()")
+        return super().bulk_update(objs, fields, *args, **kwargs)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        for obj in objs:
+            obj.enforce_ca_scope_invariant(stored=None)
+        return super().bulk_create(objs, *args, **kwargs)
+
+
 class Project(models.Model):
+    objects = ProjectQuerySet.as_manager()
+
     """
     Stores an individual project, related to :model:`rolodex.Client`,
     :model:`rolodex.ProjectType`, and :model:`users.User`.
@@ -1080,15 +1125,28 @@ class Project(models.Model):
         )
 
     def clean(self):
+        """Report a type and scope that do not belong together as a form error."""
+
+        super().clean()
+        self.enforce_ca_scope_invariant()
+
+    _STORED_UNKNOWN = object()
+
+    def enforce_ca_scope_invariant(self, stored=_STORED_UNKNOWN):
         """Keep the project type and the scope record in step.
 
         Only a "Cybersecurity Assessment" project carries a scope, it cannot
         be saved without a valid one, and no other type keeps one. A project
         whose type and scope are both as they were saved is left alone, so
         an older record is not refused when something else is edited.
+
+        Called by ``save()`` whenever either field is written, so the rule
+        holds for every write that goes through the model, and by ``clean()``
+        so a form shows it as an error. The scope is resolved again here from
+        its answers: a ``resolved`` section that was handed in is not trusted,
+        and neither is who an adjustment says made it.
         """
 
-        super().clean()
         from ghostwriter.rolodex.ca_scope import (
             CA_PROJECT_TYPE_NAME,
             CaScopeError,
@@ -1098,7 +1156,8 @@ class Project(models.Model):
         scope = self.ca_scope if isinstance(self.ca_scope, dict) and self.ca_scope else None
         if not self.project_type_id:
             return
-        stored = self._stored_ca_state()
+        if stored is self._STORED_UNKNOWN:
+            stored = None if self._state.adding else self._stored_ca_state()
         stored_scope = stored[1] if stored else None
         if stored and stored[0] == self.project_type_id and (stored_scope or None) == scope:
             return
@@ -1151,26 +1210,81 @@ class Project(models.Model):
         sold, and have to be read again from the uploaded report.
         """
 
-        allowed = self.ca_firewall_audits
-        if allowed is None:
-            return False
         artifacts = self.data_artifacts if isinstance(self.data_artifacts, dict) else {}
         recorded = artifacts.get(FIREWALL_AUDITS_KEY)
+        source = artifacts.get(FIREWALL_SOURCE_KEY)
+        file_ids = self.firewall_data_file_ids()
+        if not file_ids:
+            # No report to read. Results that say they came from one are left over.
+            return isinstance(recorded, list) or bool(artifacts.get(FIREWALL_PARSE_ERROR_KEY))
+        if artifacts.get(FIREWALL_PARSE_ERROR_KEY):
+            # The report could not be read last time. Whatever is stored is not its results.
+            return True
         if isinstance(recorded, list):
-            return list(recorded) != list(allowed)
-        # Nothing recorded: stale only if there is a firewall report to read.
-        return bool(self.firewall_data_file_ids())
+            if list(recorded) != self.effective_firewall_audits:
+                return True
+            # Read from a report that has since been replaced by another upload.
+            return isinstance(source, dict) and source.get("file_id") not in file_ids
+        # Nothing recorded. On a scoped project the results cannot be trusted
+        # to match the scope. A tier project's results from before the record
+        # was kept are left as they are: they were read under its tier, and
+        # the record is written the next time its data is rebuilt.
+        return self.ca_firewall_audits is not None
 
-    def refresh_stale_firewall_artifacts(self) -> bool:
-        """Read the firewall report again when the scope has changed. Returns whether it did.
+    @property
+    def effective_firewall_audits(self) -> List[str]:
+        """The Nipper audits this project's firewall report is read under now.
 
-        The uploaded report is kept: only what was derived from it is rebuilt.
+        From the scope on a scoped project, from the tier on any other.
         """
 
-        if not self.firewall_artifacts_stale:
+        from ghostwriter.rolodex.data_parsers import (
+            nipper_effective_audits,
+            resolve_project_type_name,
+        )
+
+        depth = self.ca_depth if isinstance(self.ca_depth, str) else None
+        return nipper_effective_audits(resolve_project_type_name(self), depth, self.ca_firewall_audits)
+
+    @property
+    def firewall_parse_error(self) -> str:
+        """Why the uploaded firewall report could not be read, or ``""``."""
+
+        artifacts = self.data_artifacts if isinstance(self.data_artifacts, dict) else {}
+        error = artifacts.get(FIREWALL_PARSE_ERROR_KEY)
+        if isinstance(error, dict):
+            return str(error.get("message") or "The firewall report could not be read.")
+        return ""
+
+    def refresh_stale_firewall_artifacts(self) -> bool:
+        """Read the firewall report again when its results are out of date. Returns whether it did.
+
+        The uploaded report is kept: only what was derived from it is rebuilt,
+        and the findings, the workbook values and the CAP are saved together.
+        The project row is locked while that happens, so the scope cannot
+        change under a rebuild and leave its results marked current.
+
+        Raises :class:`FirewallArtifactsError` when the results are still out
+        of date afterwards, which is when the report cannot be read. Nothing
+        is saved in that case: what was stored stays as it was, still out of
+        date, and is never marked current.
+        """
+
+        if not self.pk or not self.firewall_artifacts_stale:
             return False
-        self.rebuild_data_artifacts(changed_file_ids=self.firewall_data_file_ids())
-        return True
+        fields = ("data_artifacts", "data_responses", "cap", "workbook_data", "risks")
+        with transaction.atomic():
+            locked = type(self).objects.select_for_update().get(pk=self.pk)
+            rebuilt = locked.firewall_artifacts_stale
+            if rebuilt:
+                locked.rebuild_data_artifacts(changed_file_ids=locked.firewall_data_file_ids())
+                if locked.firewall_artifacts_stale:
+                    reason = locked.firewall_parse_error or "The firewall results could not be rebuilt."
+                    # Leaving the block with an error undoes the rebuild.
+                    raise FirewallArtifactsError(reason)
+        for field in fields:
+            setattr(self, field, getattr(locked, field))
+        return rebuilt
 
     class Meta:
         ordering = ["-start_date", "end_date", "client", "project_type"]
@@ -1250,6 +1364,11 @@ class Project(models.Model):
     def save(self, *args, **kwargs):  # type: ignore[override]
         update_fields = kwargs.get("update_fields")
         update_field_set = set(update_fields) if update_fields is not None else None
+        # The type and the scope are checked whenever either is written:
+        # Django does not call clean() on save, so this is the one place
+        # every write through the model passes.
+        if update_field_set is None or update_field_set & CA_PROTECTED_FIELDS:
+            self.enforce_ca_scope_invariant()
         should_refresh = update_fields is None or (
             update_field_set is not None and "workbook_data" in update_field_set
         )

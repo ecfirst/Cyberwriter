@@ -1619,9 +1619,23 @@ class ProjectForm(forms.ModelForm):
                 self.add_error("ca_scope", ValidationError(message, code="invalid"))
             cleaned_data["ca_scope"] = None
             return cleaned_data
+        submitted = cleaned_data.get("ca_scope")
         cleaned_data["ca_scope"] = scope
         # ``Project.clean`` runs next and need not check the record again.
         self.instance._ca_scope_validated = scope
+        if "scoping" in cleaned_data and "scoping" not in self.errors:
+            # The checkboxes may have been set from answers older than the
+            # ones just validated (a preview that had not come back). A box
+            # the analyst did not change follows the final answers; one they
+            # did change is kept. See ``merge_submitted_scoping``.
+            base = submitted.get("applied_scoping") if isinstance(submitted, dict) else None
+            if not isinstance(base, dict):
+                stored = getattr(self.instance, "ca_scope", None)
+                resolved = stored.get("resolved") if isinstance(stored, dict) else None
+                base = resolved.get("scoping") if isinstance(resolved, dict) else None
+            cleaned_data["scoping"] = ca_scope_rules.merge_submitted_scoping(
+                cleaned_data["scoping"], base, scope["resolved"]["scoping"]
+            )
         return cleaned_data
 
     def clean_end_date(self):

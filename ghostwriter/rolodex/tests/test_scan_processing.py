@@ -382,7 +382,8 @@ class ScanProcessingViewTests(TestCase):
             response = self.client.post(
                 self.upload_url, {"upload_field": "burp_xml", "file": _burp_upload()}
             )
-        self.assertEqual(response.status_code, 409)
+        # Refused at the first reservation (the upload stage), before the body is parsed.
+        self.assertEqual(response.status_code, 429)
         self.assertIn("error", response.json())
         queue.assert_not_called()
         self.assertEqual(_temp_upload_names(), [])
@@ -1026,10 +1027,12 @@ class ScanProcessingConcurrencyTests(_ScanProcessingTestBase):
         self._post("burp_xml", _burp_upload(name="killed.xml"))
         token = self._token()
         dead_job = queue.call_args.kwargs["job_id"]
-        # Expiry of the lock and of the admission slots (their TTL).
+        # Expiry of the lock, of the admission slots, and of the parked file's marker
+        # (all three share the lock TTL).
         cache.delete(store._lock_key(token, store.SLOT_WEB))
         for key in queue.call_args.kwargs["admission_keys"]:
             cache.delete(key)
+        cache.delete(store._upload_marker_key(queue.call_args.kwargs["storage_path"]))
 
         self.assertEqual(store.get_processing_uploads(token), {})
         self.assertIn("killed.xml", store.get_errors(token)["burp_xml"])

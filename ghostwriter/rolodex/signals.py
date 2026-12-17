@@ -5,7 +5,8 @@ import logging
 from datetime import date, timedelta
 
 # Django Imports
-from django.db.models.signals import post_delete, post_save, pre_save
+from django.db import DatabaseError
+from django.db.models.signals import post_delete, post_migrate, post_save, pre_save
 from django.dispatch import receiver
 
 # Ghostwriter Libraries
@@ -226,3 +227,38 @@ def update_project(sender, instance, **kwargs):
                     if end_date_delta != 0:
                         entry.end_date = entry.end_date - timedelta(days=end_date_delta)
                     entry.save()
+
+
+SCAN_PROCESSING_HOUSEKEEPING_FUNC = "ghostwriter.rolodex.tasks.scan_processing_housekeeping"
+SCAN_PROCESSING_HOUSEKEEPING_NAME = "Scan Processing Housekeeping"
+SCAN_PROCESSING_HOUSEKEEPING_MINUTES = 15
+
+
+@receiver(post_migrate)
+def ensure_scan_processing_schedule(sender, **kwargs):
+    """
+    Register the Django-Q schedule that reclaims what dead Scan Processing jobs left
+    behind (see ``scan_processing_housekeeping`` in ``rolodex/tasks.py``).
+
+    Runs after ``migrate`` for the Rolodex app, which every deployment's start script
+    executes. The schedule is only created when no schedule for the task exists, so an
+    administrator's changes to it (interval, or deleting and recreating it under
+    another name) in the admin site are kept.
+    """
+    if getattr(sender, "name", None) != "ghostwriter.rolodex":
+        return
+    try:
+        # 3rd Party Libraries
+        from django_q.models import Schedule
+
+        if Schedule.objects.filter(func=SCAN_PROCESSING_HOUSEKEEPING_FUNC).exists():
+            return
+        Schedule.objects.create(
+            name=SCAN_PROCESSING_HOUSEKEEPING_NAME,
+            func=SCAN_PROCESSING_HOUSEKEEPING_FUNC,
+            schedule_type=Schedule.MINUTES,
+            minutes=SCAN_PROCESSING_HOUSEKEEPING_MINUTES,
+            repeats=-1,
+        )
+    except (DatabaseError, ImportError, LookupError):
+        logger.warning("Could not register the Scan Processing housekeeping schedule", exc_info=True)

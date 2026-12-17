@@ -26,6 +26,7 @@ from ghostwriter.rolodex.ca_report_context import (
 from ghostwriter.rolodex.forms_project import ProjectForm
 from ghostwriter.rolodex.models import ProjectType, default_project_scoping
 from ghostwriter.rolodex.workbook import scoping_option_selected
+from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 
 PASSWORD = "SuperNaturalReporting!"
 
@@ -59,7 +60,7 @@ class ProjectCaPropertyTests(TestCase):
 
     def test_apply_scope_sets_the_record_and_the_options(self):
         project = ProjectFactory()
-        project.apply_ca_scope(scope_for("Hybrid", "express"))
+        apply_scope(project, scope_for("Hybrid", "express"))
         project.save()
         project.refresh_from_db()
         self.assertTrue(project.is_ca_model)
@@ -79,7 +80,7 @@ class ProjectCaPropertyTests(TestCase):
 
     def test_comprehensive(self):
         project = ProjectFactory()
-        project.apply_ca_scope(scope_for("On-Premises", "comprehensive", users=3000))
+        apply_scope(project, scope_for("On-Premises", "comprehensive", users=3000))
         self.assertFalse(project.ca_is_express)
         self.assertEqual(project.ca_band, "L")
         self.assertEqual(project.ca_engagement_name_article, "a Comprehensive Cybersecurity Assessment")
@@ -88,8 +89,8 @@ class ProjectCaPropertyTests(TestCase):
 
     def test_clearing_the_scope(self):
         project = ProjectFactory()
-        project.apply_ca_scope(scope_for())
-        project.apply_ca_scope(None)
+        apply_scope(project, scope_for())
+        apply_scope(project, None)
         self.assertIsNone(project.ca_scope)
         self.assertFalse(project.is_ca_model)
 
@@ -178,8 +179,8 @@ class ProjectFormCaTests(TestCase):
         self.assertIsNone(form.cleaned_data.get("ca_scope"))
 
     def test_differences_are_given_to_the_template(self):
-        project = ProjectFactory(project_type=self.ca_type)
-        project.apply_ca_scope(scope_for("On-Premises"))
+        project = ProjectFactory()
+        apply_scope(project, scope_for("On-Premises"))
         project.scoping["wireless"]["segmentation"] = True
         project.save()
         form = ProjectForm(instance=project)
@@ -287,8 +288,8 @@ class ProjectDetailCaTests(TestCase):
         self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
 
     def test_express_project_page(self):
-        project = ProjectFactory(project_type=ca_type())
-        project.apply_ca_scope(scope_for("On-Premises"))
+        project = ProjectFactory()
+        apply_scope(project, scope_for("On-Premises"))
         project.scoping["wireless"]["segmentation"] = True
         project.save()
         response = self.client_auth.get(reverse("rolodex:project_detail", kwargs={"pk": project.pk}))
@@ -322,7 +323,7 @@ class CaReportContextTests(TestCase):
 
     def test_express(self):
         project = ProjectFactory()
-        project.apply_ca_scope(scope_for("Hybrid", "express", q9=True, providers={"azure": True, "gcp": True}))
+        apply_scope(project, scope_for("Hybrid", "express", q9=True, providers={"azure": True, "gcp": True}))
         project.save()
         context = build_ca_report_context(project)
         self.assertEqual(sorted(context), sorted(CA_CONTEXT_KEYS))
@@ -352,7 +353,7 @@ class CaReportContextTests(TestCase):
             providers={"azure": True},
             l2={"m365": True},
         )
-        project.apply_ca_scope(scope)
+        apply_scope(project, scope)
         project.save()
         context = build_ca_report_context(project)
         self.assertFalse(context["ca_is_express"])
@@ -371,8 +372,8 @@ class CaReportContextTests(TestCase):
     def test_prior_was_tier(self):
         client = ClientFactory()
         start = date(2026, 6, 1)
-        project = ProjectFactory(client=client, project_type=ca_type(), start_date=start, end_date=start)
-        project.apply_ca_scope(scope_for())
+        project = ProjectFactory(client=client, start_date=start, end_date=start)
+        apply_scope(project, scope_for())
         project.save()
         # No earlier assessment.
         self.assertFalse(build_ca_report_context(project)["ca_prior_was_tier"])
@@ -387,8 +388,8 @@ class CaReportContextTests(TestCase):
         self.assertTrue(build_ca_report_context(project)["ca_prior_was_tier"])
         # A more recent assessment on the new model takes over.
         recent = start - timedelta(days=30)
-        newer = ProjectFactory(client=client, project_type=ca_type(), start_date=recent, end_date=recent)
-        newer.apply_ca_scope(scope_for())
+        newer = ProjectFactory(client=client, start_date=recent, end_date=recent)
+        apply_scope(newer, scope_for())
         newer.save()
         self.assertFalse(build_ca_report_context(project)["ca_prior_was_tier"])
         # A later project is not "earlier".
@@ -468,7 +469,7 @@ class NipperDepthTests(TestCase):
                 # A tier name that would say the opposite of the depth.
                 type_name = "Titanium" if depth == "express" else "Silver"
                 project = ProjectFactory(project_type=ProjectTypeFactory(project_type=f"{type_name} {depth}"))
-                project.apply_ca_scope(scope_for("On-Premises", depth))
+                apply_scope(project, scope_for("On-Premises", depth))
                 project.save()
                 ProjectDataFile.objects.create(
                     project=project,

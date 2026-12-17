@@ -17,7 +17,9 @@ def archive_report(report: Report):
     """
     Archives a report, generating the report and storing it and other info into a zip file
     """
-    # Results read under a scope the project no longer has are read again first.
+    # Firewall results that are out of date are read again first. If they
+    # cannot be, this raises and nothing is archived. Callers check the
+    # requester's permission before calling this.
     report.project.refresh_stale_firewall_artifacts()
     report_config = ReportConfiguration.get_solo()
     docx_template = report.docx_template or report_config.default_docx_template

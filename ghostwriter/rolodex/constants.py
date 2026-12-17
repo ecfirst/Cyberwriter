@@ -9,4 +9,9 @@ FIREWALL_XML_FILE_NAME_KEY = "firewall_xml_file_name"
 # The Nipper audits the stored firewall results were read under, on a project
 # scoped by Profile, Depth and Size. Compared with what the scope allows now.
 FIREWALL_AUDITS_KEY = "firewall_audits"
+# Which uploaded report the firewall results came from, and under which policy.
+FIREWALL_SOURCE_KEY = "firewall_source"
+# Set when the uploaded firewall report could not be read. Never set beside
+# results that were read successfully from the same report.
+FIREWALL_PARSE_ERROR_KEY = "firewall_parse_error"
 BURP_XML_FILE_NAME_KEY = "burp_xml_file_name"

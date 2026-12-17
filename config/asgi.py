@@ -35,9 +35,13 @@ from channels.auth import AuthMiddlewareStack  # noqa isort:skip
 from channels.routing import ProtocolTypeRouter, URLRouter  # noqa isort:skip
 
 
+from ghostwriter.rolodex.scan_processing_ingress import ScanProcessingIngressLimiter  # noqa isort:skip
+
 application = ProtocolTypeRouter(
     {
-        "http": django_application,
+        # Django's ASGI handler spools a whole request body to disk before any view
+        # runs; the limiter bounds that for the Scan Processing upload URL only.
+        "http": ScanProcessingIngressLimiter(django_application),
         "websocket": AllowedHostsOriginValidator(
             AuthMiddlewareStack(
                 URLRouter(

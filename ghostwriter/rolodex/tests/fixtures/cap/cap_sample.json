@@ -18,8 +18,8 @@
     "junk"
   ]},
   "firewall": {"firewall_cap_map": [
-    {"issue": "Any-to-any rule", "solution": "Replace any-to-any rules with specific rules.", "score": 7, "devices": "FW-EDGE, FW-CORE"},
-    {"issue": "Telnet enabled", "recommendation": "Disable Telnet.", "score": 3.5, "devices": "FW-EDGE"}
+    {"issue": "Any-to-any rule", "solution": "Replace any-to-any rules with specific rules.", "score": 7, "devices": "FW-EDGE, FW-CORE", "type": "Rule"},
+    {"issue": "Telnet enabled", "recommendation": "Disable Telnet.", "score": 3.5, "devices": "FW-EDGE", "type": "Config"}
   ], "global": {"Firewall firmware is out of date": {"recommendation": "Upgrade firmware.", "score": 6}}},
   "web": {"web_cap_map": [
     {"issue": "SQL injection", "action": "Use parameterized queries.", "score": 8, "hosts": "portal.example.com"},

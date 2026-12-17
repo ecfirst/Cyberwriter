@@ -22,6 +22,7 @@ from ghostwriter.rolodex.express_findings import (
     shorten_action,
 )
 from ghostwriter.rolodex.models import GeneralCapMapping, VulnerabilityMatrixEntry
+from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "cap"
 
@@ -175,14 +176,22 @@ class RankingTests(SimpleTestCase):
         self.assertEqual(finding["action"], "Worst.")
         self.assertEqual((finding["area"], finding["option"]), ("iam", "password"))
 
-    def test_an_issue_naming_no_system_counts_as_one(self):
-        ranked = rank_express_rows([row("sql", "Weak creds", 9)])
-        self.assertEqual(ranked[0]["affected"], 1)
+    def test_an_issue_naming_no_system_has_no_count(self):
+        finding = rank_express_rows([row("sql", "Weak creds", 9)])[0]
+        self.assertIsNone(finding["affected"])
+        self.assertFalse(finding["affected_known"])
+        self.assertEqual(finding["affected_label"], "Not recorded")
+
+    def test_a_count_is_exact_only_when_every_row_names_its_systems(self):
+        exact = rank_express_rows([row("password", "Weak", 8, ["a.com"]), row("password", "Weak", 8, ["b.com"])])[0]
+        self.assertEqual((exact["affected"], exact["affected_known"], exact["affected_label"]), (2, True, "2"))
+        floor = rank_express_rows([row("password", "Weak", 8, ["a.com"]), row("password", "Weak", 8)])[0]
+        self.assertEqual((floor["affected"], floor["affected_known"], floor["affected_label"]), (1, False, "At least 1"))
 
     def test_risk_uses_the_cap_sheet_bands(self):
         ranked = {f["issue"]: f["risk"] for f in rank_express_rows(
             [
-                row("firewall", "Seven on a firewall", 7),
+                row("firewall", "Seven on a firewall", 7, source_type="Config"),
                 row("sql", "Seven elsewhere", 7),
                 row("web", "Four on the web", 4),
                 row("sql", "Four elsewhere", 4),
@@ -210,7 +219,8 @@ class RankingTests(SimpleTestCase):
         )}
         self.assertEqual((ranked["TLS 1.0 enabled"]["area"], ranked["TLS 1.0 enabled"]["option"]), ("external", "nexpose"))
         self.assertEqual(ranked["Old camera firmware"]["option"], "iot_iomt")
-        self.assertEqual((ranked["Unknown"]["area"], ranked["Unknown"]["option"]), ("internal", "nexpose"))
+        # A title no scan is known for is not given one.
+        self.assertNotIn("Unknown", ranked)
 
     def test_reviewed_short_action_wins_and_is_never_too_long(self):
         ranked = rank_express_rows(
@@ -232,7 +242,7 @@ class BuildExpressFindingsTests(TestCase):
 
     def project(self, preset="On-Premises", depth="express", **fields):
         project = ProjectFactory()
-        project.apply_ca_scope(scope_for(preset, depth))
+        apply_scope(project, scope_for(preset, depth))
         project.cap = self.cap
         project.data_artifacts = SAMPLE_SCANS
         for key, value in fields.items():
@@ -251,9 +261,14 @@ class BuildExpressFindingsTests(TestCase):
         findings = build_express_findings(self.project())
         self.assertEqual(len(findings["top"]), EXPRESS_TOP_LIMIT)
         for finding in findings["top"]:
-            self.assertEqual(sorted(finding), ["action", "affected", "area", "issue", "option", "risk"])
+            self.assertEqual(
+                sorted(finding),
+                ["action", "affected", "affected_known", "affected_label", "area", "issue", "option", "risk",
+                 "vulnerability_id"],
+            )
             self.assertLessEqual(len(finding["action"]), SHORT_ACTION_MAX_LENGTH)
-            self.assertGreaterEqual(finding["affected"], 1)
+            self.assertTrue(finding["affected"] is None or finding["affected"] >= 1)
+            self.assertEqual(finding["affected_known"], finding["affected_label"].isdigit())
         for area, rows in findings["by_area"].items():
             self.assertLessEqual(len(rows), EXPRESS_AREA_LIMIT)
             self.assertTrue(all(finding["area"] == area for finding in rows))
@@ -343,7 +358,7 @@ class ScanProvenanceTests(TestCase):
 
     def project(self, artifacts, cap=None, preset="On-Premises", untick=()):
         project = ProjectFactory()
-        project.apply_ca_scope(scope_for(preset))
+        apply_scope(project, scope_for(preset))
         for category, option in untick:
             project.scoping[category][option] = False
         project.cap = cap if cap is not None else {}
@@ -434,11 +449,14 @@ class ScanProvenanceTests(TestCase):
         }
         findings = build_express_findings(self.project(scans, cap=cap))
         found = self.by_scope(findings)
-        # Which scan saw which system is not known, so neither is credited with both.
-        self.assertEqual(found[("external", "nexpose")]["affected"], 1)
-        self.assertEqual(found[("internal", "nexpose")]["affected"], 1)
+        # Which scan saw which system is not recorded, so no count is given:
+        # not one, and not the CAP's, which merges every scan.
+        for scope in (("external", "nexpose"), ("internal", "nexpose")):
+            self.assertIsNone(found[scope]["affected"])
+            self.assertFalse(found[scope]["affected_known"])
+            self.assertEqual(found[scope]["affected_label"], "Not recorded")
         only = [f for f in findings["by_area"]["internal"] if f["issue"] == "Only internal"][0]
-        self.assertEqual(only["affected"], 2)
+        self.assertIsNone(only["affected"])
         self.assertEqual(findings["unclassified"], 0)
 
     def test_a_cap_entry_no_scan_reports_is_not_guessed(self):
@@ -446,11 +464,142 @@ class ScanProvenanceTests(TestCase):
         findings = build_express_findings(self.project({}, cap=cap))
         self.assertEqual(findings["unclassified"], 1)
         self.assertEqual(findings["top"], [])
-        # With one vulnerability scan in scope there is nothing to guess.
-        project = self.project({}, cap=cap, untick=[("internal", "nexpose"), ("internal", "iot_iomt")])
-        findings = build_express_findings(project)
-        self.assertEqual(findings["unclassified"], 0)
-        self.assertEqual((findings["top"][0]["area"], findings["top"][0]["option"]), ("external", "nexpose"))
+        # One scan in scope today does not say where an old finding came
+        # from: an internal one must not turn external, or the reverse.
+        for untick in (
+            [("internal", "nexpose"), ("internal", "iot_iomt")],
+            [("external", "nexpose"), ("internal", "iot_iomt")],
+            [("external", "nexpose"), ("internal", "nexpose")],
+        ):
+            with self.subTest(untick=untick):
+                findings = build_express_findings(self.project({}, cap=cap, untick=untick))
+                self.assertEqual(findings["unclassified"], 1)
+                self.assertEqual(findings["top"], [])
+                self.assertEqual([f for rows in findings["by_area"].values() for f in rows], [])
+
+    def test_a_cap_entry_another_scan_no_longer_reports_is_not_moved(self):
+        # The internal scan found "Orphan" once; only an external scan is stored now.
+        cap = {"nexpose": {"nexpose_cap_map": [
+            {"issue": "Orphan", "action": "Fix.", "score": 9, "systems": "10.0.0.1"},
+            {"issue": "TLS 1.0 enabled", "action": "Disable.", "score": 4, "systems": "203.0.113.10"},
+        ]}}
+        scans = {"external_nexpose_metrics": scan(("TLS 1.0 enabled", 4, "Disable.", ["203.0.113.10"]))}
+        findings = build_express_findings(self.project(scans, cap=cap))
+        self.assertEqual([f["issue"] for f in findings["top"]], ["TLS 1.0 enabled"])
+        self.assertEqual(findings["unclassified"], 1)
+
+    def test_two_identifiers_with_one_title_stay_apart(self):
+        metrics = scan((self.SHARED, 6, "Upgrade OpenSSH.", ["10.0.0.5", "10.0.0.6", "10.0.0.7"]))
+        metrics["unique_issues"][0]["ids"] = ["ssh-openssh-cve-1", "ssh-openssh-cve-2"]
+        metrics["cap_systems"][0]["ids"] = {
+            "ssh-openssh-cve-1": ["10.0.0.5", "10.0.0.6"],
+            "ssh-openssh-cve-2": ["10.0.0.6", "10.0.0.7"],
+        }
+        findings = build_express_findings(self.project({"internal_nexpose_metrics": metrics}))
+        found = {f["vulnerability_id"]: f for f in findings["by_area"]["internal"]}
+        self.assertEqual(sorted(found), ["ssh-openssh-cve-1", "ssh-openssh-cve-2"])
+        self.assertEqual([f["affected"] for f in found.values()], [2, 2])
+        self.assertTrue(all(f["affected_known"] and f["issue"] == self.SHARED for f in found.values()))
+
+    def test_one_identifier_is_carried_and_none_is_blank(self):
+        metrics = scan((self.SHARED, 6, "Upgrade OpenSSH.", ["10.0.0.5"]))
+        metrics["cap_systems"][0]["ids"] = {"ssh-openssh-cve-1": ["10.0.0.5"]}
+        with_id = build_express_findings(self.project({"internal_nexpose_metrics": metrics}))["top"][0]
+        self.assertEqual((with_id["vulnerability_id"], with_id["affected"]), ("ssh-openssh-cve-1", 1))
+        without = build_express_findings(self.project(self.shared_scans()))["top"][0]
+        self.assertEqual(without["vulnerability_id"], "")
+
+    def test_the_scan_metrics_record_identifiers_and_their_systems(self):
+        from ghostwriter.rolodex import data_parsers
+
+        def found(vulnerability_id, address):
+            return {
+                "Vulnerability Title": self.SHARED, "Vulnerability ID": vulnerability_id,
+                "Asset IP Address": address, "Vulnerability Severity Level": "6", "Solution": "Upgrade OpenSSH.",
+            }
+
+        metrics = data_parsers._build_nexpose_metrics_payload(  # pylint: disable=protected-access
+            [found("id-1", "10.0.0.5"), found("id-2", "10.0.0.6"), found("id-1", "10.0.0.7")]
+        )
+        self.assertEqual(metrics["unique_issues"][0]["ids"], ["id-1", "id-2"])
+        ids = metrics["cap_systems"][0]["ids"]
+        self.assertEqual(sorted(ids), ["id-1", "id-2"])
+        self.assertEqual(len(ids["id-1"]), 2)
+        self.assertEqual(len(metrics["cap_systems"][0]["systems"]), 3)
+        project = self.project({"internal_nexpose_metrics": metrics})
+        found_ids = sorted(f["vulnerability_id"] for f in build_express_findings(project)["by_area"]["internal"])
+        self.assertEqual(found_ids, ["id-1", "id-2"])
+
+
+class ActivityProvenanceTests(TestCase):
+    """CW-04: a firewall or wireless finding is reported only with the activity it came from."""
+
+    FIREWALL_CAP = {"firewall": {
+        "firewall_cap_map": [
+            {"issue": "CVE-2024-0001", "solution": "Patch.", "score": 9, "devices": "FW-1", "type": "Vuln"},
+            {"issue": "Telnet enabled", "solution": "Disable Telnet.", "score": 8, "devices": "FW-1", "type": "Config"},
+            {"issue": "Any-to-any rule", "solution": "Tighten.", "score": 7, "devices": "FW-1", "type": "Rule"},
+            {"issue": "Rules with no comments", "solution": "Comment.", "score": 6, "devices": "FW-1",
+             "type": "Complexity"},
+            {"issue": "Came from somewhere", "solution": "Look.", "score": 5, "devices": "FW-1"},
+        ],
+        "global": {"Business justification for firewall rules": {"recommendation": "Review.", "score": 4}},
+    }}
+    WIRELESS_CAP = {"wireless": {"wireless_cap_map": {"example.com": {
+        "Weak PSK's in use": {"recommendation": "Use a long key.", "score": 7},
+        "PSK\u2019s in use on wireless networks": {"recommendation": "Use 802.1x.", "score": 5},
+        "Open wireless network connected to the Internal network": {"recommendation": "Separate it.", "score": 9},
+        "Something a later version raises": {"recommendation": "Look.", "score": 3},
+    }}}}
+
+    def findings(self, cap, category, **options):
+        project = ProjectFactory()
+        apply_scope(project, scope_for("On-Premises"))
+        for option in project.scoping[category]:
+            project.scoping[category][option] = False
+        project.scoping[category]["selected"] = True
+        project.scoping[category].update(options)
+        project.cap = cap
+        project.data_artifacts = {}
+        project.save()
+        result = build_express_findings(project)
+        return {f["issue"]: f["option"] for f in result["by_area"].get(category, [])}, result["unclassified"]
+
+    def test_firewall_findings_follow_their_own_option(self):
+        question = "Business justification for firewall rules"
+        cases = (
+            ({"configuration": True}, {"Telnet enabled": "configuration", question: "selected"}),
+            ({"os": True}, {"CVE-2024-0001": "os", question: "selected"}),
+            ({"rules": True}, {"Any-to-any rule": "rules", "Rules with no comments": "rules", question: "selected"}),
+            ({}, {question: "selected"}),
+        )
+        for options, expected in cases:
+            with self.subTest(options=options):
+                found, unclassified = self.findings(self.FIREWALL_CAP, "firewall", **options)
+                self.assertEqual(found, expected)
+                # The finding with no audit recorded is never placed.
+                self.assertEqual(unclassified, 1)
+
+    def test_wireless_findings_follow_their_own_option(self):
+        walk = {"Weak PSK's in use": "walkthru", "PSK\u2019s in use on wireless networks": "walkthru"}
+        segmentation = {"Open wireless network connected to the Internal network": "segmentation"}
+        for options, expected in (
+            ({"walkthru": True}, walk),
+            ({"segmentation": True}, segmentation),
+            ({"walkthru": True, "segmentation": True}, dict(walk, **segmentation)),
+            ({}, {}),
+        ):
+            with self.subTest(options=options):
+                found, unclassified = self.findings(self.WIRELESS_CAP, "wireless", **options)
+                self.assertEqual(found, expected)
+                self.assertEqual(unclassified, 1)
+
+    def test_the_spreadsheet_rows_do_not_carry_the_origin(self):
+        exporter = ExportReportXlsx.__new__(ExportReportXlsx)
+        rows = exporter._collect_cap_entries(self.FIREWALL_CAP)  # pylint: disable=protected-access
+        self.assertTrue(rows)
+        self.assertFalse([row for row in rows if "source_type" in row or "type" in row])
+
 
     def test_distilled_groups_by_action_within_a_scan(self):
         scans = {

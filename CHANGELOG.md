@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * New Scan Processing page (Execution → Scan Processing) lets any signed-in user upload a Nexpose XML and/or Burp XML without a project and get the same processed metrics, derived workbook values, generated XLSX workbooks and missing-matrix CSVs as the project workbook. Results are held in Redis for 24 hours and are not saved to the database; the Nexpose upload is processed in the background and the page updates when it completes. The Burp upload on this page does not call OpenAI
   * The local development settings now use Redis for the Django cache (as production already does) so the web and queue containers share it
+  * Stored results are limited per account and server-wide (`SCAN_PROCESSING_MAX_RETAINED_*`, `SCAN_PROCESSING_MAX_RESULT_BYTES`), concurrent uploads are limited before the request body is parsed (`SCAN_PROCESSING_MAX_UPLOADING_*`), and a "Scan Processing Housekeeping" Django-Q schedule (created by `migrate`, every 15 minutes; also `manage.py scan_processing_housekeeping`) removes files left by interrupted jobs. Defaults are in `config/settings/base.py`. The page requires the django-redis cache backend in multi-process deployments
+  * `XlsxWriter` is now pinned in `requirements/base.txt` (3.3.6); rebuild the images to pick it up
 * The opening instruction and closing risk-statement footer of every AI review prompt are now editable per area under CommandCenter → AI Review Prompts (`{risk}` is replaced with the area's risk label; a "Restore default prompt text" action resets a row)
 
 ### Fixed

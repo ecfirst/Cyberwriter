@@ -41,12 +41,34 @@ _SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
-# A CAP section whose findings can come from more than one scoping option:
-# the section is reported while any of them is in scope.
-SECTION_OPTIONS: Dict[str, Tuple[str, ...]] = {
-    "firewall": ("os", "configuration", "rules"),
-    "wireless": ("walkthru", "segmentation"),
+# Where a firewall finding came from decides its scoping option. The Nipper
+# parser records the audit on each finding (its ``Type``): the vulnerability
+# audit is the OS review, the security audit the configuration review, and
+# filter-rule and complexity findings the rule review.
+FIREWALL_TYPE_OPTIONS: Dict[str, str] = {
+    "vuln": "os",
+    "config": "configuration",
+    "rule": "rules",
+    "complexity": "rules",
 }
+
+# The same for wireless, by the issue the workbook raises. Only the test of
+# whether an open network reaches the internal network is the segmentation
+# test; the rest come from the walk-through.
+WIRELESS_ISSUE_OPTIONS: Dict[str, str] = {
+    "psk's in use on wireless networks": "walkthru",
+    "potentially rogue access points": "walkthru",
+    "wep in use on wireless networks": "walkthru",
+    "802.1x authentication not implemented for wireless networks": "walkthru",
+    "weak psk's in use": "walkthru",
+    "open wireless network connected to the internal network": "segmentation",
+}
+
+# What ``option`` holds for a finding that belongs to an area as a whole, such
+# as an answer to the firewall questions. It is in scope while its area is.
+AREA_LEVEL_OPTION = "selected"
+
+AFFECTED_UNKNOWN_LABEL = "Not recorded"
 
 
 def empty_express_findings() -> Dict[str, Any]:
@@ -55,6 +77,40 @@ def empty_express_findings() -> Dict[str, Any]:
 
 def _key(value: Any) -> str:
     return _WHITESPACE_RE.sub(" ", str(value or "")).strip().lower()
+
+
+def _issue_key(value: Any) -> str:
+    """``_key`` with typographic apostrophes folded, for matching CAP issue names."""
+
+    return _key(value).replace("\u2019", "'").replace("\u2018", "'")
+
+
+def row_scope(row: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """Return the scoping (area, option) a CAP row belongs to, or ``None`` if it cannot be told.
+
+    A row that already says (a vulnerability row, by its scan) is taken at
+    its word. A firewall or wireless row is placed by where it came from, not
+    by its section, so a finding from an activity that is out of scope is
+    not reported because another option of the same area is in. A row whose
+    origin is not recorded is not placed at all.
+    """
+
+    scope = row.get("scope")
+    if isinstance(scope, tuple) and len(scope) == 2:
+        return scope
+    section = row.get("section") or ""
+    if section == "firewall":
+        source = _key(row.get("source_type"))
+        if source == "questionnaire":
+            return ("firewall", AREA_LEVEL_OPTION)
+        option = FIREWALL_TYPE_OPTIONS.get(source)
+        return ("firewall", option) if option else None
+    if section == "wireless":
+        option = WIRELESS_ISSUE_OPTIONS.get(_issue_key(row.get("issue")))
+        return ("wireless", option) if option else None
+    if section == "nexpose":
+        return None
+    return CAP_SECTION_SCOPE.get(section)
 
 
 def shorten_action(text: Any, limit: int = SHORT_ACTION_MAX_LENGTH) -> str:
@@ -103,20 +159,32 @@ def _nexpose_title_scopes(artifacts: Any) -> Dict[str, List[Tuple[str, str]]]:
     return scopes
 
 
-def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, List[str]]]:
-    """The systems one scan found each vulnerability on, or ``None`` if it kept none."""
+def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """What one scan recorded for each vulnerability title, or ``None`` if it kept nothing.
+
+    Each value holds ``systems``, the systems the scan found the title on, and
+    ``ids``, those systems again under each scanner identifier that shares
+    the title (empty for a scan stored before identifiers were kept).
+    """
 
     cap_systems = metrics.get("cap_systems")
     if not isinstance(cap_systems, list):
         return None
-    systems: Dict[str, List[str]] = {}
+    recorded: Dict[str, Dict[str, Any]] = {}
     for entry in cap_systems:
         if not isinstance(entry, dict) or not isinstance(entry.get("systems"), list):
             continue
         title = _key(entry.get("key") or entry.get("title"))
-        if title:
-            systems.setdefault(title, []).extend(str(name) for name in entry["systems"] if name)
-    return systems
+        if not title:
+            continue
+        slot = recorded.setdefault(title, {"systems": [], "ids": {}})
+        slot["systems"].extend(str(name) for name in entry["systems"] if name)
+        ids = entry.get("ids")
+        if isinstance(ids, dict):
+            for vulnerability_id, names in ids.items():
+                if isinstance(names, list):
+                    slot["ids"].setdefault(str(vulnerability_id), []).extend(str(name) for name in names if name)
+    return recorded
 
 
 def nexpose_scan_rows(
@@ -126,24 +194,31 @@ def nexpose_scan_rows(
 
     The CAP merges the external, internal and IoT scans into one entry for
     each vulnerability, so it cannot say which scan a finding or a system
-    came from. Each scan's own metrics can: they hold its vulnerabilities and
-    the systems it found each on. A row built here carries ``scope``, the
-    (area, option) of its scan, and only that scan's systems.
+    came from. Each scan's own metrics can: they hold its vulnerabilities,
+    the systems it found each on and the scanner's identifiers. A row built
+    here carries ``scope``, the (area, option) of its scan, and only what
+    that scan recorded. Where a scan kept no systems for a vulnerability the
+    row says so (``systems_known`` is false): they are not borrowed from the
+    CAP, which may hold another scan's.
+
+    Two identifiers that share a title in one scan give two rows, each with
+    its own systems, unless the CAP is distilled into actions.
 
     ``cap_rows`` are the CAP's vulnerability rows. One is returned in the
     second list when no stored scan reports its title, which is how a CAP
-    saved before scans kept this detail shows up.
+    saved before scans kept this detail shows up. Nothing here says which
+    scan such a row came from.
     """
 
     rows: List[Dict[str, Any]] = []
     title_scopes = _nexpose_title_scopes(artifacts)
-    cap_by_title = {_key(row.get("title")): row for row in cap_rows}
     if isinstance(artifacts, dict):
         for metrics_key, scope in NEXPOSE_SCAN_SCOPE:
             metrics = artifacts.get(metrics_key)
             if not isinstance(metrics, dict) or not isinstance(metrics.get("unique_issues"), list):
                 continue
             scan_systems = _scan_systems(metrics)
+            seen: set = set()
             for entry in metrics["unique_issues"]:
                 if not isinstance(entry, dict):
                     continue
@@ -152,28 +227,50 @@ def nexpose_scan_rows(
                 if not title_key:
                     continue
                 action = str(entry.get("remediation") or "").strip()
-                if scan_systems is not None:
-                    systems = scan_systems.get(title_key, [])
-                elif len(title_scopes.get(title_key, [])) == 1 and title_key in cap_by_title:
-                    # An older scan record with no systems of its own. The
-                    # CAP's systems are this scan's when no other scan
-                    # reported the vulnerability; otherwise they stay unknown.
-                    systems = list(cap_by_title[title_key].get("systems") or [])
-                else:
-                    systems = []
+                recorded = (scan_systems or {}).get(title_key)
                 issue = f"Action needed: {action}" if distilled and action else title
+                base = {
+                    "section": "nexpose",
+                    "scope": scope,
+                    "score": entry.get("severity"),
+                    "numeric_score": coerce_score(entry.get("severity")),
+                    "issue": issue,
+                    "title": title,
+                    "recommendation": action,
+                }
+                by_id = recorded["ids"] if recorded else {}
+                entry_ids = [str(value) for value in entry.get("ids") or [] if value]
+                if not distilled and len(by_id) > 1:
+                    # The same title under more than one scanner identifier.
+                    # ``unique_issues`` lists a title once for each severity;
+                    # each identifier is reported once, under the entry that names it.
+                    wanted = [value for value in (entry_ids or sorted(by_id)) if value in by_id]
+                    for vulnerability_id in wanted:
+                        if (title_key, vulnerability_id) in seen:
+                            continue
+                        seen.add((title_key, vulnerability_id))
+                        systems = list(by_id[vulnerability_id])
+                        rows.append(
+                            dict(
+                                base,
+                                vulnerability_id=vulnerability_id,
+                                systems=systems,
+                                systems_known=True,
+                                system=", ".join(systems),
+                            )
+                        )
+                    continue
+                systems = list(recorded["systems"]) if recorded else []
+                only_id = next(iter(by_id), "") if len(by_id) == 1 else ""
                 rows.append(
-                    {
-                        "section": "nexpose",
-                        "scope": scope,
-                        "score": entry.get("severity"),
-                        "numeric_score": coerce_score(entry.get("severity")),
-                        "system": ", ".join(systems),
-                        "systems": systems,
-                        "issue": issue,
-                        "title": title,
-                        "recommendation": action,
-                    }
+                    dict(
+                        base,
+                        vulnerability_id=only_id,
+                        systems=systems,
+                        # A scan stored without its systems, or without this title's.
+                        systems_known=recorded is not None,
+                        system=", ".join(systems),
+                    )
                 )
     unplaced = [row for row in cap_rows if _key(row.get("title")) not in title_scopes]
     return rows, unplaced
@@ -237,18 +334,18 @@ def finding_in_scope(scoping: Dict[str, Dict[str, bool]], finding: Dict[str, Any
 
     The project's scoping options are what a report is built from: they start
     as what the scope resolves to, and an analyst may tick or untick one on
-    purpose. A finding is reported only while its option is ticked, so
-    results left from an option that is no longer in scope stay out even when
-    the rest of its area is in.
+    purpose. A finding is reported only while its own option is ticked, so
+    results from an activity that is not in scope stay out even when another
+    option of the same area is in. A finding that belongs to the area as a
+    whole needs only the area.
     """
 
     category = scoping.get(finding["area"])
     if not isinstance(category, dict) or not category.get("selected"):
         return False
-    options = SECTION_OPTIONS.get(finding.get("section") or "", (finding["option"],))
-    if finding["option"] not in options:
-        options = (finding["option"],)
-    return any(category.get(option) for option in options)
+    if finding["option"] == AREA_LEVEL_OPTION:
+        return True
+    return bool(category.get(finding["option"]))
 
 
 def _first_scope(value: Any) -> Tuple[str, str]:
@@ -284,17 +381,17 @@ def rank_express_rows(
         issue = str(row.get("issue") or "").strip()
         if not issue:
             continue
-        if isinstance(row.get("scope"), tuple) and len(row["scope"]) == 2:
-            # The row says which scan it came from.
-            area, option = row["scope"]
-        elif section == "nexpose":
-            area, option = _first_scope(title_scopes.get(_key(row.get("title"))))
-        elif section in CAP_SECTION_SCOPE:
-            area, option = CAP_SECTION_SCOPE[section]
-        else:
+        scope = row_scope(row)
+        if scope is None and section == "nexpose" and _key(row.get("title")) in title_scopes:
+            # A caller that already knows which scan a title belongs to.
+            scope = _first_scope(title_scopes[_key(row.get("title"))])
+        if scope is None:
+            # Where the row came from is not known: it is not placed.
             continue
+        area, option = scope
+        vulnerability_id = str(row.get("vulnerability_id") or "")
 
-        group_key = (area, option, _key(issue))
+        group_key = (area, option, _key(issue), vulnerability_id)
         finding = grouped.get(group_key)
         if finding is None:
             finding = {
@@ -304,7 +401,8 @@ def rank_express_rows(
                 "section": section,
                 "score": None,
                 "systems": set(),
-                "unnamed": 0,
+                "unknown": False,
+                "vulnerability_id": vulnerability_id,
                 "recommendation": "",
                 "lookup_keys": [],
             }
@@ -320,10 +418,10 @@ def rank_express_rows(
             finding["recommendation"] = recommendation
 
         systems = [name for name in (row.get("systems") or []) if name]
-        if systems:
-            finding["systems"].update(_key(name) for name in systems)
-        else:
-            finding["unnamed"] += 1
+        finding["systems"].update(_key(name) for name in systems)
+        if not systems or row.get("systems_known") is False:
+            # A row that names no system, or a scan stored without them.
+            finding["unknown"] = True
         for text in (row.get("title"), issue):
             lookup_key = _key(text)
             if lookup_key and lookup_key not in finding["lookup_keys"]:
@@ -331,8 +429,18 @@ def rank_express_rows(
 
     findings: List[Dict[str, Any]] = []
     for finding in grouped.values():
-        # A row naming no system ("Various Systems") still counts as one.
-        affected = len(finding["systems"]) or 1
+        # ``affected`` counts the systems that are named. When some are not
+        # recorded the count is a floor, and with none named there is no
+        # count at all: it is never made up.
+        named = len(finding["systems"])
+        affected_known = named > 0 and not finding["unknown"]
+        affected: Optional[int] = named if named else None
+        if affected_known:
+            affected_label = str(named)
+        elif named:
+            affected_label = f"At least {named}"
+        else:
+            affected_label = AFFECTED_UNKNOWN_LABEL
         action = ""
         for lookup_key in finding["lookup_keys"]:
             action = short_actions.get((finding["section"], lookup_key)) or short_actions.get(("", lookup_key)) or ""
@@ -347,6 +455,9 @@ def rank_express_rows(
                 "option": finding["option"],
                 "risk": _risk_label(finding["section"], finding["score"]),
                 "affected": affected,
+                "affected_known": affected_known,
+                "affected_label": affected_label,
+                "vulnerability_id": finding["vulnerability_id"],
                 "action": action[:SHORT_ACTION_MAX_LENGTH],
                 "_score": finding["score"],
                 "_section": finding["section"],
@@ -358,8 +469,9 @@ def rank_express_rows(
             item["_score"] is None,
             -(item["_score"] or 0.0),
             -area_totals.get(item["area"], 0.0),
-            -item["affected"],
+            -(item["affected"] or 0),
             item["issue"].lower(),
+            item["vulnerability_id"],
         )
     )
     return findings
@@ -370,9 +482,11 @@ def _public(finding: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_express_findings(project) -> Dict[str, Any]:
-    """Return ``{"top": [...], "by_area": {area: [...]}}`` for an Express project.
+    """Return ``{"top": [...], "by_area": {area: [...]}, "unclassified": n}`` for an Express project.
 
-    Empty on a Comprehensive or a legacy project, which get the CAP instead.
+    ``unclassified`` counts the CAP rows left out because nothing stored says
+    which scan or activity they came from. Empty on a Comprehensive or a
+    legacy project, which get the CAP instead.
     """
 
     if not getattr(project, "ca_is_express", False):
@@ -395,20 +509,22 @@ def build_express_findings(project) -> Dict[str, Any]:
     )
     rows.extend(scan_rows)
 
-    # A CAP entry no stored scan reports. It belongs to the one vulnerability
-    # scan in scope when there is only one; with more, its scan is not known
-    # and it is counted in ``unclassified`` instead of being guessed.
-    unclassified = 0
-    scans_in_scope = [
-        scope
-        for _metrics_key, scope in NEXPOSE_SCAN_SCOPE
-        if finding_in_scope(scoping, {"area": scope[0], "option": scope[1], "section": "nexpose"})
-    ]
-    for row in unplaced:
-        if len(scans_in_scope) == 1:
-            rows.append(dict(row, scope=scans_in_scope[0]))
-        elif scans_in_scope:
-            unclassified += 1
+    # A CAP entry no stored scan reports. Which scan it came from is not
+    # recorded, and the scans in scope today do not say: it is counted in
+    # ``unclassified`` and left out, whatever is in scope.
+    unclassified = len(unplaced)
+
+    # Every other row is placed by where it came from. One whose origin is
+    # not recorded (a firewall finding with no audit, say) is counted too.
+    placed: List[Dict[str, Any]] = []
+    for row in rows:
+        scope = row_scope(row)
+        if scope is None:
+            if (row.get("section") or "") in ("firewall", "wireless") and str(row.get("issue") or "").strip():
+                unclassified += 1
+            continue
+        placed.append(dict(row, scope=scope))
+    rows = placed
 
     ranked = rank_express_rows(
         rows,
@@ -419,7 +535,7 @@ def build_express_findings(project) -> Dict[str, Any]:
         finding
         for finding in ranked
         if finding["area"] in areas
-        and finding_in_scope(scoping, dict(finding, section=finding["_section"]))
+        and finding_in_scope(scoping, finding)
     ]
 
     by_area: Dict[str, List[Dict[str, Any]]] = {area: [] for area in areas}
