@@ -22,6 +22,9 @@ SCORE_SOURCE_TYPED = "typed"
 OUT_OF_SCOPE_KEY = "out_of_scope"
 # The report card grades the analyst set by hand (workbook_data key).
 REPORT_CARD_MANUAL_KEY = "report_card_manual"
+# A grade set by hand for an area that has left the project's scope, kept
+# here (by area) so that it comes back if the area does.
+REPORT_CARD_OUT_OF_SCOPE_KEY = "report_card_out_of_scope"
 _OVERRIDE_KEYS = ("score", "score_override_note", "score_override_by", "score_override_at")
 
 
@@ -195,7 +198,39 @@ def drop_imported_overrides(workbook: Any) -> Any:
                 entry.pop(key, None)
             entry.pop(OVERRIDE_HISTORY_KEY, None)
             entry.pop(OUT_OF_SCOPE_KEY, None)
+    # Which report card grades were set by hand is likewise decided here,
+    # not taken from the file: each grade the file holds is compared with
+    # what the file's own scores give (see ``manual_report_card_grades``).
+    workbook.pop(REPORT_CARD_MANUAL_KEY, None)
+    workbook.pop(REPORT_CARD_OUT_OF_SCOPE_KEY, None)
     return workbook
+
+
+def ensure_report_card_provenance(project: Any, scoping: Optional[Mapping[str, Any]] = None) -> bool:
+    """Record which of a project's report card grades were set by hand, if that is not recorded yet.
+
+    For a workbook saved before ``report_card_manual`` existed. Called
+    before a project's scope is changed, with the project as it is stored,
+    so that the overall grade is compared with what the scores gave under
+    the scope it was worked out for. Returns ``True`` when the workbook was
+    changed (in memory; the caller saves it).
+    """
+
+    from ghostwriter.reporting.models import RiskScoreRangeMapping
+    from ghostwriter.rolodex.models import normalize_project_scoping
+    from ghostwriter.rolodex.workbook_entry import _normalize_score_map, manual_report_card_grades
+
+    workbook = getattr(project, "workbook_data", None)
+    if not isinstance(workbook, dict) or isinstance(workbook.get(REPORT_CARD_MANUAL_KEY), list):
+        return False
+    if not isinstance(workbook.get("report_card"), Mapping):
+        return False
+    if scoping is None:
+        scoping = normalize_project_scoping(getattr(project, "scoping", {}))
+    risk_score_map = _normalize_score_map(RiskScoreRangeMapping.get_risk_score_map())
+    manual, _recorded = manual_report_card_grades(workbook, risk_score_map, [scoping])
+    workbook[REPORT_CARD_MANUAL_KEY] = sorted(manual)
+    return True
 
 
 def recompute_area_totals(
@@ -208,11 +243,18 @@ def recompute_area_totals(
     """Recompute the total and grade of ``areas``, and the report card grades that follow them.
 
     Only the options in the project's scope count; one that was not assessed
-    is left out, never counted as low. A report card grade the analyst set
-    by hand is left as it is: those are named in the workbook's
-    ``report_card_manual`` list when they are saved. For a grade saved before
-    that list existed, one that differs from what the scores gave before
-    this rebuild is taken to have been set by hand.
+    is left out, never counted as low, and an area with nothing assessed in
+    scope has no grade.
+
+    The workbook's ``report_card_manual`` list names the report card grades
+    the analyst set by hand. It decides everything: a grade named there is
+    left as it is, and every other grade, the overall one included, is set
+    to what the scores give now, whatever it was before. A workbook saved
+    before the list existed gets one here first, worked out from its own
+    stored scores (see ``manual_report_card_grades``).
+
+    A grade set by hand for an area that is no longer in scope is not a
+    current result: it is put aside and comes back if the area does.
     """
 
     from ghostwriter.rolodex.workbook import scoping_option_selected
@@ -220,6 +262,7 @@ def recompute_area_totals(
         _as_decimal,
         _compute_overall_grade,
         compute_category_score_summary,
+        manual_report_card_grades,
     )
 
     if not areas:
@@ -231,8 +274,11 @@ def recompute_area_totals(
     weights_by_area = getattr(project, "scoping_weights", None) or {}
     report_card = workbook.get("report_card")
     report_card = dict(report_card) if isinstance(report_card, Mapping) else {}
-    manual = workbook.get(REPORT_CARD_MANUAL_KEY)
-    manual = {str(key) for key in manual} if isinstance(manual, (list, tuple, set)) else set()
+    # Read before any total below changes: for a workbook with no list yet,
+    # this compares its grades with the scores they were saved with.
+    manual, _recorded = manual_report_card_grades(workbook, risk_score_map, [scoping])
+    put_aside = workbook.get(REPORT_CARD_OUT_OF_SCOPE_KEY)
+    put_aside = dict(put_aside) if isinstance(put_aside, Mapping) else {}
 
     def _totals() -> Dict[str, Optional[Decimal]]:
         return {
@@ -241,15 +287,35 @@ def recompute_area_totals(
             if isinstance(area_grades, Mapping)
         }
 
-    previous_overall = _compute_overall_grade(
-        category_scores=_totals(), risk_score_map=risk_score_map, scoping=scoping
-    )
+    def _follow_scope(area_key: str, computed: Optional[str]) -> None:
+        """Set the report card grade of one area from its computed grade and the scope."""
+
+        area_scope = scoping.get(area_key) if isinstance(scoping, Mapping) else None
+        in_scope = bool(area_scope.get("selected")) if isinstance(area_scope, Mapping) else False
+        held = report_card.get(area_key)
+        if area_key not in manual:
+            put_aside.pop(area_key, None)
+            report_card[area_key] = computed
+        elif not in_scope:
+            if held not in (None, ""):
+                put_aside[area_key] = held
+            report_card[area_key] = None
+        elif held in (None, ""):
+            restored = put_aside.pop(area_key, None)
+            if restored in (None, ""):
+                # Named as set by hand, with nothing set: it follows the scores.
+                manual.discard(area_key)
+                restored = computed
+            report_card[area_key] = restored
+        else:
+            put_aside.pop(area_key, None)
 
     for area_key in areas:
         area_grades = grades.get(area_key)
         if not isinstance(area_grades, dict):
+            if area_key in report_card or area_key in manual:
+                _follow_scope(area_key, None)
             continue
-        previous_grade = area_grades.get("grade")
         option_scores: Dict[str, Optional[Decimal]] = {}
         for option_key in configuration.get(area_key, {}).get("options", {}):
             if not scoping_option_selected(scoping, area_key, option_key):
@@ -265,13 +331,19 @@ def recompute_area_totals(
         total = summary["total"]
         area_grades["total"] = None if total is None else float(total)
         area_grades["grade"] = summary["grade"]
-        if area_key not in manual and report_card.get(area_key) in (None, "", previous_grade):
-            report_card[area_key] = summary["grade"]
+        _follow_scope(area_key, summary["grade"])
 
     overall = _compute_overall_grade(category_scores=_totals(), risk_score_map=risk_score_map, scoping=scoping)
-    if "overall" not in manual and report_card.get("overall") in (None, "", previous_overall):
+    if "overall" in manual and report_card.get("overall") in (None, ""):
+        manual.discard("overall")
+    if "overall" not in manual:
         report_card["overall"] = overall
     workbook["report_card"] = report_card
+    workbook[REPORT_CARD_MANUAL_KEY] = sorted(manual)
+    if put_aside:
+        workbook[REPORT_CARD_OUT_OF_SCOPE_KEY] = put_aside
+    else:
+        workbook.pop(REPORT_CARD_OUT_OF_SCOPE_KEY, None)
 
 
 def apply_option_scorers(

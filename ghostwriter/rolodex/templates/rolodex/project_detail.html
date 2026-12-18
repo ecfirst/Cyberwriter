@@ -8905,6 +8905,22 @@
           return average === null ? null : scoreToRisk(average);
         };
 
+        // A grade the assessor set by hand is kept when the scores or the
+        // scope change; every other grade follows the scores. Say which is
+        // which, so a grade that has stopped following the scores is seen.
+        const manualGradeHint = function(key, computedGrade) {
+          const manual = Array.isArray(workbookState.report_card_manual) ? workbookState.report_card_manual : [];
+          if (manual.indexOf(key) === -1) {
+            return null;
+          }
+          const hint = document.createElement('small');
+          hint.className = 'form-text text-muted workbook-grade-manual';
+          hint.textContent = 'Set by hand: this grade does not follow the scores.'
+            + (computedGrade ? ' The scores give ' + computedGrade + '.' : '')
+            + ' Save the Scoring card to return every grade to what the scores give.';
+          return hint;
+        };
+
         const renderGradeFields = function() {
           const container = document.getElementById('workbook-grades-fields');
           if (!container) {
@@ -8948,6 +8964,7 @@
               select.insertBefore(placeholder, select.firstChild);
             }
             select.addEventListener('change', function() {
+              select.setAttribute('data-grade-edited', '1');
               updateWorkbookCardProgress('grades');
             });
             calculatedGrades[categoryKey] = {
@@ -8958,6 +8975,11 @@
             };
             card.appendChild(label);
             card.appendChild(select);
+            const areaComputed = computedTotals && computedTotals[categoryKey] && computedTotals[categoryKey].grade;
+            const areaHint = manualGradeHint(categoryKey, areaComputed);
+            if (areaHint) {
+              card.appendChild(areaHint);
+            }
             fragment.appendChild(card);
           });
           const overallWrapper = document.createElement('div');
@@ -8989,10 +9011,15 @@
             overallSelect.insertBefore(placeholder, overallSelect.firstChild);
           }
           overallSelect.addEventListener('change', function() {
+            overallSelect.setAttribute('data-grade-edited', '1');
             updateWorkbookCardProgress('grades');
           });
           overallWrapper.appendChild(overallLabel);
           overallWrapper.appendChild(overallSelect);
+          const overallHint = manualGradeHint('overall', null);
+          if (overallHint) {
+            overallWrapper.appendChild(overallHint);
+          }
           fragment.appendChild(overallWrapper);
           container.appendChild(fragment);
           updateWorkbookCardProgress('grades');
@@ -9276,13 +9303,19 @@
         if (saveGradesButton) {
           saveGradesButton.addEventListener('click', function() {
             const selects = document.querySelectorAll('.workbook-grade-select');
-            const payload = {grades: {}};
+            // Every grade shown is posted; grades_edited names the ones
+            // changed here. Only those can become a grade set by hand, so a
+            // page opened before the scores changed cannot pin an old grade.
+            const payload = {grades: {}, grades_edited: []};
             selects.forEach(function(select) {
               const category = select.getAttribute('data-category');
               if (!category) {
                 return;
               }
               payload.grades[category] = select.value || null;
+              if (select.getAttribute('data-grade-edited') === '1') {
+                payload.grades_edited.push(category);
+              }
             });
             runWithButtonLoading(saveGradesButton, 'Saving...', function() {
               return submitWorkbookUpdate(payload, function() {
@@ -9314,6 +9347,9 @@
             const overall = computeOverallFromGrades(grades);
             const overallSelect = document.getElementById('grade-overall');
             if (overall && overallSelect) {
+              if (overallSelect.value !== overall) {
+                overallSelect.setAttribute('data-grade-edited', '1');
+              }
               overallSelect.value = overall;
             }
             updateWorkbookCardProgress('grades');

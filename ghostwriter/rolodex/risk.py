@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 
 from django.apps import apps as django_apps
 from django.db.models import Q
@@ -132,8 +132,17 @@ def _resolve_grade_value(keys: Sequence[str], sources: Sequence[Dict[str, Any]])
     return None
 
 
-def build_project_risk_summary(workbook_data: Any) -> Dict[str, str]:
-    """Return a mapping of risk values derived from ``workbook_data``."""
+def build_project_risk_summary(
+    workbook_data: Any, in_scope: Optional[Callable[[str, Optional[str]], bool]] = None
+) -> Dict[str, str]:
+    """Return a mapping of risk values derived from ``workbook_data``.
+
+    ``in_scope`` is asked, for an area and one of its options (or ``None``
+    for the area itself), whether it is part of the project's scope. A
+    result stored for something that is not is left out, so the summary
+    never carries the risk of an option or an area no longer assessed.
+    Without it every stored result is read, as for a project scoped by tier.
+    """
 
     if not isinstance(workbook_data, dict):
         return {}
@@ -142,6 +151,12 @@ def build_project_risk_summary(workbook_data: Any) -> Dict[str, str]:
 
     for key, paths in _WORKBOOK_RISK_PATHS.items():
         for path in paths:
+            if in_scope is not None and len(path) >= 3:
+                # ("external_internal_grades", area, option, "risk"), or
+                # (..., area, "grade") for an area read as a whole.
+                option = path[2] if len(path) > 3 else None
+                if not in_scope(path[1], option):
+                    continue
             raw_value = _get_nested_value(workbook_data, path)
             normalized = _normalize_risk(raw_value)
             if normalized:
@@ -152,8 +167,20 @@ def build_project_risk_summary(workbook_data: Any) -> Dict[str, str]:
     grade_map = GradeRiskMapping.get_grade_map()
     known_risk_labels = _known_risk_labels()
 
+    area_grades = workbook_data.get("external_internal_grades")
+    area_grades = area_grades if isinstance(area_grades, dict) else {}
     for risk_key, grade_keys in _GRADE_FIELD_MAP.items():
-        grade_value = _resolve_grade_value(grade_keys, grade_sources)
+        if in_scope is not None and risk_key != "overall_risk" and not in_scope(risk_key, None):
+            results.pop(risk_key, None)
+            continue
+        # ``grade`` is the name every area keeps its own grade under, so it
+        # is read from this area only: looked for everywhere, it would give
+        # an area with no grade the grade of whichever area came first.
+        named_keys = [key for key in grade_keys if key != "grade"]
+        grade_value = _resolve_grade_value(named_keys, grade_sources)
+        if not grade_value and "grade" in grade_keys:
+            own = area_grades.get(risk_key)
+            grade_value = own.get("grade") if isinstance(own, dict) else None
         if not grade_value:
             continue
         grade_text = str(grade_value).strip()

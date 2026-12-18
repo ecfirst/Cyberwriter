@@ -551,7 +551,12 @@ SCAN_PROCESSING_MAX_PARKED_BYTES = env.int("SCAN_PROCESSING_MAX_PARKED_BYTES", d
 # CA_OPTION_UPLOAD_LIMITS={"MAX_UPLOAD_ROWS": 200000}. Names: MAX_UPLOAD_BYTES,
 # MAX_UPLOAD_ROWS, MAX_CELL_CHARS, MAX_HEADER_CHARS, MAX_COLUMNS, MAX_TEXT_CHARS
 # (one file); MAX_PROJECT_ROWS, MAX_PROJECT_CHARS, MAX_SCOPES_PER_UPLOAD (all
-# of a project's option files together).
+# of a project's option files together, and its Active Directory Attack Paths
+# files with them); MAX_ATTACK_PATH_DOMAINS (how many domains a project keeps
+# Attack Paths files for). At the defaults a project filled to its budget
+# makes each save of its data take a few seconds and about 1 GB of memory in
+# the worker that handles it; raise MAX_PROJECT_ROWS or MAX_PROJECT_CHARS only
+# with that in mind.
 CA_OPTION_UPLOAD_LIMITS = env.json("CA_OPTION_UPLOAD_LIMITS", default={})
 
 # SETTINGS

@@ -1081,11 +1081,13 @@ class ScopeChangeTests(ViewTestBase):
 
         before = others(project.workbook_data)
         card = dict(project.workbook_data.get("report_card") or {})
+        # Saving the scores recorded that no grade was set by hand.
+        self.assertEqual(project.workbook_data.get("report_card_manual"), [])
         project.rebuild_data_artifacts(changed_file_ids=set())
         project.refresh_from_db()
         self.assertEqual(others(project.workbook_data), before)
         self.assertEqual(dict(project.workbook_data.get("report_card") or {}), card)
-        self.assertNotIn("report_card_manual", project.workbook_data)
+        self.assertEqual(project.workbook_data.get("report_card_manual"), [])
 
 
 class ProjectAlone:

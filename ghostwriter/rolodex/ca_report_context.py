@@ -93,7 +93,14 @@ def prior_project_was_tier(project) -> bool:
     client_id = getattr(project, "client_id", None)
     if not client_id:
         return False
-    earlier = Project.objects.filter(client_id=client_id).select_related("project_type")
+    # Only the type and the scope record are read. The evidence and results
+    # each earlier project holds can be tens of megabytes, so they are left in
+    # the database: a report for one project does not pay for the others.
+    earlier = (
+        Project.objects.filter(client_id=client_id)
+        .select_related("project_type")
+        .defer("data_artifacts", "workbook_data", "cap", "data_responses", "risks", "ai_review", "bloodhound_results")
+    )
     if getattr(project, "pk", None):
         earlier = earlier.exclude(pk=project.pk)
     start_date = getattr(project, "start_date", None)

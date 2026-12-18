@@ -6,7 +6,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from decimal import ROUND_HALF_UP, Decimal
 import math
-from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 from django.apps import apps
 from django.utils import timezone
@@ -1005,6 +1005,68 @@ def _compute_overall_grade(
     return _score_to_risk(average, risk_score_map)
 
 
+# The report card grades the analyst set by hand, by key ("overall" or an
+# area). Every other grade follows the scores.
+REPORT_CARD_MANUAL_KEY = "report_card_manual"
+
+
+def manual_report_card_grades(
+    workbook: Mapping[str, Any],
+    risk_score_map: Mapping[str, Any],
+    scopings: Sequence[Optional[Mapping[str, Any]]],
+) -> Tuple[set, bool]:
+    """Return the report card grades set by hand, and whether the workbook itself records them.
+
+    A workbook that holds a ``report_card_manual`` list is believed as it
+    stands: the list is written whenever grades are saved or worked out
+    again, and an empty one means that no grade was set by hand.
+
+    A workbook saved before that list existed says nothing either way, so
+    each of its grades is compared with what its own stored scores gave. An
+    area's grade is set by hand when it differs from the grade stored with
+    the area's total. The overall grade is set by hand when it differs from
+    the overall grade the stored totals give under every scope it could
+    have been worked out for: each of ``scopings`` (the scope as it was
+    before a change, where the caller knows it, and the scope now) and the
+    areas that hold a total, which is what the scope was when the totals
+    were last saved. A grade that matches any of those was worked out, not
+    typed, and follows the scores from here on.
+    """
+
+    recorded = workbook.get(REPORT_CARD_MANUAL_KEY)
+    if isinstance(recorded, list):
+        return {str(key) for key in recorded}, True
+    report_card = workbook.get("report_card")
+    if not isinstance(report_card, Mapping):
+        return set(), False
+    stored = workbook.get("external_internal_grades")
+    stored = stored if isinstance(stored, Mapping) else {}
+    totals = {
+        str(key): _as_decimal(value.get("total")) for key, value in stored.items() if isinstance(value, Mapping)
+    }
+    candidates: List[Mapping[str, Any]] = [scoping for scoping in scopings if isinstance(scoping, Mapping)]
+    candidates.append({key: {"selected": True} for key, total in totals.items() if total is not None})
+    worked_out_overall = set()
+    for scoping in candidates:
+        label = _compute_overall_grade(category_scores=totals, risk_score_map=risk_score_map, scoping=scoping)
+        if label:
+            worked_out_overall.add(str(label))
+
+    manual = set()
+    for key, value in report_card.items():
+        if value in (None, ""):
+            continue
+        if key == "overall":
+            worked_out = worked_out_overall
+        else:
+            entry = stored.get(key)
+            grade = entry.get("grade") if isinstance(entry, Mapping) else None
+            worked_out = {str(grade)} if grade not in (None, "") else set()
+        if str(value) not in worked_out:
+            manual.add(str(key))
+    return manual, False
+
+
 def _option_names(selection: Optional[Mapping[str, Any]], category: str) -> set:
     names = selection.get(category) if isinstance(selection, Mapping) else None
     return {str(name) for name in names} if isinstance(names, (list, tuple, set)) else set()
@@ -1140,9 +1202,18 @@ def build_workbook_entry_payload(
     score_overrides: Optional[Mapping[str, Any]] = None,
     score_resets: Optional[Mapping[str, Any]] = None,
     score_override_notes: Optional[Mapping[str, Any]] = None,
+    grades_edited: Any = None,
     user: Any = None,
 ) -> Dict[str, Any]:
     """Return updated workbook data for inline workbook entry.
+
+    ``grades`` holds the report card grades the page shows. The page posts
+    every one of them, so ``grades_edited`` names the ones the analyst
+    actually changed: only those can become, or stop being, a grade set by
+    hand. A grade posted without being named there is what the page was
+    showing, which may be older than what is stored, and never overrides a
+    grade worked out from the scores. Without ``grades_edited`` every
+    posted grade counts as changed, as it did before the page sent the list.
 
     ``score_overrides`` and ``score_resets`` name, per area, the options
     scored in code (``rolodex/scoring``) whose score the analyst typed over
@@ -1161,6 +1232,11 @@ def build_workbook_entry_payload(
     normalized_workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
     scoping_state = normalize_project_scoping(getattr(project, "scoping", {}))
     risk_score_map = _normalize_score_map(RiskScoreRangeMapping.get_risk_score_map())
+    # Which grades were set by hand, read from the workbook as it is stored,
+    # before anything below changes its scores or grades.
+    manual_grades, manual_recorded = manual_report_card_grades(
+        normalized_workbook, risk_score_map, [scoping_state]
+    )
 
     if general:
         normalized_general = _normalize_general_payload(general)
@@ -1397,17 +1473,56 @@ def build_workbook_entry_payload(
             category_entry["grade"] = summary["grade"]
         normalized_workbook["external_internal_grades"] = score_updates
 
+    # Which report card grades the analyst set by hand is recorded beside
+    # them (``report_card_manual``). A rebuild keeps those and follows the
+    # scores for every other grade (scoring/apply.py). Saving grades marks
+    # each changed one that differs from what the scores give; saving scores
+    # puts the grades back to what the scores give, as it always has.
+    edited_grades = {str(key) for key in grades_edited} if isinstance(grades_edited, (list, tuple, set)) else None
     grade_updates: Dict[str, Any] = {}
+    grades_posted = False
     if isinstance(grades, Mapping):
+        stored_grades = normalized_workbook.get("external_internal_grades")
+        stored_grades = stored_grades if isinstance(stored_grades, Mapping) else {}
+        totals = {
+            key: _as_decimal(value.get("total")) for key, value in stored_grades.items() if isinstance(value, Mapping)
+        }
         for key, value in grades.items():
             if value in (None, ""):
                 continue
+            key = str(key)
+            grades_posted = True
+            if key == "overall":
+                computed_grade = _compute_overall_grade(
+                    category_scores=totals, risk_score_map=risk_score_map, scoping=scoping_state
+                )
+            else:
+                area_entry = stored_grades.get(key)
+                computed_grade = area_entry.get("grade") if isinstance(area_entry, Mapping) else None
+            if edited_grades is not None and key not in edited_grades:
+                # Shown by the page, not changed by the analyst. A grade set
+                # by hand stays as it is stored; any other follows the scores.
+                if key in manual_grades:
+                    continue
+                grade_updates[key] = computed_grade if computed_grade else str(value)
+                continue
             grade_updates[key] = str(value)
+            if str(value) != str(computed_grade or ""):
+                manual_grades.add(key)
+            else:
+                manual_grades.discard(key)
 
-    if category_scores and not grade_updates:
+    if category_scores and not grades_posted:
         grade_updates = {category: details.get("grade") for category, details in score_updates.items()}
-
-    if category_scores:
+        # Nothing assessed gives no overall grade: the grade stored before
+        # must not stand in for it.
+        grade_updates["overall"] = _compute_overall_grade(
+            category_scores=category_scores,
+            risk_score_map=risk_score_map,
+            scoping=scoping_state,
+        )
+        manual_grades -= set(grade_updates)
+    elif category_scores:
         overall_grade = _compute_overall_grade(
             category_scores=category_scores,
             risk_score_map=risk_score_map,
@@ -1419,34 +1534,7 @@ def build_workbook_entry_payload(
     if grade_updates:
         normalized_workbook.setdefault("report_card", {}).update(grade_updates)
 
-    # Which report card grades the analyst set by hand. A rebuild keeps those
-    # and follows the scores for the rest (scoring/apply.py). Saving grades
-    # marks each one that differs from what the scores give; saving scores
-    # puts the grades back to what the scores give, as it always has.
-    manual_grades = normalized_workbook.get("report_card_manual")
-    manual_grades = {str(key) for key in manual_grades} if isinstance(manual_grades, list) else set()
-    if isinstance(grades, Mapping):
-        stored_grades = normalized_workbook.get("external_internal_grades")
-        stored_grades = stored_grades if isinstance(stored_grades, Mapping) else {}
-        totals = {
-            key: _as_decimal(value.get("total")) for key, value in stored_grades.items() if isinstance(value, Mapping)
-        }
-        for key, value in grades.items():
-            if value in (None, ""):
-                continue
-            if key == "overall":
-                computed_grade = _compute_overall_grade(
-                    category_scores=totals, risk_score_map=risk_score_map, scoping=scoping_state
-                )
-            else:
-                area_entry = stored_grades.get(key)
-                computed_grade = area_entry.get("grade") if isinstance(area_entry, Mapping) else None
-            if str(value) != str(computed_grade or ""):
-                manual_grades.add(str(key))
-            else:
-                manual_grades.discard(str(key))
-        normalized_workbook["report_card_manual"] = sorted(manual_grades)
-    elif category_scores and manual_grades:
-        normalized_workbook["report_card_manual"] = sorted(manual_grades - set(grade_updates))
+    if manual_recorded or grades_posted or category_scores:
+        normalized_workbook[REPORT_CARD_MANUAL_KEY] = sorted(manual_grades)
 
     return normalized_workbook

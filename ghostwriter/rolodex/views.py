@@ -22,11 +22,12 @@ from urllib.parse import urlparse
 # Django Imports
 from django import forms
 from django.contrib import messages
+from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
 from django.core.files.base import ContentFile
-from django.http import FileResponse, HttpRequest, HttpResponse, HttpResponseRedirect, JsonResponse
+from django.http import FileResponse, Http404, HttpRequest, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.loader import render_to_string
 from django.urls import reverse, reverse_lazy
@@ -195,8 +196,11 @@ from ghostwriter.rolodex.workbook import _slugify_identifier, scoping_option_sel
 from ghostwriter.rolodex.workbook_entry import OSINT_FIELDS, build_workbook_entry_payload
 from ghostwriter.rolodex.option_cards import build_option_cards, upload_allowed
 from ghostwriter.rolodex.option_uploads import (
+    MAX_DOMAIN_CHARS,
     MAX_LEGACY_BYTES,
     UploadError,
+    attack_paths_domain_key,
+    check_attack_paths_budget,
     clean_scope,
     decode_upload_bytes,
     parse_delimited_text,
@@ -207,7 +211,11 @@ from ghostwriter.rolodex.option_uploads import (
 )
 from ghostwriter.rolodex.scoring import registry as option_registry
 from ghostwriter.rolodex.scoring.overrides import OverrideError
-from ghostwriter.rolodex.scoring.apply import definitions_in_scope, drop_imported_overrides
+from ghostwriter.rolodex.scoring.apply import (
+    definitions_in_scope,
+    drop_imported_overrides,
+    ensure_report_card_provenance,
+)
 from ghostwriter.rolodex.scoring.context import build_scoring_context
 from ghostwriter.rolodex.scoring.types import UploadSpec
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
@@ -1108,6 +1116,54 @@ def _lock_project_data(project) -> bool:
     return True
 
 
+LOCK_OK = "ok"
+LOCK_BUSY = "busy"
+LOCK_DENIED = "denied"
+
+
+def _current_user(user):
+    """Return the account behind a request as it is stored now, or ``None`` when it may not act.
+
+    The user object on a request was loaded when the request began. Its
+    role and whether it is active are read again here, so a check made
+    after waiting does not rest on what was true before the wait.
+    """
+
+    if user is None or not getattr(user, "is_authenticated", False) or getattr(user, "pk", None) is None:
+        return None
+    return get_user_model()._default_manager.filter(pk=user.pk, is_active=True).first()
+
+
+def _lock_project_for_user(project, user, *, privileged: bool = False) -> str:
+    """Lock ``project``'s data for a request and check again that ``user`` may change it.
+
+    A view checks access before it gets here, but the lock may then be
+    waited for, and an assignment or invitation can be withdrawn during
+    that wait. Access is therefore decided again once the lock is held,
+    from what is stored at that moment: the account (its role, and that it
+    is still active) and its assignments and invitations. Every web request
+    that changes a project's data starts here; only the background rebuild,
+    which acts for nobody, takes the lock directly.
+
+    Returns ``LOCK_OK``, ``LOCK_BUSY`` (another request held the lock too
+    long; nothing was read or changed) or ``LOCK_DENIED``. With
+    ``privileged`` the user must hold a manager or administrator role, as
+    the project form requires; otherwise they must be able to edit the
+    project. A project deleted during the wait is a 404.
+    """
+
+    try:
+        if not _lock_project_data(project):
+            return LOCK_BUSY
+    except Project.DoesNotExist as exc:
+        raise Http404("The project no longer exists.") from exc
+    current = _current_user(user)
+    if current is None:
+        return LOCK_DENIED
+    allowed = verify_user_is_privileged(current) if privileged else project.user_can_edit(current)
+    return LOCK_OK if allowed else LOCK_DENIED
+
+
 _ATTACK_PATHS_UPLOAD_SPECS: Dict[str, UploadSpec] = {}
 
 
@@ -1128,7 +1184,7 @@ def _attack_paths_upload_spec(metric: str) -> UploadSpec:
     return spec
 
 
-def _save_processed_cards(project, required_file_lookup, processed_cards):
+def _save_processed_cards(project, required_file_lookup, processed_cards, user=None):
     """Store what building the processed-data cards added to the project's artifacts.
 
     Building the cards can fill in artifacts that were missing. This runs
@@ -1136,10 +1192,11 @@ def _save_processed_cards(project, required_file_lookup, processed_cards):
     saving that copy could undo an upload made since. The project's data is
     locked and reloaded instead, and the cards are built again from what is
     stored now. When the lock is not free the page is drawn from the copy it
-    has and nothing is saved; the next page load tries again.
+    has and nothing is saved; the next page load tries again. The same
+    goes for a user whose access was withdrawn while the lock was waited for.
     """
 
-    if not _lock_project_data(project):
+    if _lock_project_for_user(project, user) != LOCK_OK:
         return processed_cards
     artifacts = normalize_nexpose_artifacts_map(project.data_artifacts or {})
     project.data_artifacts = artifacts
@@ -1758,7 +1815,9 @@ def update_project_badges(request, pk):
         project_instance, artifacts, required_file_lookup
     )
     if artifacts_updated:
-        processed_cards = _save_processed_cards(project_instance, required_file_lookup, processed_cards)
+        processed_cards = _save_processed_cards(
+            project_instance, required_file_lookup, processed_cards, request.user
+        )
 
     html = render_to_string(
         "snippets/project_nav_tabs.html",
@@ -3630,7 +3689,9 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         )
         _log_memory_checkpoint("after _build_processed_cards")
         if artifacts_updated:
-            processed_cards = _save_processed_cards(object, required_file_lookup, processed_cards)
+            processed_cards = _save_processed_cards(
+                object, required_file_lookup, processed_cards, self.request.user
+            )
             ctx["project_data_artifacts_json"] = _strip_large_unused_artifacts(object.data_artifacts or {})
         ctx["processed_data_cards"] = processed_cards
         cap_payload = object.cap if isinstance(object.cap, dict) else {}
@@ -3762,9 +3823,14 @@ class ProjectWorkbookUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect(self.get_success_url())
+        if locked == LOCK_DENIED:
+            # Access was withdrawn while this request waited for the lock:
+            # nothing is deleted or replaced.
+            return self.handle_no_permission()
 
         if request.POST.get("clear_workbook"):
             if project.workbook_file:
@@ -5459,9 +5525,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         except UploadError as exc:
             return JsonResponse({"error": str(exc)}, status=exc.status)
 
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             return JsonResponse({"error": PROJECT_BUSY_MESSAGE}, status=409)
-        if not project.user_can_edit(request.user):
+        if locked == LOCK_DENIED:
             return JsonResponse({"error": "You do not have permission to modify that project."}, status=403)
         # The scope may have changed while the file was being read.
         definition, current_spec, error = self._resolve_option_upload(project, option_id, upload_key)
@@ -5520,6 +5587,22 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 {"error": "Invalid AD Attack Paths metric provided."}, status=400
             )
 
+        # The files are kept by domain. A domain the project already holds
+        # files for keeps its key; a new one must be a domain name, so that
+        # the same file cannot be stored again under any number of labels.
+        domain_key = attack_paths_domain_key(project.data_artifacts, domain)
+        if not domain_key:
+            return JsonResponse(
+                {
+                    "error": (
+                        "That is not a domain name this upload can be filed under. Use the domain's DNS name "
+                        f"(letters, digits, hyphens and dots, {MAX_DOMAIN_CHARS} characters at most)."
+                    )
+                },
+                status=400,
+            )
+        domain = domain.rstrip(".") or domain
+
         if metric in ATTACK_PATHS_NEW_CSV_HEADER_MAP:
             # The files added with the Profile, Depth and Size model are read
             # like an option card's files: bounded, every row whole, no
@@ -5554,6 +5637,15 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
 
         artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
         artifacts = dict(artifacts)
+        # These rows are kept in the project and read again on every
+        # rebuild, like an option card's. They count against the same
+        # budget, checked here, under the project's data lock and before
+        # anything is changed. The older Attack Paths files share the
+        # storage and the handler, so they are counted and bounded too.
+        try:
+            check_attack_paths_budget(artifacts, domain_key, metric, rows or [])
+        except UploadError as exc:
+            return JsonResponse({"error": str(exc)}, status=exc.status)
         attack_paths_artifacts = (
             artifacts.get("ad_attack_paths")
             if isinstance(artifacts.get("ad_attack_paths"), dict)
@@ -5561,16 +5653,15 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         )
         if not isinstance(attack_paths_artifacts, dict):
             attack_paths_artifacts = {}
-        domain_key = domain.lower()
+        attack_paths_artifacts = dict(attack_paths_artifacts)
         domain_entry = (
             attack_paths_artifacts.get(domain_key)
             if isinstance(attack_paths_artifacts, dict)
             else {}
         )
-        if not isinstance(domain_entry, dict):
-            domain_entry = {}
+        domain_entry = dict(domain_entry) if isinstance(domain_entry, dict) else {}
         domain_entry[metric] = rows or []
-        domain_entry[f"{metric}_file_name"] = upload.name
+        domain_entry[f"{metric}_file_name"] = str(upload.name or "")[:255]
         attack_paths_artifacts[domain_key] = domain_entry
         artifacts["ad_attack_paths"] = attack_paths_artifacts
 
@@ -5951,9 +6042,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         # Every other change here reads the project's stored data, changes it
         # and saves it back: take the project's data lock first and work from
         # what is stored now, so two requests cannot undo each other.
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             return JsonResponse({"error": PROJECT_BUSY_MESSAGE}, status=409)
-        if not project.user_can_edit(request.user):
+        if locked == LOCK_DENIED:
             return JsonResponse({"error": "You do not have permission to modify that project."}, status=403)
         try:
             return self._post_locked(request, project)
@@ -6737,7 +6829,8 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             if not isinstance(attack_paths_artifacts, dict):
                 attack_paths_artifacts = {}
 
-            domain_key = domain.lower()
+            domain_key = attack_paths_domain_key(artifacts, domain) or domain.lower()
+            had_files = isinstance(attack_paths_artifacts.get(domain_key), dict)
             domain_artifact = (
                 attack_paths_artifacts.get(domain_key)
                 if isinstance(attack_paths_artifacts, dict)
@@ -6783,7 +6876,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                     match = record
                     break
 
-            if match is None and domain:
+            if match is None and domain and had_files:
+                # Only for a domain the project held files for: a removal
+                # naming any other domain must not add a record for it.
                 match = {"domain": domain}
                 domain_records.append(match)
 
@@ -7395,6 +7490,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             score_overrides=payload.get("score_overrides"),
             score_resets=payload.get("score_resets"),
             score_override_notes=payload.get("score_override_notes"),
+            grades_edited=payload.get("grades_edited"),
             user=request.user,
         )
 
@@ -7549,9 +7645,12 @@ class ProjectDataFileUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
         redirect_url = (request.POST.get("redirect_url") or "").strip()
         if not redirect_url:
             redirect_url = self.get_success_url()
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect(redirect_url)
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
         form = ProjectDataFileForm(request.POST, request.FILES)
         if form.is_valid():
             data_file = form.save(commit=False)
@@ -7871,9 +7970,12 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             # The missing metrics are worked out and stored below. Do that
             # from what is stored now, under the project's data lock, so the
             # save cannot undo an upload made since this request began.
-            if not _lock_project_data(project):
+            locked = _lock_project_for_user(project, request.user)
+            if locked == LOCK_BUSY:
                 messages.error(request, PROJECT_BUSY_MESSAGE)
                 return HttpResponseRedirect(self.get_success_url(project))
+            if locked == LOCK_DENIED:
+                return self.handle_no_permission()
             artifacts = project.data_artifacts or {}
             endpoint_artifacts = artifacts.get("endpoint") if isinstance(artifacts, dict) else None
             if not isinstance(endpoint_artifacts, dict):
@@ -8064,9 +8166,12 @@ class ProjectNexposeDistilledUpdate(RoleBasedAccessControlMixin, SingleObjectMix
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect(self.get_success_url())
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
         distilled_selected = bool(request.POST.get("nexpose_distilled"))
         project_cap = dict(project.cap or {})
         nexpose_section = project_cap.get("nexpose")
@@ -8100,9 +8205,12 @@ class ProjectIPArtifactUpload(RoleBasedAccessControlMixin, SingleObjectMixin, Vi
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect(self.get_success_url())
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
         form = self.form_class(request.POST, request.FILES)
         if form.is_valid():
             ip_type = form.cleaned_data["ip_type"]
@@ -8265,12 +8373,26 @@ class ProjectDataFileDelete(RoleBasedAccessControlMixin, SingleObjectMixin, View
         if data_file is None:
             return self._handle_missing_file(request)
         project = data_file.project
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             redirect_url = self.get_success_url()
             if request.headers.get("x-requested-with") == "XMLHttpRequest":
                 return JsonResponse({"success": False, "redirect_url": redirect_url}, status=409)
             return redirect(redirect_url)
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
+        # The file was found before the lock was waited for. It is read
+        # again now, by its own key and under a row lock: if it was deleted
+        # or replaced in the meantime there is nothing here to delete, and
+        # the file that took its place is not this request's to remove.
+        data_file = (
+            ProjectDataFile.objects.select_for_update()
+            .filter(pk=data_file.pk, project_id=project.pk)
+            .first()
+        )
+        if data_file is None:
+            return self._handle_missing_file(request)
         if data_file.file:
             data_file.file.delete(save=False)
         artifact_key = _XML_REQUIREMENT_LABEL_TO_ARTIFACT_KEY.get(data_file.requirement_label)
@@ -8308,9 +8430,12 @@ class ProjectDataResponsesUpdate(RoleBasedAccessControlMixin, SingleObjectMixin,
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect(self.get_success_url())
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
         project_type_name = getattr(getattr(project, "project_type", None), "project_type", None)
         scoping_state = normalize_project_scoping(getattr(project, "scoping", {}))
         questions, _ = build_data_configuration(
@@ -8544,10 +8669,17 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
         # workbook values with it. It takes the project's data lock and works
         # from what is stored now, so it cannot undo an upload or a workbook
         # save made while the form was open in this request.
-        if not _lock_project_data(self.object):
+        locked = _lock_project_for_user(self.object, request.user, privileged=True)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect("rolodex:project_update", pk=self.object.pk)
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
         self._scope_before = self._scope_snapshot(self.object)
+        # Before the scope can change: note which report card grades were
+        # set by hand, judged against the scope they were worked out for.
+        # Every other grade then follows the scores under the new scope.
+        ensure_report_card_provenance(self.object)
         form = self.get_form()
         self.assignments = ProjectAssignmentFormSet(request.POST, prefix="assign", instance=self.object)
         if form.is_valid() and self.assignments.is_valid():
@@ -8736,9 +8868,12 @@ class ProjectComponentsUpdate(RoleBasedAccessControlMixin, UpdateView):
         # taken first, so what the form then loads and writes back is what
         # is stored now, and no upload or workbook save can land in between.
         project = self.get_object()
-        if not _lock_project_data(project):
+        locked = _lock_project_for_user(project, request.user)
+        if locked == LOCK_BUSY:
             messages.error(request, PROJECT_BUSY_MESSAGE)
             return redirect("rolodex:project_detail", pk=project.pk)
+        if locked == LOCK_DENIED:
+            return self.handle_no_permission()
         return super().post(request, *args, **kwargs)
 
     def form_valid(self, form):

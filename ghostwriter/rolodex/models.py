@@ -1592,7 +1592,31 @@ class Project(models.Model):
 
         from ghostwriter.rolodex.risk import build_project_risk_summary
 
-        summary = build_project_risk_summary(getattr(self, "workbook_data", {}))
+        in_scope = None
+        if getattr(self, "is_ca_model", False):
+            # The scope of a project scoped by profile, depth and size says
+            # which results are current: one stored for an option or an
+            # area outside it is not carried into the summary.
+            from ghostwriter.rolodex.workbook import scoping_option_selected
+
+            scoping = normalize_project_scoping(getattr(self, "scoping", {}))
+            configuration = self.get_scoping_configuration()
+
+            def in_scope(area, option=None):
+                # Only what the scope model knows can be out of it: a result
+                # kept under an older name is read as it always was.
+                known = configuration.get(area)
+                if not isinstance(known, dict):
+                    return True
+                area_scope = scoping.get(area)
+                area_selected = bool(area_scope.get("selected")) if isinstance(area_scope, dict) else False
+                if option is None:
+                    return area_selected
+                if scoping_option_selected(scoping, area, option):
+                    return True
+                return area_selected and option not in (known.get("options") or {})
+
+        summary = build_project_risk_summary(getattr(self, "workbook_data", {}), in_scope)
         self.risks = summary
         return summary
 
