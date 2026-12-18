@@ -32,7 +32,7 @@ from django.urls import reverse
 from ghostwriter.factories import MgrFactory, ProjectAssignmentFactory, ProjectInviteFactory, UserFactory
 from ghostwriter.modules.custom_serializers import ProjectSerializer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
-from ghostwriter.rolodex import option_uploads
+from ghostwriter.rolodex import option_uploads, report_card_grades
 from ghostwriter.rolodex import views as rolodex_views
 from ghostwriter.rolodex.models import Project, ProjectAssignment, ProjectDataFile, normalize_project_scoping
 from ghostwriter.rolodex.risk import build_project_risk_summary
@@ -1210,7 +1210,7 @@ class ReportCardDirectTests(TestCase):
         self.assertEqual(workbook["report_card"]["overall"], high)
 
 
-class ReportCardProjectTests(AttackPathViewBase):
+class ReportCardProjectBase(AttackPathViewBase):
     """Scope changes made through the project form, on stored projects."""
 
     def form(self, **answers):
@@ -1240,6 +1240,8 @@ class ReportCardProjectTests(AttackPathViewBase):
     def expected(self, project):
         return overall_for(project.workbook_data, normalize_project_scoping(project.scoping))
 
+
+class ReportCardProjectTests(ReportCardProjectBase):
     def test_the_overall_grade_follows_an_area_out_of_scope_and_back(self):
         project = self.score(external={"osint": 1.0}, firewall={"os": 6.0})
         before = project.workbook_data["report_card"]["overall"]
@@ -1405,6 +1407,575 @@ class RiskSummaryTests(SimpleTestCase):
         self.assertEqual(summary.get("overall_risk"), "High")
         self.assertNotIn("firewall", summary)
         self.assertNotIn("wireless", summary)
+
+
+# Round 3: a grade kept under an older name cannot contradict the report card.
+#
+# Each place a workbook could keep a grade under an older name, as a function
+# that writes ``value`` there for ``key`` ("overall" or an area).
+def _in_report_card_alias(workbook, key, value):
+    workbook["report_card"][f"{key}_grade"] = value
+
+
+def _in_nested_alias(workbook, key, value):
+    workbook["report_card"].setdefault("grades", {})[f"{key}_grade"] = value
+
+
+def _in_nested_name(workbook, key, value):
+    workbook["report_card"].setdefault("grades", {})[key] = value
+
+
+def _in_root_alias(workbook, key, value):
+    workbook.setdefault("grades", {})[f"{key}_grade"] = value
+
+
+def _in_root_name(workbook, key, value):
+    workbook.setdefault("grades", {})[key] = value
+
+
+def _in_root_nested_alias(workbook, key, value):
+    workbook.setdefault("grades", {}).setdefault("grades", {})[f"{key}_grade"] = value
+
+
+def _in_root_nested_name(workbook, key, value):
+    workbook.setdefault("grades", {}).setdefault("grades", {})[key] = value
+
+
+def _in_an_area_entry(workbook, key, value):
+    workbook["external_internal_grades"]["external"][f"{key}_grade"] = value
+
+
+OLDER_PLACES = {
+    "report card, older name": _in_report_card_alias,
+    "grades inside the report card, older name": _in_nested_alias,
+    "grades inside the report card, own name": _in_nested_name,
+    "grades at the top, older name": _in_root_alias,
+    "grades at the top, own name": _in_root_name,
+    "grades inside grades, older name": _in_root_nested_alias,
+    "grades inside grades, own name": _in_root_nested_name,
+    "an area's entry, older name": _in_an_area_entry,
+}
+SUMMARY_KEYS = {"overall": "overall_risk", "external": "external", "internal": "internal",
+                "wireless": "wireless", "firewall": "firewall"}
+
+
+def older_values(workbook, key):
+    """Every value ``workbook`` holds for ``key`` under an older name."""
+
+    alias = f"{key}_grade"
+    found = []
+    card = workbook.get("report_card") or {}
+    root = workbook.get("grades") or {}
+    if alias in card:
+        found.append(card[alias])
+    for holder in (card.get("grades") or {}, root, root.get("grades") or {}):
+        found.extend(holder[name] for name in (alias, key) if name in holder and not isinstance(holder[name], dict))
+    for entry in (workbook.get("external_internal_grades") or {}).values():
+        if isinstance(entry, dict) and alias in entry:
+            found.append(entry[alias])
+    return found
+
+
+def everything_in_scope(area, option=None):
+    return True
+
+
+class GradeAliasSummaryTests(TestCase):
+    """The summary of risks reads the report card, whatever an older name for a grade says."""
+
+    def workbook(self, **card):
+        report_card = {"overall": None, "external": None, "internal": None, "wireless": None, "firewall": None}
+        report_card.update(card)
+        return {
+            "report_card": report_card,
+            "external_internal_grades": {
+                "external": {"total": None, "grade": None, "osint": {"score": None, "risk": None}},
+                "wireless": {"total": None, "grade": None},
+                "firewall": {"total": None, "grade": None},
+            },
+        }
+
+    def test_an_older_name_cannot_override_the_report_card_once_manual_grades_are_recorded(self):
+        for place, write in OLDER_PLACES.items():
+            for key, summary_key in SUMMARY_KEYS.items():
+                with self.subTest(place=place, key=key):
+                    workbook = self.workbook(**{key: "Low"})
+                    workbook[REPORT_CARD_MANUAL_KEY] = []
+                    write(workbook, key, "High")
+                    self.assertEqual(build_project_risk_summary(workbook).get(summary_key), "Low")
+                    self.assertEqual(
+                        build_project_risk_summary(workbook, everything_in_scope).get(summary_key), "Low"
+                    )
+
+    def test_an_empty_report_card_entry_is_no_grade_whatever_an_older_name_holds(self):
+        for place, write in OLDER_PLACES.items():
+            for key, summary_key in SUMMARY_KEYS.items():
+                with self.subTest(place=place, key=key):
+                    workbook = self.workbook()
+                    workbook[REPORT_CARD_MANUAL_KEY] = []
+                    write(workbook, key, "High")
+                    self.assertNotIn(summary_key, build_project_risk_summary(workbook))
+                    self.assertNotIn(summary_key, build_project_risk_summary(workbook, everything_in_scope))
+
+    def test_the_grade_stored_with_an_areas_total_does_not_stand_in_for_an_empty_entry(self):
+        workbook = self.workbook()
+        workbook[REPORT_CARD_MANUAL_KEY] = []
+        workbook["external_internal_grades"]["wireless"]["grade"] = "High"
+        workbook["external_internal_grades"]["firewall"]["grade"] = "High"
+        summary = build_project_risk_summary(workbook, everything_in_scope)
+        self.assertNotIn("wireless", summary)
+        self.assertNotIn("firewall", summary)
+
+    def test_a_manual_grade_is_read_over_an_older_name(self):
+        workbook = self.workbook(overall="Low", wireless="Medium")
+        workbook[REPORT_CARD_MANUAL_KEY] = ["overall", "wireless"]
+        _in_report_card_alias(workbook, "overall", "High")
+        _in_root_name(workbook, "wireless", "High")
+        summary = build_project_risk_summary(workbook, everything_in_scope)
+        self.assertEqual(summary.get("overall_risk"), "Low")
+        self.assertEqual(summary.get("wireless"), "Medium")
+
+    def test_a_scoped_project_with_no_record_yet_reads_the_report_card_first(self):
+        for place, write in OLDER_PLACES.items():
+            with self.subTest(place=place):
+                workbook = self.workbook(overall="Low")
+                write(workbook, "overall", "High")
+                write(workbook, "external", "Medium")
+                summary = build_project_risk_summary(workbook, everything_in_scope)
+                # The entry that holds a grade is the grade; the empty one
+                # is filled from the only grade the workbook has for it.
+                self.assertEqual(summary.get("overall_risk"), "Low")
+                self.assertEqual(summary.get("external"), "Medium")
+
+    def test_a_tier_workbook_with_only_older_names_reads_as_it_always_did(self):
+        letters = {"A": "low", "B": "medium", "D": "high"}
+        with mock.patch("ghostwriter.rolodex.risk.GradeRiskMapping.get_grade_map", return_value=letters):
+            for place, write in OLDER_PLACES.items():
+                with self.subTest(place=place):
+                    workbook = self.workbook()
+                    write(workbook, "overall", "B")
+                    write(workbook, "external", "D")
+                    write(workbook, "wireless", "A")
+                    summary = build_project_risk_summary(workbook)
+                    self.assertEqual(summary.get("overall_risk"), "medium")
+                    self.assertEqual(summary.get("external"), "high")
+                    self.assertEqual(summary.get("wireless"), "low")
+            # And the precedence it always had, where a tier workbook that
+            # records nothing holds both spellings.
+            workbook = self.workbook(overall="A")
+            _in_report_card_alias(workbook, "overall", "D")
+            self.assertEqual(build_project_risk_summary(workbook).get("overall_risk"), "high")
+            workbook = self.workbook()
+            workbook["external_internal_grades"]["firewall"]["grade"] = "B"
+            self.assertEqual(build_project_risk_summary(workbook).get("firewall"), "medium")
+
+
+class GradeAliasHelperTests(SimpleTestCase):
+    def workbook(self):
+        return {
+            "report_card": {"overall": "High", "external": None, "wireless": None},
+            "external_internal_grades": {
+                "external": {"total": 6.0, "grade": "High", "osint": {"score": 6.0, "risk": "High"}},
+                "wireless": {"total": 1.0, "grade": "Low"},
+            },
+        }
+
+    def test_every_older_name_is_set_to_what_the_report_card_says(self):
+        for place, write in OLDER_PLACES.items():
+            with self.subTest(place=place):
+                workbook = self.workbook()
+                write(workbook, "overall", "Medium")
+                write(workbook, "external", "Medium")
+                self.assertTrue(report_card_grades.sync_grade_aliases(workbook))
+                self.assertEqual(set(older_values(workbook, "overall")), {"High"})
+                self.assertEqual(set(older_values(workbook, "external")), {None})
+                self.assertEqual(workbook["report_card"]["overall"], "High")
+                self.assertFalse(report_card_grades.sync_grade_aliases(workbook), "nothing left to change")
+
+    def test_nothing_is_added_and_other_things_under_the_same_names_are_left_alone(self):
+        workbook = self.workbook()
+        workbook["grades"] = {"external": {"osint": "kept"}, "notes": "kept", "overall": "Medium"}
+        before = json.loads(json.dumps(workbook))
+        report_card_grades.sync_grade_aliases(workbook)
+        self.assertEqual(workbook["grades"], {"external": {"osint": "kept"}, "notes": "kept", "overall": "High"})
+        self.assertEqual(workbook["report_card"], before["report_card"])
+        self.assertEqual(workbook["external_internal_grades"], before["external_internal_grades"])
+
+    def test_a_grade_held_only_under_an_older_name_is_written_in_and_one_that_is_held_is_kept(self):
+        for place, write in OLDER_PLACES.items():
+            with self.subTest(place=place):
+                workbook = self.workbook()
+                write(workbook, "overall", "Medium")
+                write(workbook, "external", "Medium")
+                self.assertTrue(report_card_grades.adopt_legacy_grades(workbook))
+                self.assertEqual(workbook["report_card"]["overall"], "High")
+                self.assertEqual(workbook["report_card"]["external"], "Medium")
+                # Wireless had nothing but the grade stored with its total.
+                self.assertEqual(workbook["report_card"]["wireless"], "Low")
+
+    def test_nothing_is_written_in_once_manual_grades_are_recorded(self):
+        workbook = self.workbook()
+        workbook[REPORT_CARD_MANUAL_KEY] = []
+        _in_root_name(workbook, "external", "Medium")
+        self.assertFalse(report_card_grades.adopt_legacy_grades(workbook))
+        self.assertIsNone(workbook["report_card"]["external"])
+        self.assertIsNone(report_card_grades.current_grade(workbook, "external"))
+
+
+class GradeAliasRecomputeTests(TestCase):
+    """The review's two reproductions, on the functions a rebuild calls."""
+
+    OPTION = {"external": "osint", "internal": "shares", "wireless": "walkthru", "firewall": "os"}
+
+    def setUp(self):
+        self.project = ca_project()
+        self.scoping = normalize_project_scoping(self.project.scoping)
+
+    def workbook(self, **totals):
+        from ghostwriter.rolodex.workbook_entry import _score_to_risk
+
+        labels = score_map()
+        grades = {}
+        workbook = {"external_internal_grades": grades, "report_card": {}}
+        for area, total in totals.items():
+            risk = _score_to_risk(Decimal(str(total)), labels)
+            grades[area] = {"total": total, "grade": risk, self.OPTION[area]: {"score": total, "risk": risk}}
+            workbook["report_card"][area] = risk
+        workbook["report_card"]["overall"] = overall_for(workbook, self.scoping)
+        return workbook
+
+    def without(self, *areas):
+        scoping = json.loads(json.dumps(self.scoping))
+        for area in areas:
+            scoping[area]["selected"] = False
+        return scoping
+
+    def recompute(self, workbook, scoping):
+        recompute_area_totals(self.project, workbook, set(workbook["external_internal_grades"]), score_map(), scoping)
+        return workbook["report_card"]
+
+    @staticmethod
+    def scope_of(scoping):
+        return lambda area, option=None: bool((scoping.get(area) or {}).get("selected"))
+
+    def test_an_older_overall_grade_cannot_stand_after_the_low_area_leaves(self):
+        workbook = self.workbook(internal=1.0, external=6.0)
+        stale = workbook["report_card"]["overall"]
+        workbook["report_card"]["overall_grade"] = stale
+        workbook[REPORT_CARD_MANUAL_KEY] = []
+        scoping = self.without("internal")
+        expected = overall_for({"external_internal_grades": {"external": {"total": 6.0}}}, scoping)
+        self.assertNotEqual(stale, expected, "the two-area grade and the one-area grade differ")
+
+        card = self.recompute(workbook, scoping)
+        self.assertEqual(card["overall"], expected)
+        self.assertEqual(card["overall_grade"], expected)
+        self.assertEqual(workbook[REPORT_CARD_MANUAL_KEY], [])
+        for summary in (
+            build_project_risk_summary(workbook, self.scope_of(scoping)),
+            build_project_risk_summary(workbook),
+        ):
+            self.assertEqual(summary.get("overall_risk"), expected)
+
+    def test_grades_do_not_come_back_from_an_older_dictionary_when_nothing_is_assessed(self):
+        workbook = self.workbook(external=6.0)
+        workbook["external_internal_grades"]["external"]["osint"] = {"score": None, "risk": None}
+        workbook["grades"] = {"overall": "High", "external": "High"}
+        workbook["report_card"]["grades"] = {"overall_grade": "High", "external_grade": "High"}
+        workbook[REPORT_CARD_MANUAL_KEY] = []
+
+        card = self.recompute(workbook, self.scoping)
+        self.assertIsNone(card["overall"])
+        self.assertIsNone(card["external"])
+        self.assertEqual(workbook["grades"], {"overall": None, "external": None})
+        self.assertEqual(card["grades"], {"overall_grade": None, "external_grade": None})
+        for summary in (
+            build_project_risk_summary(workbook, self.scope_of(self.scoping)),
+            build_project_risk_summary(workbook),
+        ):
+            self.assertNotIn("overall_risk", summary)
+            self.assertNotIn("external", summary)
+
+    def test_every_older_name_follows_the_report_card_through_a_recompute(self):
+        for place, write in OLDER_PLACES.items():
+            for key in ("overall", "external", "wireless", "firewall"):
+                with self.subTest(place=place, key=key):
+                    workbook = self.workbook(external=6.0, wireless=1.0, firewall=3.0)
+                    workbook[REPORT_CARD_MANUAL_KEY] = []
+                    write(workbook, key, "Not a grade the scores give")
+                    scoping = self.without("wireless")
+                    card = self.recompute(workbook, scoping)
+                    self.assertEqual(set(older_values(workbook, key)), {card[key]})
+                    summary = build_project_risk_summary(workbook, self.scope_of(scoping))
+                    self.assertEqual(summary.get(SUMMARY_KEYS[key]), card[key])
+
+    def test_a_conflicting_older_name_is_never_taken_for_a_grade_set_by_hand(self):
+        # No record of manual grades yet: the report card's grades are what the scores gave.
+        for place, write in OLDER_PLACES.items():
+            with self.subTest(place=place):
+                workbook = self.workbook(external=6.0, firewall=1.0)
+                computed = dict(workbook["report_card"])
+                write(workbook, "overall", "Low")
+                write(workbook, "external", "Low")
+                card = self.recompute(workbook, self.scoping)
+                self.assertEqual(workbook[REPORT_CARD_MANUAL_KEY], [])
+                self.assertEqual(card["overall"], computed["overall"])
+                self.assertEqual(card["external"], computed["external"])
+                self.assertEqual(set(older_values(workbook, "overall")), {computed["overall"]})
+
+    def test_a_grade_held_only_under_an_older_name_is_kept_as_the_workbooks_grade(self):
+        # A workbook from before: no scores, no report card entry, one grade under an older name.
+        workbook = {
+            "report_card": {"overall": None, "overall_grade": "High", "external": None},
+            "external_internal_grades": {"external": {"total": None, "grade": None, "osint": {"score": None}}},
+        }
+        card = self.recompute(workbook, self.scoping)
+        self.assertEqual(card["overall"], "High")
+        self.assertEqual(card["overall_grade"], "High")
+        self.assertEqual(workbook[REPORT_CARD_MANUAL_KEY], ["overall"])
+        summary = build_project_risk_summary(workbook, self.scope_of(self.scoping))
+        self.assertEqual(summary.get("overall_risk"), "High")
+
+    def test_a_grade_under_an_older_name_that_the_scores_give_follows_the_scores(self):
+        workbook = self.workbook(external=6.0, firewall=1.0)
+        computed = workbook["report_card"]["overall"]
+        workbook["report_card"]["overall"] = None
+        workbook["grades"] = {"overall": computed}
+        scoping = self.without("firewall")
+        card = self.recompute(workbook, scoping)
+        self.assertEqual(workbook[REPORT_CARD_MANUAL_KEY], [])
+        self.assertEqual(card["overall"], overall_for(workbook, scoping))
+        self.assertNotEqual(card["overall"], computed)
+        self.assertEqual(workbook["grades"]["overall"], card["overall"])
+
+    def test_a_manual_grade_wins_over_an_older_name_and_can_be_handed_back(self):
+        workbook = self.workbook(external=6.0, firewall=1.0)
+        computed = workbook["report_card"]["overall"]
+        chosen = next(label for label in score_map() if label != computed)
+        other = next(label for label in score_map() if label not in (computed, chosen))
+        workbook["report_card"]["overall"] = chosen
+        workbook["report_card"]["overall_grade"] = other
+        workbook[REPORT_CARD_MANUAL_KEY] = ["overall"]
+        card = self.recompute(workbook, self.without("firewall"))
+        self.assertEqual(card["overall"], chosen)
+        self.assertEqual(card["overall_grade"], chosen)
+        self.assertEqual(workbook[REPORT_CARD_MANUAL_KEY], ["overall"])
+        # Handed back: it follows the scores, and so does the older name.
+        workbook[REPORT_CARD_MANUAL_KEY] = []
+        card = self.recompute(workbook, self.scoping)
+        self.assertEqual(card["overall"], computed)
+        self.assertEqual(card["overall_grade"], computed)
+
+    def test_a_manual_area_grade_out_of_scope_leaves_no_older_name_behind(self):
+        workbook = self.workbook(external=6.0, wireless=1.0)
+        workbook["report_card"]["wireless"] = "High"
+        workbook["report_card"]["wireless_grade"] = "High"
+        workbook[REPORT_CARD_MANUAL_KEY] = ["wireless"]
+        scoping = self.without("wireless")
+        card = self.recompute(workbook, scoping)
+        self.assertIsNone(card["wireless"])
+        self.assertIsNone(card["wireless_grade"])
+        self.assertNotIn("wireless", build_project_risk_summary(workbook, self.scope_of(scoping)))
+        card = self.recompute(workbook, self.scoping)
+        self.assertEqual(card["wireless"], "High")
+        self.assertEqual(card["wireless_grade"], "High")
+
+    def test_only_report_card_entries_can_be_grades_set_by_hand(self):
+        workbook = self.workbook(external=6.0)
+        workbook["report_card"]["overall_grade"] = "Low"
+        workbook["report_card"]["grades"] = {"overall": "Low"}
+        manual, recorded = manual_report_card_grades(workbook, score_map(), [self.scoping])
+        self.assertFalse(recorded)
+        self.assertEqual(manual, set())
+
+
+class GradeAliasProjectTests(ReportCardProjectBase):
+    """The same, on stored projects: the form, a save of scores, an import and the prompt for a review."""
+
+    def older_names(self, **names):
+        """Write older names for grades into the stored workbook, as an older tool left them."""
+
+        project = Project.objects.get(pk=self.project.pk)
+        workbook = project.workbook_data
+        for key, value in names.items():
+            workbook["report_card"][f"{key}_grade"] = value
+            workbook.setdefault("grades", {})[key] = value
+            workbook["report_card"].setdefault("grades", {})[f"{key}_grade"] = value
+        Project.objects.filter(pk=project.pk).update(workbook_data=workbook)
+        return Project.objects.get(pk=self.project.pk)
+
+    def assert_agrees(self, project):
+        """The report card, its older names, the stored risks and a report's context say one thing."""
+
+        card = project.workbook_data["report_card"]
+        scoping = normalize_project_scoping(project.scoping)
+        for key, summary_key in SUMMARY_KEYS.items():
+            selected = key == "overall" or scoping[key]["selected"]
+            grade = card.get(key) if selected else None
+            self.assertEqual(project.risks.get(summary_key), grade, key)
+            self.assertEqual(set(older_values(project.workbook_data, key)) - {card.get(key)}, set(), key)
+        context = ProjectSerializer(project).data
+        shown = context["workbook_data"]["report_card"]
+        self.assertEqual(shown["overall"], card["overall"])
+        if "overall_grade" in card:
+            self.assertEqual(shown["overall_grade"], card["overall"])
+        self.assertEqual(context["risks"].get("overall_risk"), card["overall"])
+
+    def test_the_stored_risks_follow_the_report_card_through_a_scope_change(self):
+        project = self.score(external={"osint": 1.0}, firewall={"os": 6.0})
+        before = project.workbook_data["report_card"]["overall"]
+        project = self.older_names(overall=before, firewall=project.workbook_data["report_card"]["firewall"])
+
+        project = self.rescope(q6=False, firewalls=0)
+        card = project.workbook_data["report_card"]
+        self.assertEqual(card["overall"], self.expected(project))
+        self.assertNotEqual(card["overall"], before)
+        self.assertEqual(project.risks.get("overall_risk"), card["overall"])
+        self.assertNotIn("firewall", project.risks)
+        self.assert_agrees(project)
+
+        project = self.rescope()
+        self.assertEqual(project.workbook_data["report_card"]["overall"], before)
+        self.assert_agrees(project)
+
+    def test_the_same_for_a_workbook_that_records_no_manual_grades_yet(self):
+        project = self.score(external={"osint": 1.0}, firewall={"os": 6.0})
+        before = project.workbook_data["report_card"]["overall"]
+        workbook = project.workbook_data
+        workbook.pop(REPORT_CARD_MANUAL_KEY)
+        Project.objects.filter(pk=project.pk).update(workbook_data=workbook)
+        self.older_names(overall="Low", external="High")
+
+        project = self.rescope(q6=False, firewalls=0)
+        card = project.workbook_data["report_card"]
+        self.assertEqual(project.workbook_data[REPORT_CARD_MANUAL_KEY], [], "an older name is not a manual grade")
+        self.assertEqual(card["overall"], self.expected(project))
+        self.assertNotEqual(card["overall"], before)
+        self.assert_agrees(project)
+
+    def test_grades_do_not_come_back_when_the_scores_are_cleared(self):
+        project = self.score(external={"osint": 6.0})
+        grade = project.workbook_data["report_card"]["external"]
+        self.older_names(overall=grade, external=grade)
+        project = self.score(external={"osint": None})
+        card = project.workbook_data["report_card"]
+        self.assertIsNone(card["external"])
+        self.assertNotIn("external", project.risks)
+        # What is left of the overall grade is what the other areas give
+        # (the attack paths score with no file), not the grade just cleared.
+        self.assertEqual(card["overall"], self.expected(project))
+        self.assertNotEqual(card["overall"], grade)
+        self.assertEqual(project.risks.get("overall_risk"), card["overall"])
+        self.assert_agrees(project)
+
+    def test_a_manual_overall_grade_is_what_every_reader_gets(self):
+        project = self.score(external={"osint": 1.0}, firewall={"os": 6.0})
+        computed = project.workbook_data["report_card"]["overall"]
+        chosen = next(label for label in score_map() if label != computed)
+        self.older_names(overall=computed)
+        by_hand = {"grades": {"overall": chosen}, "grades_edited": ["overall"]}
+        self.assertEqual(self.post_json(by_hand).status_code, 200)
+        project = Project.objects.get(pk=self.project.pk)
+        self.assertEqual(project.workbook_data[REPORT_CARD_MANUAL_KEY], ["overall"])
+        self.assertEqual(project.risks.get("overall_risk"), chosen)
+        self.assert_agrees(project)
+        project = self.rescope(q6=False, firewalls=0)
+        self.assertEqual(project.risks.get("overall_risk"), chosen)
+        self.assert_agrees(project)
+        # Saving the scores hands every grade back to them.
+        project = self.score(external={"osint": 1.0})
+        self.assertEqual(project.workbook_data[REPORT_CARD_MANUAL_KEY], [])
+        self.assertEqual(project.risks.get("overall_risk"), self.expected(project))
+        self.assert_agrees(project)
+
+    def test_an_imported_workbook_with_older_names_ends_with_one_grade(self):
+        project = self.score(external={"osint": 6.0})
+        workbook = json.loads(json.dumps(project.workbook_data))
+        computed = workbook["report_card"]["overall"]
+        other = next(label for label in score_map() if label != computed)
+        workbook["report_card"]["overall_grade"] = other
+        workbook["grades"] = {"overall": other, "external": other, "wireless": other}
+        upload = SimpleUploadedFile("workbook.json", json.dumps(workbook).encode(), content_type="application/json")
+        response = self.client_auth.post(
+            reverse("rolodex:project_workbook", kwargs={"pk": self.project.pk}), {"workbook_file": upload}
+        )
+        self.assertEqual(response.status_code, 302)
+        project = Project.objects.get(pk=self.project.pk)
+        card = project.workbook_data["report_card"]
+        self.assertEqual(card["overall"], self.expected(project))
+        self.assertEqual(card["overall"], computed)
+        self.assertNotIn("overall", project.workbook_data[REPORT_CARD_MANUAL_KEY])
+        self.assertNotIn("external", project.workbook_data[REPORT_CARD_MANUAL_KEY])
+        self.assertEqual(project.risks.get("overall_risk"), computed)
+        self.assert_agrees(project)
+
+    def test_a_tier_project_keeps_the_grades_it_holds_only_under_older_names(self):
+        from ghostwriter.factories import ProjectFactory
+
+        tier = ProjectFactory()
+        self.assertFalse(tier.is_ca_model)
+        tier.workbook_data = {
+            "report_card": {"overall_grade": "B", "wireless_grade": "A"},
+            "grades": {"external": "D"},
+        }
+        tier.save()
+        tier = Project.objects.get(pk=tier.pk)
+        self.assertNotIn(REPORT_CARD_MANUAL_KEY, tier.workbook_data)
+        self.assertEqual(tier.risks.get("overall_risk"), "medium")
+        self.assertEqual(tier.risks.get("wireless"), "low")
+        self.assertEqual(tier.risks.get("external"), "high")
+        # Once it records its manual grades, each is the report card's entry and nothing was lost.
+        self.assertTrue(ensure_report_card_provenance(tier))
+        tier.save()
+        tier = Project.objects.get(pk=tier.pk)
+        card = tier.workbook_data["report_card"]
+        self.assertEqual((card["overall"], card["wireless"], card["external"]), ("B", "A", "D"))
+        self.assertEqual(sorted(tier.workbook_data[REPORT_CARD_MANUAL_KEY]), ["external", "overall", "wireless"])
+        self.assertEqual(tier.risks.get("overall_risk"), "medium")
+        self.assertEqual(tier.risks.get("wireless"), "low")
+        self.assertEqual(tier.risks.get("external"), "high")
+
+    def test_a_save_writes_an_older_grade_into_the_report_card_only_when_it_records_the_list(self):
+        from ghostwriter.factories import ProjectFactory
+
+        tier = ProjectFactory()
+        tier.workbook_data = {"report_card": {"overall_grade": "B"}, "grades": {"external": "D", "overall": "A"}}
+        tier.save()
+        tier = Project.objects.get(pk=tier.pk)
+        # A save of something else records nothing and changes no grade.
+        saved = build_workbook_entry_payload(project=tier, general={"external_start": "2027-01-04"})
+        self.assertNotIn(REPORT_CARD_MANUAL_KEY, saved)
+        self.assertIsNone(saved["report_card"].get("overall"))
+        self.assertIsNone(saved["report_card"].get("external"))
+        self.assertEqual(saved["report_card"]["overall_grade"], "B")
+        self.assertEqual(saved["grades"], {"external": "D", "overall": "A"})
+        # A save of grades does: the first older name read is the grade, and the rest follow it.
+        saved = build_workbook_entry_payload(project=tier, grades={"wireless": "C"}, grades_edited=["wireless"])
+        card = saved["report_card"]
+        self.assertEqual((card["overall"], card["external"], card["wireless"]), ("B", "D", "C"))
+        self.assertEqual(sorted(saved[REPORT_CARD_MANUAL_KEY]), ["external", "overall", "wireless"])
+        self.assertEqual(card["overall_grade"], "B")
+        self.assertEqual(saved["grades"], {"external": "D", "overall": "B"})
+        tier.workbook_data = saved
+        tier.save()
+        risks = Project.objects.get(pk=tier.pk).risks
+        self.assertEqual((risks.get("overall_risk"), risks.get("external")), ("medium", "high"))
+
+    def test_a_review_prompt_gets_the_rating_the_project_has_now(self):
+        project = self.score(external={"osint": 1.0}, firewall={"os": 6.0})
+        self.assertEqual(project.risks.get("firewall"), project.workbook_data["report_card"]["firewall"])
+        project = self.rescope(q6=False, firewalls=0)
+        self.assertNotIn("firewall", project.risks)
+        workbook = project.workbook_data
+        self.assertEqual(project.build_risk_summary(workbook), project.risks)
+        # The option's result is still stored with the area that left.
+        self.assertEqual(workbook["external_internal_grades"]["firewall"]["os"]["risk"], "High")
+        prompt = rolodex_views._build_ai_review_prompt("firewall_rt", project, workbook, {})
+        self.assertNotIn('"risk"', prompt)
+        # A stale stored copy cannot bring a rating back either.
+        project.risks = {"firewall": "High", "overall_risk": "High"}
+        prompt = rolodex_views._build_ai_review_prompt("firewall_rt", project, workbook, {})
+        self.assertNotIn('"risk"', prompt)
 
 
 class ReportCostTests(TestCase):

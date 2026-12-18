@@ -12,6 +12,7 @@ from django.apps import apps
 from django.utils import timezone
 
 from ghostwriter.reporting.models import RiskScoreRangeMapping
+from ghostwriter.rolodex import report_card_grades
 from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_SCORE_OVERRIDE_FIELDS
 from ghostwriter.rolodex.models import normalize_project_scoping
 from ghostwriter.rolodex.option_cards import deep_merge, normalize_option_area_payload
@@ -1006,8 +1007,9 @@ def _compute_overall_grade(
 
 
 # The report card grades the analyst set by hand, by key ("overall" or an
-# area). Every other grade follows the scores.
-REPORT_CARD_MANUAL_KEY = "report_card_manual"
+# area). Every other grade follows the scores. (Defined with the rest of
+# the report card's rules; named here for the modules that import it.)
+REPORT_CARD_MANUAL_KEY = report_card_grades.REPORT_CARD_MANUAL_KEY
 
 
 def manual_report_card_grades(
@@ -1031,6 +1033,13 @@ def manual_report_card_grades(
     areas that hold a total, which is what the scope was when the totals
     were last saved. A grade that matches any of those was worked out, not
     typed, and follows the scores from here on.
+
+    Only the report card's own entries are judged. A grade kept under an
+    older name (``overall_grade``, a nested ``grades`` dictionary) is never
+    a grade set by hand because it differs from the scores: where the
+    entry itself is empty the caller writes it in first
+    (``report_card_grades.adopt_legacy_grades``), and otherwise it is not a
+    grade at all.
     """
 
     recorded = workbook.get(REPORT_CARD_MANUAL_KEY)
@@ -1054,7 +1063,9 @@ def manual_report_card_grades(
 
     manual = set()
     for key, value in report_card.items():
-        if value in (None, ""):
+        if value in (None, "") or not report_card_grades.is_grade_key(workbook, key):
+            continue
+        if isinstance(value, (Mapping, list)):
             continue
         if key == "overall":
             worked_out = worked_out_overall
@@ -1233,10 +1244,19 @@ def build_workbook_entry_payload(
     scoping_state = normalize_project_scoping(getattr(project, "scoping", {}))
     risk_score_map = _normalize_score_map(RiskScoreRangeMapping.get_risk_score_map())
     # Which grades were set by hand, read from the workbook as it is stored,
-    # before anything below changes its scores or grades.
-    manual_grades, manual_recorded = manual_report_card_grades(
-        normalized_workbook, risk_score_map, [scoping_state]
-    )
+    # before anything below changes its scores or grades. A grade an older
+    # workbook holds only under another name is judged with the rest, and
+    # is written into the report card if this save records the list (a
+    # save that records nothing leaves the workbook's grades as they are).
+    judged = dict(normalized_workbook)
+    adopted_grades: Dict[str, Any] = {}
+    if report_card_grades.adopt_legacy_grades(judged):
+        held = normalized_workbook.get("report_card")
+        held = held if isinstance(held, Mapping) else {}
+        adopted_grades = {
+            key: value for key, value in judged["report_card"].items() if held.get(key) != value
+        }
+    manual_grades, manual_recorded = manual_report_card_grades(judged, risk_score_map, [scoping_state])
 
     if general:
         normalized_general = _normalize_general_payload(general)
@@ -1535,6 +1555,13 @@ def build_workbook_entry_payload(
         normalized_workbook.setdefault("report_card", {}).update(grade_updates)
 
     if manual_recorded or grades_posted or category_scores:
+        report_card = normalized_workbook.setdefault("report_card", {})
+        for key, value in adopted_grades.items():
+            if key not in grade_updates:
+                report_card[key] = value
         normalized_workbook[REPORT_CARD_MANUAL_KEY] = sorted(manual_grades)
+        # From here the report card is the grade: an older name the
+        # workbook still carries for one says what the report card says.
+        report_card_grades.sync_grade_aliases(normalized_workbook)
 
     return normalized_workbook

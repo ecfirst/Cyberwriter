@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Set
 
 from ghostwriter.rolodex.scoring import registry
+from ghostwriter.rolodex import report_card_grades
 from ghostwriter.rolodex.scoring.context import build_scoring_context, refresh_cross_option_facts
 from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore
 
@@ -21,7 +22,7 @@ SCORE_SOURCE_TYPED = "typed"
 # Where an option's override is kept while the option is outside the scope.
 OUT_OF_SCOPE_KEY = "out_of_scope"
 # The report card grades the analyst set by hand (workbook_data key).
-REPORT_CARD_MANUAL_KEY = "report_card_manual"
+REPORT_CARD_MANUAL_KEY = report_card_grades.REPORT_CARD_MANUAL_KEY
 # A grade set by hand for an area that has left the project's scope, kept
 # here (by area) so that it comes back if the area does.
 REPORT_CARD_OUT_OF_SCOPE_KEY = "report_card_out_of_scope"
@@ -214,6 +215,11 @@ def ensure_report_card_provenance(project: Any, scoping: Optional[Mapping[str, A
     so that the overall grade is compared with what the scores gave under
     the scope it was worked out for. Returns ``True`` when the workbook was
     changed (in memory; the caller saves it).
+
+    A grade the workbook holds only under an older name is written into
+    the report card before the grades are judged, and every older name is
+    then set to what the report card says (``report_card_grades``). A
+    workbook that already has its list only gets the second step.
     """
 
     from ghostwriter.reporting.models import RiskScoreRangeMapping
@@ -221,8 +227,11 @@ def ensure_report_card_provenance(project: Any, scoping: Optional[Mapping[str, A
     from ghostwriter.rolodex.workbook_entry import _normalize_score_map, manual_report_card_grades
 
     workbook = getattr(project, "workbook_data", None)
-    if not isinstance(workbook, dict) or isinstance(workbook.get(REPORT_CARD_MANUAL_KEY), list):
+    if not isinstance(workbook, dict):
         return False
+    if isinstance(workbook.get(REPORT_CARD_MANUAL_KEY), list):
+        return report_card_grades.sync_grade_aliases(workbook)
+    report_card_grades.adopt_legacy_grades(workbook)
     if not isinstance(workbook.get("report_card"), Mapping):
         return False
     if scoping is None:
@@ -230,6 +239,7 @@ def ensure_report_card_provenance(project: Any, scoping: Optional[Mapping[str, A
     risk_score_map = _normalize_score_map(RiskScoreRangeMapping.get_risk_score_map())
     manual, _recorded = manual_report_card_grades(workbook, risk_score_map, [scoping])
     workbook[REPORT_CARD_MANUAL_KEY] = sorted(manual)
+    report_card_grades.sync_grade_aliases(workbook)
     return True
 
 
@@ -255,6 +265,12 @@ def recompute_area_totals(
 
     A grade set by hand for an area that is no longer in scope is not a
     current result: it is put aside and comes back if the area does.
+
+    The report card's own entries are the grades. A grade an older workbook
+    holds only under another name is written into the report card before
+    its list is worked out, and when this returns every such name says
+    what the report card says, an empty entry included
+    (``report_card_grades``).
     """
 
     from ghostwriter.rolodex.workbook import scoping_option_selected
@@ -272,6 +288,7 @@ def recompute_area_totals(
         return
     configuration = project.get_scoping_configuration()
     weights_by_area = getattr(project, "scoping_weights", None) or {}
+    report_card_grades.adopt_legacy_grades(workbook)
     report_card = workbook.get("report_card")
     report_card = dict(report_card) if isinstance(report_card, Mapping) else {}
     # Read before any total below changes: for a workbook with no list yet,
@@ -344,6 +361,7 @@ def recompute_area_totals(
         workbook[REPORT_CARD_OUT_OF_SCOPE_KEY] = put_aside
     else:
         workbook.pop(REPORT_CARD_OUT_OF_SCOPE_KEY, None)
+    report_card_grades.sync_grade_aliases(workbook)
 
 
 def apply_option_scorers(

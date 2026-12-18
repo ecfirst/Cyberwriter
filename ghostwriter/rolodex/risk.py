@@ -9,6 +9,7 @@ from django.apps import apps as django_apps
 from django.db.models import Q
 
 from ghostwriter.reporting.models import GradeRiskMapping, RiskScoreRangeMapping
+from ghostwriter.rolodex.report_card_grades import OVERALL_KEY, current_grade, has_provenance
 
 
 _WORKBOOK_RISK_PATHS: Dict[str, Sequence[Sequence[str]]] = {
@@ -55,6 +56,9 @@ _WORKBOOK_RISK_PATHS: Dict[str, Sequence[Sequence[str]]] = {
     "iot_iomt_nexpose": (("external_internal_grades", "internal", "iot_iomt", "risk"),),
 }
 
+# Each grade the summary carries, with the names a workbook that does not
+# yet record which grades were set by hand could keep it under (read only
+# for a project scoped by tier: see ``report_card_grades``).
 _GRADE_FIELD_MAP: Dict[str, Sequence[str]] = {
     "overall_risk": ("overall_grade", "overall"),
     "external": ("external_grade", "external"),
@@ -142,6 +146,13 @@ def build_project_risk_summary(
     result stored for something that is not is left out, so the summary
     never carries the risk of an option or an area no longer assessed.
     Without it every stored result is read, as for a project scoped by tier.
+
+    The grades (overall and each area's) come from the report card. Once
+    the workbook records which grades were set by hand, or whenever
+    ``in_scope`` is given, the report card's own entry is the only source:
+    an empty one means no grade, and no older name for the grade is read
+    in its place (``report_card_grades`` gives the whole rule). A tier
+    project's workbook that records nothing yet is read as it always was.
     """
 
     if not isinstance(workbook_data, dict):
@@ -169,18 +180,25 @@ def build_project_risk_summary(
 
     area_grades = workbook_data.get("external_internal_grades")
     area_grades = area_grades if isinstance(area_grades, dict) else {}
+    report_card_decides = in_scope is not None or has_provenance(workbook_data)
     for risk_key, grade_keys in _GRADE_FIELD_MAP.items():
         if in_scope is not None and risk_key != "overall_risk" and not in_scope(risk_key, None):
             results.pop(risk_key, None)
             continue
-        # ``grade`` is the name every area keeps its own grade under, so it
-        # is read from this area only: looked for everywhere, it would give
-        # an area with no grade the grade of whichever area came first.
-        named_keys = [key for key in grade_keys if key != "grade"]
-        grade_value = _resolve_grade_value(named_keys, grade_sources)
-        if not grade_value and "grade" in grade_keys:
-            own = area_grades.get(risk_key)
-            grade_value = own.get("grade") if isinstance(own, dict) else None
+        if report_card_decides:
+            # Whatever the first pass read from the area's stored total is
+            # not the grade: the report card's entry is, empty or not.
+            results.pop(risk_key, None)
+            grade_value = current_grade(workbook_data, OVERALL_KEY if risk_key == "overall_risk" else risk_key)
+        else:
+            # ``grade`` is the name every area keeps its own grade under, so
+            # it is read from this area only: looked for everywhere, it would
+            # give an area with no grade the grade of whichever area came first.
+            named_keys = [key for key in grade_keys if key != "grade"]
+            grade_value = _resolve_grade_value(named_keys, grade_sources)
+            if not grade_value and "grade" in grade_keys:
+                own = area_grades.get(risk_key)
+                grade_value = own.get("grade") if isinstance(own, dict) else None
         if not grade_value:
             continue
         grade_text = str(grade_value).strip()

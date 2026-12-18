@@ -453,15 +453,27 @@ def _build_ai_review_prompt(
 
     project_risks = project.risks if isinstance(getattr(project, "risks", None), Mapping) else {}
     workbook_risks: dict[str, str] = {}
+    derived = False
     if isinstance(workbook, Mapping):
         try:
-            workbook_risks = build_project_risk_summary(workbook)
+            # Worked out the way the project's stored risks are: its scope
+            # says which results are current and the report card gives the
+            # grades, so the prompt cannot carry a rating the project
+            # itself no longer has.
+            summarize = getattr(project, "build_risk_summary", None)
+            workbook_risks = summarize(workbook) if callable(summarize) else build_project_risk_summary(workbook)
+            derived = True
         except Exception:
             logger.warning("Failed to derive workbook risk summaries for AI review prompts", exc_info=True)
 
     risk_lookup: dict[str, str] = {}
     if isinstance(workbook_risks, Mapping):
         risk_lookup.update({k: str(v) for k, v in workbook_risks.items() if v not in (None, "")})
+    if derived and getattr(project, "is_ca_model", False):
+        # The summary just worked out from the workbook is the whole
+        # answer. The stored copy is the same thing as of the last save,
+        # and laid over it could only bring back a rating since removed.
+        project_risks = {}
     if isinstance(project_risks, Mapping):
         risk_lookup.update({k: str(v) for k, v in project_risks.items() if v not in (None, "")})
 

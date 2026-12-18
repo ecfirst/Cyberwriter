@@ -1587,10 +1587,19 @@ class Project(models.Model):
     def user_can_delete(self, user) -> bool:
         return self.user_can_view(user)
 
-    def update_risks_from_workbook(self) -> Dict[str, str]:
-        """Update ``risks`` based on the current ``workbook_data`` contents."""
+    def build_risk_summary(self, workbook_data: Any = None) -> Dict[str, str]:
+        """Return the risk summary ``workbook_data`` gives for this project (its own workbook by default).
+
+        The one way a project's risks are worked out, for the stored
+        ``risks`` and for anything that reads a workbook directly: the
+        project's scope decides which results are current, and the report
+        card decides the grades.
+        """
 
         from ghostwriter.rolodex.risk import build_project_risk_summary
+
+        if workbook_data is None:
+            workbook_data = getattr(self, "workbook_data", {})
 
         in_scope = None
         if getattr(self, "is_ca_model", False):
@@ -1616,7 +1625,12 @@ class Project(models.Model):
                     return True
                 return area_selected and option not in (known.get("options") or {})
 
-        summary = build_project_risk_summary(getattr(self, "workbook_data", {}), in_scope)
+        return build_project_risk_summary(workbook_data, in_scope)
+
+    def update_risks_from_workbook(self) -> Dict[str, str]:
+        """Update ``risks`` based on the current ``workbook_data`` contents."""
+
+        summary = self.build_risk_summary()
         self.risks = summary
         return summary
 
