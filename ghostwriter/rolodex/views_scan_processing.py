@@ -297,7 +297,7 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
             if not store.begin_job(token, slot, job_id, filename=upload.name):
                 # The workspace was cleared, or the slot lock was lost while the file
                 # was being stored; begin_job changed nothing and released the lock.
-                store.delete_temp_upload(storage_path)
+                store.delete_temp_upload(storage_path, job_id=job_id)
                 store.release_admission(admission_keys, job_id)
                 return JsonResponse(
                     {"error": "The session was cleared. Reload the page and try again."},
@@ -315,10 +315,20 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
                 group="Scan Processing",
                 timeout=store.job_timeout(),
             )
-        except store.ParkedStorageFull:
-            logger.warning("Scan Processing upload storage is full; refused %s", upload.name)
+        except store.ParkedStorageFull as exc:
+            # Nothing was stored: the parked-byte reservation is taken before the write.
             store.abort_job(token, slot, job_id)
             store.release_admission(admission_keys, job_id)
+            if isinstance(exc, store.ParkedStorageUnavailable):
+                # Usage could not be established, so the upload is refused rather than
+                # stored unaccounted.
+                logger.error("Scan Processing upload storage could not be checked: %s", exc)
+                return _busy_response(
+                    "The server could not check its storage for uploads waiting to be "
+                    "processed. Try again in a few minutes.",
+                    status=503,
+                )
+            logger.warning("Scan Processing upload storage is full; refused %s", upload.name)
             return _busy_response(
                 "The server is out of space for uploads waiting to be processed. "
                 "Try again in a few minutes.",
@@ -326,7 +336,7 @@ class ScanProcessingUpload(LoginRequiredMixin, View):
             )
         except Exception:
             logger.exception("Failed to queue Scan Processing upload %s", upload.name)
-            store.delete_temp_upload(storage_path)
+            store.delete_temp_upload(storage_path, job_id=job_id)
             store.abort_job(token, slot, job_id)
             store.release_admission(admission_keys, job_id)
             return JsonResponse(
@@ -354,10 +364,17 @@ class ScanProcessingRemove(LoginRequiredMixin, View):
         if slot not in store.SLOTS:
             return JsonResponse({"error": "Unknown data type."}, status=400)
         token = store.get_or_create_token(request)
-        if not store.remove_result(token, slot):
+        outcome = store.remove_slot(token, slot)
+        if outcome == store.REMOVE_BUSY:
             return JsonResponse(
                 {"error": "That upload is still being processed. Wait for it to finish."},
                 status=409,
+            )
+        if outcome != store.REMOVED:
+            # The cache did not confirm the delete. Say so; never report it as removed.
+            return _busy_response(
+                "The server could not confirm that the data was removed. Try again.",
+                status=503,
             )
         return JsonResponse(_build_state(token))
 
@@ -368,8 +385,25 @@ class ScanProcessingClear(LoginRequiredMixin, View):
     http_method_names = ["post"]
 
     def post(self, request, *args, **kwargs):
-        token = store.clear_workspace(request)
-        return JsonResponse(_build_state(token))
+        token, outcome = store.clear_workspace(request)
+        if outcome == store.CLEARED:
+            return JsonResponse(_build_state(token))
+        # Not confirmed deleted: an honest error, not an empty "cleared" state.
+        if outcome == store.CLEAR_PENDING:
+            # The session now names a fresh workspace. Django does not save sessions
+            # on 5xx responses, so store that here.
+            request.session.save()
+            message = (
+                "This session was closed and its results can no longer be opened, but the "
+                "server could not confirm that they were deleted. They will be removed "
+                "automatically within a few minutes."
+            )
+        else:
+            message = (
+                "The session could not be cleared because the server's cache did not "
+                "respond. Nothing is confirmed deleted. Try again."
+            )
+        return _busy_response(message, status=503)
 
 
 class _ScanProcessingDownload(LoginRequiredMixin, View):

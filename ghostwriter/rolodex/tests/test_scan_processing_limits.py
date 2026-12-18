@@ -1,12 +1,18 @@
 """CW-05: ingress, pre-validation, retention, storage, and housekeeping bounds."""
 
 # Standard Libraries
+import asyncio
+import contextlib
 import io
 import json
 import os
+import resource
 import shutil
+import sys
 import tempfile
+import threading
 import time
+import unittest
 from io import StringIO
 from unittest import mock
 
@@ -24,6 +30,7 @@ from asgiref.sync import async_to_sync
 from django_q.models import Schedule
 
 # Ghostwriter Libraries
+from ghostwriter.rolodex import data_parsers
 from ghostwriter.rolodex import scan_processing as store
 from ghostwriter.rolodex import scan_processing_cache as atomic
 from ghostwriter.rolodex import scan_processing_ingress as ingress
@@ -37,6 +44,7 @@ from ghostwriter.rolodex.tests.test_scan_processing import (
     _temp_upload_names,
 )
 from ghostwriter.rolodex.tests.test_scan_processing_atomic import SLOT, StoreHarness
+from ghostwriter.rolodex.tests.test_scan_processing_lifecycle import failing_transactions
 
 KIB = 1024
 
@@ -540,6 +548,59 @@ class AsgiIngressLimiterTests(SimpleTestCase):
         self.assertEqual(limiter._limits(), (store.max_request_bytes(), 3))
         self.assertEqual(store.max_request_bytes(), 2000 + 64 * KIB)
 
+    @override_settings(SCAN_PROCESSING_UPLOAD_RECEIVE_TIMEOUT=77)
+    def test_receive_deadline_defaults_to_its_setting(self):
+        limiter = ingress.ScanProcessingIngressLimiter(lambda *args: None)
+        self.assertEqual(limiter._receive_timeout(), 77)
+        self.assertEqual(store.upload_receive_timeout(), 77)
+        with override_settings(SCAN_PROCESSING_UPLOAD_RECEIVE_TIMEOUT=0):
+            self.assertEqual(store.upload_receive_timeout(), 30 * 60)
+
+    def test_body_that_stops_arriving_is_cut_off_and_frees_its_place(self):
+        """A trickled upload cannot hold an in-flight place (and its spool) for ever."""
+        record = {}
+        limiter = self._limiter(record, max_body_bytes=1000, max_in_flight=2, max_receive_seconds=0.05)
+        first = [{"type": "http.request", "body": b"x" * 10, "more_body": True}]
+        sent = []
+
+        async def receive():
+            if first:
+                return first.pop()
+            await asyncio.sleep(30)  # the client went quiet
+
+        async def send(message):
+            sent.append(message)
+
+        started = time.monotonic()
+        async_to_sync(limiter)(self._scope(content_length=100), receive, send)
+
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual([m["status"] for m in sent if m["type"] == "http.response.start"], [408])
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+        self.assertEqual(json.loads(body), {"error": ingress.TOO_SLOW_MESSAGE})
+        # Django saw the client go away and produced nothing of its own.
+        self.assertEqual((record["received"], record.get("aborted")), (10, True))
+        self.assertEqual(limiter._in_flight, 0)
+
+    def test_receive_deadline_covers_the_body_only_not_the_processing(self):
+        record = {}
+
+        async def slow_app(scope, receive, send):
+            while (await receive()).get("more_body"):
+                pass
+            await asyncio.sleep(0.2)  # longer than the receive deadline
+            record["done"] = True
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        limiter = ingress.ScanProcessingIngressLimiter(
+            slow_app, path=self.PATH, max_body_bytes=1000, max_in_flight=2, max_receive_seconds=0.05
+        )
+        state = self._drive(limiter, self._scope(content_length=20), [b"x" * 10, b"y" * 10])
+        self.assertEqual(state["status"], 200)
+        self.assertTrue(record["done"])
+        self.assertEqual(limiter._in_flight, 0)
+
     def test_application_is_wired_into_the_asgi_entry_point(self):
         source = (import_string("config.settings.base.ROOT_DIR") / "config" / "asgi.py").read_text()
         self.assertIn('"http": ScanProcessingIngressLimiter(django_application)', source)
@@ -784,6 +845,7 @@ class HousekeepingTests(_ScanProcessingTestBase):
         for key in queue.call_args.kwargs["admission_keys"]:
             cache.delete(key)
         cache.delete(store._upload_marker_key(storage_path))
+        cache.delete(store._PARKED_KEY)  # the parked-byte reservation has the same TTL
         self._age(storage_path, store.job_lock_ttl() + 60)
 
         summary = tasks.scan_processing_housekeeping()
@@ -895,3 +957,398 @@ class HousekeepingScheduleTests(TestCase):
         self.assertFalse(Schedule.objects.filter(func=signals.SCAN_PROCESSING_HOUSEKEEPING_FUNC).exists())
         signals.ensure_scan_processing_schedule(sender=rolodex)
         self.assertTrue(Schedule.objects.filter(func=signals.SCAN_PROCESSING_HOUSEKEEPING_FUNC).exists())
+
+
+# ---------------------------------------------------------------------------
+# Round 3: deletes reported honestly, storage that cannot be measured
+# ---------------------------------------------------------------------------
+
+
+@override_settings(MEDIA_ROOT=TEMP_MEDIA_ROOT)
+class HonestDeleteViewTests(_ScanProcessingTestBase):
+    """A clear or remove the cache did not confirm is an error, never "done"."""
+
+    def _stored_result(self):
+        self.assertEqual(self._post("burp_xml", _burp_upload()).status_code, 202)
+        token = self._token()
+        self.assertIsNotNone(store.read_result(token, store.SLOT_WEB))
+        return token
+
+    def test_clear_that_is_not_confirmed_is_an_error_and_housekeeping_finishes_it(self):
+        token = self._stored_result()
+
+        with failing_transactions(1):
+            response = self.client.post(self.clear_url)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "60")
+        self.assertIn("could not confirm that they were deleted", response.json()["error"])
+        self.assertNotIn("uploads", response.json())  # not an empty "cleared" state
+        # The session moved to a fresh workspace; the old one is closed but not empty.
+        self.assertNotEqual(self._token(), token)
+        self.assertFalse(store.workspace_exists(token))
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 1)
+        self.assertEqual(self.client.get(self.web_download_url).status_code, 302)
+
+        summary = tasks.scan_processing_housekeeping()
+        self.assertEqual(summary["ledger_entries_removed"], 1)
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 0)
+        self.assertEqual(atomic.list_keys(store._JOB_KEY_PATTERN), [])
+
+    def test_clear_with_the_cache_failing_keeps_the_session_and_its_results(self):
+        token = self._stored_result()
+
+        with failing_transactions():
+            response = self.client.post(self.clear_url)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Nothing is confirmed deleted", response.json()["error"])
+        self.assertEqual(self._token(), token)
+        self.assertEqual(self.client.get(self.web_download_url).status_code, 200)
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 1)
+
+        self.assertEqual(self.client.post(self.clear_url).status_code, 200)
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 0)
+
+    def test_remove_that_is_not_confirmed_is_an_error_and_the_result_stays(self):
+        token = self._stored_result()
+
+        with failing_transactions(1):
+            response = self.client.post(self.remove_web_url)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "60")
+        self.assertIn("could not confirm that the data was removed", response.json()["error"])
+        self.assertIsNotNone(store.read_result(token, store.SLOT_WEB))
+        self.assertEqual(self.client.get(self.web_download_url).status_code, 200)
+        self.assertFalse(store.slot_is_locked(token, store.SLOT_WEB))
+
+        self.assertEqual(self.client.post(self.remove_web_url).status_code, 200)
+        self.assertIsNone(store.read_result(token, store.SLOT_WEB))
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 0)
+
+    def test_clear_reaches_a_result_whose_pointer_already_expired(self):
+        """The reviewed defect, through the view: the workbook stayed for its full TTL."""
+        token = self._stored_result()
+        job = store._current_job_id(token, store.SLOT_WEB)
+        cache.delete(store._pointer_key(token, store.SLOT_WEB))
+
+        self.assertEqual(self.client.post(self.clear_url).status_code, 200)
+
+        for key in self._job_keys(token, store.SLOT_WEB, job):
+            self.assertIsNone(cache.get(key), key)
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 0)
+
+    def test_upload_is_refused_when_parked_storage_cannot_be_measured(self):
+        queue = self._queue_only()
+        for name, patch in (
+            ("listing", mock.patch.object(default_storage, "listdir", side_effect=PermissionError("denied"))),
+            ("reservation", failing_parked_reservation()),
+        ):
+            with self.subTest(unavailable=name), patch:
+                response = self._post("burp_xml", _burp_upload())
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response["Retry-After"], "60")
+                self.assertIn("could not check its storage", response.json()["error"])
+                queue.assert_not_called()
+                token = self._token()
+                self.assertEqual(_temp_upload_names(), [])
+                self.assertFalse(store.slot_is_locked(token, store.SLOT_WEB))
+                self.assertIsNone(store._current_job_id(token, store.SLOT_WEB))
+                self._assert_no_admission_held()
+
+    @override_settings(SCAN_PROCESSING_MAX_PARKED_BYTES=len(BURP_XML.encode()) + 10)
+    def test_parked_bytes_are_released_when_the_job_finishes(self):
+        queue = self._queue_only()
+        self.assertEqual(self._post("burp_xml", _burp_upload()).status_code, 202)
+        # A second session's upload does not fit while the first file is parked.
+        other = self._login(self.other_user)
+        self.assertEqual(self._post("burp_xml", _burp_upload(), client=other).status_code, 503)
+        self.assertEqual(queue.call_count, 1)
+
+        outcome, _notify = self._run(queue.call_args)
+        self.assertEqual(outcome["status"], "success")
+        self.assertEqual(store.parked_upload_bytes(), 0)
+        self.assertIsNone(cache.get(store._PARKED_KEY) or None)
+        self.assertEqual(self._post("burp_xml", _burp_upload(), client=other).status_code, 202)
+
+
+@contextlib.contextmanager
+def failing_parked_reservation():
+    """The cache does not complete the transaction that reserves parked bytes."""
+    real = atomic.transact
+
+    def flaky(keys, *args, **kwargs):
+        if list(keys) == [store._PARKED_KEY]:
+            return atomic.Outcome(failed=True, reason="backend")
+        return real(keys, *args, **kwargs)
+
+    with mock.patch.object(atomic, "transact", side_effect=flaky):
+        yield
+
+
+# ---------------------------------------------------------------------------
+# Round 3: output bounded while it is generated, job memory limit
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSheet:
+    def __init__(self):
+        self.cells = []
+
+    def _write(self, row, col, value, cell_format=None):
+        self.cells.append(value)
+
+    write_blank = write_boolean = write_number = write_string = _write
+
+
+class WorkbookOutputBudgetTests(SimpleTestCase):
+    def _write(self, *values):
+        sheet = _RecordingSheet()
+        for index, value in enumerate(values):
+            data_parsers._write_literal_cell(sheet, index, 0, value)
+        return sheet
+
+    def test_no_budget_applies_outside_the_context(self):
+        """Project uploads use the same writers and are not limited by this."""
+        self.assertIsNone(data_parsers._WORKBOOK_BUDGET.get())
+        sheet = self._write(*["x" * 1000] * 50)
+        self.assertEqual(len(sheet.cells), 50)
+
+    def test_cells_are_charged_their_text_plus_a_fixed_overhead(self):
+        overhead = data_parsers._WORKBOOK_CELL_OVERHEAD
+        with data_parsers.workbook_output_budget(10_000):
+            budget = data_parsers._WORKBOOK_BUDGET.get()
+            self._write("abcde")
+            self.assertEqual(budget[0], 10_000 - overhead - 5)
+            self._write(12345.678, True, None)  # no text: the overhead only
+            self.assertEqual(budget[0], 10_000 - 4 * overhead - 5)
+        self.assertIsNone(data_parsers._WORKBOOK_BUDGET.get())
+
+    def test_a_cell_is_charged_at_most_what_xlsx_can_store(self):
+        with data_parsers.workbook_output_budget(1_000_000):
+            budget = data_parsers._WORKBOOK_BUDGET.get()
+            self._write("x" * 500_000)
+            self.assertEqual(
+                budget[0],
+                1_000_000 - data_parsers._WORKBOOK_CELL_OVERHEAD - data_parsers._WORKBOOK_MAX_CELL_CHARS,
+            )
+
+    def test_writing_stops_at_the_cell_that_exceeds_the_budget(self):
+        sheet = _RecordingSheet()
+        with data_parsers.workbook_output_budget(3 * (data_parsers._WORKBOOK_CELL_OVERHEAD + 10)):
+            with self.assertRaises(data_parsers.WorkbookBudgetExceeded):
+                for index in range(100):
+                    data_parsers._write_literal_cell(sheet, index, 0, "0123456789")
+        self.assertEqual(len(sheet.cells), 3)  # the fourth was refused before it was written
+
+    def test_budget_is_per_context_and_not_shared_between_threads(self):
+        seen = {}
+
+        def other_thread():
+            seen["budget"] = data_parsers._WORKBOOK_BUDGET.get()
+
+        with data_parsers.workbook_output_budget(100):
+            thread = threading.Thread(target=other_thread)
+            thread.start()
+            thread.join()
+        self.assertIsNone(seen["budget"])
+
+    def test_default_budget_is_derived_from_the_result_limit(self):
+        with override_settings(SCAN_PROCESSING_MAX_RESULT_BYTES=1000, SCAN_PROCESSING_MAX_WORKBOOK_CELL_BYTES=0):
+            self.assertEqual(store.max_workbook_cell_bytes(), store._WORKBOOK_TEXT_PER_RESULT_BYTE * 1000)
+        with override_settings(SCAN_PROCESSING_MAX_WORKBOOK_CELL_BYTES=4321):
+            self.assertEqual(store.max_workbook_cell_bytes(), 4321)
+
+    def test_file_backed_writers_stop_and_leave_nothing_in_the_temp_directory(self):
+        temp_dir = tempfile.mkdtemp(prefix="cw-scan-budget-")
+        self.addCleanup(shutil.rmtree, temp_dir, ignore_errors=True)
+        for name, render in (
+            ("nexpose", data_parsers._render_nexpose_metrics_workbook_to_tempfile),
+            ("firewall", data_parsers._render_firewall_metrics_workbook_to_tempfile),
+        ):
+            with self.subTest(writer=name), mock.patch.object(tempfile, "tempdir", temp_dir):
+                with data_parsers.workbook_output_budget(100):
+                    with self.assertRaises(data_parsers.WorkbookBudgetExceeded):
+                        render({})
+                self.assertEqual(os.listdir(temp_dir), [])
+                # Without a budget the same call renders a workbook.
+                path = render({})
+                self.assertTrue(path and os.path.getsize(path) > 0)
+                os.unlink(path)
+
+    def test_in_memory_writer_stops(self):
+        with data_parsers.workbook_output_budget(100):
+            with self.assertRaises(data_parsers.WorkbookBudgetExceeded):
+                data_parsers._render_web_metrics_workbook({})
+        self.assertTrue(data_parsers._render_web_metrics_workbook({}))
+
+
+@override_settings(MEDIA_ROOT=TEMP_MEDIA_ROOT)
+class GenerationBoundFlowTests(_ScanProcessingTestBase):
+    @override_settings(SCAN_PROCESSING_MAX_WORKBOOK_CELL_BYTES=200)
+    def test_generation_is_stopped_at_the_budget_and_reported(self):
+        temp_dir = tempfile.mkdtemp(prefix="cw-scan-budget-")
+        self.addCleanup(shutil.rmtree, temp_dir, ignore_errors=True)
+        queue = self._queue_only()
+        for upload_field, upload, slot in (
+            ("nexpose_xml", _nexpose_upload(), store.SLOT_NEXPOSE),
+            ("burp_xml", _burp_upload(), store.SLOT_WEB),
+        ):
+            with self.subTest(upload_field=upload_field):
+                self.assertEqual(self._post(upload_field, upload).status_code, 202)
+                with mock.patch.object(tempfile, "tempdir", temp_dir), mock.patch.object(
+                    store, "_consume_nexpose_workbook"
+                ) as consume:
+                    outcome, notify = self._run(queue.call_args)
+                consume.assert_not_called()  # stopped before any workbook existed
+                self.assertEqual(outcome["status"], "error")
+                self.assertIn("larger than this server keeps", notify.call_args.kwargs["message"])
+                token = self._token()
+                self.assertIsNone(store.read_result(token, slot))
+                self.assertIn(upload_field, store.get_errors(token))
+                self.assertEqual(os.listdir(temp_dir), [])
+        self.assertEqual(store.retention_usage(self.user.pk)["user_count"], 0)
+        self.assertEqual(_temp_upload_names(), [])
+        self.assertEqual(store.parked_upload_bytes(), 0)
+        self._assert_no_admission_held()
+
+    def test_default_budget_does_not_affect_ordinary_uploads(self):
+        self.assertEqual(self._post("nexpose_xml", _nexpose_upload()).status_code, 202)
+        self.assertEqual(self._post("burp_xml", _burp_upload()).status_code, 202)
+        token = self._token()
+        self.assertIsNotNone(store.read_xlsx(token, store.SLOT_NEXPOSE))
+        self.assertIsNotNone(store.read_xlsx(token, store.SLOT_WEB))
+
+    def test_job_that_runs_out_of_memory_is_a_controlled_error(self):
+        queue = self._queue_only()
+        self.assertEqual(self._post("burp_xml", _burp_upload(name="huge.xml")).status_code, 202)
+
+        with mock.patch.object(store, "process_burp_upload", side_effect=MemoryError()):
+            outcome, notify = self._run(queue.call_args)
+
+        self.assertEqual(outcome["status"], "error")
+        self.assertIn("needs more memory to process", notify.call_args.kwargs["message"])
+        token = self._token()
+        self.assertIn("huge.xml needs more memory", store.get_errors(token)["burp_xml"])
+        self.assertIsNone(store.read_result(token, store.SLOT_WEB))
+        self.assertEqual(store.get_processing_uploads(token), {})
+        self.assertEqual(_temp_upload_names(), [])
+        self.assertEqual(store.parked_upload_bytes(), 0)
+        self._assert_no_admission_held()
+
+    def test_task_processes_inside_the_job_memory_limit(self):
+        queue = self._queue_only()
+        self.assertEqual(self._post("burp_xml", _burp_upload()).status_code, 202)
+        events = []
+        real_process = store.process_burp_upload
+
+        @contextlib.contextmanager
+        def recording_limit(*args, **kwargs):
+            events.append("limit on")
+            try:
+                yield None
+            finally:
+                events.append("limit off")
+
+        def process(*args, **kwargs):
+            events.append("process")
+            return real_process(*args, **kwargs)
+
+        with mock.patch.object(store, "job_memory_limit", recording_limit), mock.patch.object(
+            store, "process_burp_upload", side_effect=process
+        ):
+            outcome, _notify = self._run(queue.call_args)
+
+        self.assertEqual(outcome["status"], "success")
+        self.assertEqual(events, ["limit on", "process", "limit off"])
+
+
+MIB = 1024 * 1024
+ON_LINUX = sys.platform.startswith("linux")
+
+
+class JobMemoryLimitTests(SimpleTestCase):
+    """``SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES``: off by default, worker-only, Linux-only."""
+
+    def setUp(self):
+        self.before = resource.getrlimit(resource.RLIMIT_AS)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_AS, self.before)
+
+    def _setrlimit_calls(self):
+        return mock.patch.object(resource, "setrlimit", wraps=resource.setrlimit)
+
+    def test_off_by_default(self):
+        self.assertEqual(store.job_memory_limit_bytes(), 0)
+        with self._setrlimit_calls() as setrlimit, mock.patch.object(
+            store, "in_dedicated_worker", return_value=True
+        ):
+            with store.job_memory_limit() as applied:
+                self.assertIsNone(applied)
+        setrlimit.assert_not_called()
+
+    def test_setting_is_read_defensively(self):
+        for value, expected in ((512 * MIB, 512 * MIB), (-5, 0), ("junk", 0), (None, 0), ("1048576", MIB)):
+            with self.subTest(value=value), override_settings(SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES=value):
+                self.assertEqual(store.job_memory_limit_bytes(), expected)
+
+    @override_settings(SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES=512 * MIB)
+    def test_never_applied_where_tasks_run_inside_a_web_process(self):
+        """The test settings run tasks inline (``Q_CLUSTER["sync"]``), like a web process would."""
+        self.assertFalse(store.in_dedicated_worker())
+        with self._setrlimit_calls() as setrlimit:
+            with store.job_memory_limit() as applied:
+                self.assertIsNone(applied)
+        setrlimit.assert_not_called()
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), self.before)
+
+    def test_dedicated_worker_means_a_queue_process_main_thread(self):
+        with override_settings(Q_CLUSTER={"sync": False}):
+            self.assertTrue(store.in_dedicated_worker())
+            seen = []
+            thread = threading.Thread(target=lambda: seen.append(store.in_dedicated_worker()))
+            thread.start()
+            thread.join()
+            self.assertEqual(seen, [False])
+        with override_settings(Q_CLUSTER={"sync": True}):
+            self.assertFalse(store.in_dedicated_worker())
+
+    @override_settings(SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES=512 * MIB)
+    def test_not_applied_on_platforms_that_do_not_enforce_it(self):
+        with self._setrlimit_calls() as setrlimit, mock.patch.object(store.sys, "platform", "darwin"):
+            with store.job_memory_limit(force=True) as applied:
+                self.assertIsNone(applied)
+        setrlimit.assert_not_called()
+
+    @override_settings(SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES=512 * MIB)
+    def test_unknown_address_space_size_applies_nothing(self):
+        with self._setrlimit_calls() as setrlimit, mock.patch.object(
+            store.sys, "platform", "linux"
+        ), mock.patch.object(store, "_address_space_bytes", return_value=None):
+            with store.job_memory_limit(force=True) as applied:
+                self.assertIsNone(applied)
+        setrlimit.assert_not_called()
+
+    @unittest.skipUnless(ON_LINUX, "RLIMIT_AS is only enforced on Linux")
+    def test_limit_is_enforced_inside_the_block_and_lifted_after_it(self):
+        if self.before[0] != resource.RLIM_INFINITY:
+            self.skipTest("the test process already runs under an address-space limit")
+        with store.job_memory_limit(256 * MIB, force=True) as applied:
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            self.assertEqual(soft, applied)
+            self.assertEqual(hard, self.before[1])  # the hard limit is never touched
+            self.assertLessEqual(applied - store._address_space_bytes(), 256 * MIB)
+            bytearray(16 * MIB)  # within the allowance
+            with self.assertRaises(MemoryError):
+                bytearray(1024 * MIB)
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), self.before)
+        self.assertEqual(len(bytearray(1024 * MIB)), 1024 * MIB)
+
+    @unittest.skipUnless(ON_LINUX, "RLIMIT_AS is only enforced on Linux")
+    def test_limit_is_lifted_when_the_job_raises(self):
+        if self.before[0] != resource.RLIM_INFINITY:
+            self.skipTest("the test process already runs under an address-space limit")
+        with self.assertRaises(MemoryError):
+            with store.job_memory_limit(256 * MIB, force=True):
+                raise MemoryError()
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), self.before)

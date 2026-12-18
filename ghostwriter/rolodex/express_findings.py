@@ -39,6 +39,8 @@ NEXPOSE_DEFAULT_SCOPE = ("internal", "nexpose")
 
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s")
 _WHITESPACE_RE = re.compile(r"\s+")
+# The scan marks a potential (unconfirmed) result on a system with "(P)".
+_POTENTIAL_MARK_RE = re.compile(r"\s*\(p\)$")
 
 
 # Where a firewall finding came from decides its scoping option. The Nipper
@@ -72,7 +74,7 @@ AFFECTED_UNKNOWN_LABEL = "Not recorded"
 
 
 def empty_express_findings() -> Dict[str, Any]:
-    return {"top": [], "by_area": {}, "unclassified": 0}
+    return {"top": [], "by_area": {}, "unclassified": 0, "identifiers_omitted": 0}
 
 
 def _key(value: Any) -> str:
@@ -162,9 +164,12 @@ def _nexpose_title_scopes(artifacts: Any) -> Dict[str, List[Tuple[str, str]]]:
 def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]]:
     """What one scan recorded for each vulnerability title, or ``None`` if it kept nothing.
 
-    Each value holds ``systems``, the systems the scan found the title on, and
+    Each value holds ``systems``, the systems the scan found the title on;
     ``ids``, those systems again under each scanner identifier that shares
-    the title (empty for a scan stored before identifiers were kept).
+    the title (empty for a scan stored before identifiers were kept);
+    ``details``, each identifier's own severity and fix where the scan kept
+    them; and ``omitted``, how many identifiers were past the bound the scan
+    keeps one by one, with their worst severity.
     """
 
     cap_systems = metrics.get("cap_systems")
@@ -177,14 +182,149 @@ def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]
         title = _key(entry.get("key") or entry.get("title"))
         if not title:
             continue
-        slot = recorded.setdefault(title, {"systems": [], "ids": {}})
+        slot = recorded.setdefault(
+            title, {"systems": [], "ids": {}, "details": {}, "omitted": 0, "omitted_severity": None}
+        )
         slot["systems"].extend(str(name) for name in entry["systems"] if name)
         ids = entry.get("ids")
         if isinstance(ids, dict):
             for vulnerability_id, names in ids.items():
                 if isinstance(names, list):
                     slot["ids"].setdefault(str(vulnerability_id), []).extend(str(name) for name in names if name)
+        details = entry.get("id_details")
+        if isinstance(details, dict):
+            for vulnerability_id, detail in details.items():
+                if isinstance(detail, dict):
+                    slot["details"][str(vulnerability_id)] = detail
+        omitted = entry.get("ids_omitted")
+        if isinstance(omitted, dict):
+            try:
+                slot["omitted"] += max(int(omitted.get("count") or 0), 0)
+            except (TypeError, ValueError):
+                pass
+            severity = coerce_score(omitted.get("severity"))
+            if severity is not None and (slot["omitted_severity"] is None or severity > slot["omitted_severity"]):
+                slot["omitted_severity"] = severity
     return recorded
+
+
+def _asset_key(label: Any) -> str:
+    """One system, however a finding wrote it: without the mark for a potential result."""
+
+    return _POTENTIAL_MARK_RE.sub("", _key(label))
+
+
+def _scan_title_rows(
+    title: str,
+    entries: List[Dict[str, Any]],
+    recorded: Optional[Dict[str, Any]],
+    scope: Tuple[str, str],
+    distilled: bool,
+) -> List[Dict[str, Any]]:
+    """The rows one scan gives for one vulnerability title.
+
+    ``entries`` are the scan's records for the title, one for each severity
+    it was seen at. A scan that kept no identifier gives one row for each,
+    with the systems it found the title on. One that kept identifiers gives
+    a row for each identifier, with only what is recorded for that
+    identifier: its own systems, and its own severity and fix where they
+    were kept. An identifier with no systems recorded says so, and is given
+    neither the title's whole list nor another identifier's. Systems that
+    belong to no identifier that was kept get a row of their own, without one.
+
+    Distilled into actions, a row is named for its fix and carries no
+    identifier, so that every vulnerability one action corrects counts
+    toward it.
+    """
+
+    def row(entry_like, vulnerability_id, systems, known, by_title=False, **extra):
+        action = str(entry_like.get("remediation") or "").strip()
+        issue = f"Action needed: {action}" if distilled and action and not by_title else title
+        return dict(
+            {
+                "section": "nexpose",
+                "scope": scope,
+                "score": entry_like.get("severity"),
+                "numeric_score": coerce_score(entry_like.get("severity")),
+                "issue": issue,
+                "title": title,
+                "recommendation": action,
+                "vulnerability_id": "" if distilled else vulnerability_id,
+                "source_ids": [vulnerability_id] if vulnerability_id else [],
+                "systems": list(systems),
+                "systems_known": known,
+                "system": ", ".join(systems),
+            },
+            **extra,
+        )
+
+    by_id = recorded["ids"] if recorded else {}
+    details = recorded["details"] if recorded else {}
+    omitted = recorded["omitted"] if recorded else 0
+    title_systems = list(recorded["systems"]) if recorded else []
+
+    # Every identifier known for the title, each under the record that names it.
+    named: List[Tuple[str, Dict[str, Any]]] = []
+    seen: set = set()
+    for entry in entries:
+        for value in entry.get("ids") or []:
+            vulnerability_id = str(value or "")
+            if vulnerability_id and vulnerability_id not in seen:
+                seen.add(vulnerability_id)
+                named.append((vulnerability_id, entry))
+    for vulnerability_id in by_id:
+        if vulnerability_id not in seen:
+            seen.add(vulnerability_id)
+            named.append((vulnerability_id, entries[0]))
+
+    if not named:
+        # Stored before identifiers were kept: the title is all there is.
+        return [row(entry, "", title_systems, recorded is not None) for entry in entries]
+
+    if len(named) == 1 and not omitted:
+        vulnerability_id, entry = named[0]
+        own = by_id.get(vulnerability_id)
+        if own is None or {_asset_key(name) for name in own} == {_asset_key(name) for name in title_systems}:
+            # The title's only identifier, with nothing recorded apart from
+            # it: every record of the title is this identifier.
+            return [row(item, vulnerability_id, title_systems, recorded is not None) for item in entries]
+
+    rows: List[Dict[str, Any]] = []
+    covered: set = set()
+    unmapped = False
+    for vulnerability_id, entry in named:
+        detail = details.get(vulnerability_id)
+        described = entry
+        if isinstance(detail, dict):
+            described = {
+                "severity": detail.get("severity", entry.get("severity")),
+                "remediation": detail.get("remediation") or entry.get("remediation"),
+            }
+        own = by_id.get(vulnerability_id)
+        if own is None:
+            # Named by the scan, with no systems recorded for it.
+            unmapped = True
+            rows.append(row(described, vulnerability_id, [], False))
+            continue
+        covered.update(_asset_key(name) for name in own)
+        rows.append(row(described, vulnerability_id, own, True))
+
+    rest = [name for name in title_systems if _asset_key(name) not in covered]
+    if (rest and not unmapped) or omitted:
+        # Systems found with the title under no identifier that was kept:
+        # reported for the title, never handed to an identifier. With
+        # identifiers past the bound, these are a floor, not the count.
+        unnamed = [item for item in entries if not item.get("ids")] or entries
+        worst = max(unnamed, key=lambda item: coerce_score(item.get("severity")) or 0.0)
+        described = dict(worst)
+        if omitted and recorded and recorded.get("omitted_severity") is not None:
+            described["severity"] = recorded["omitted_severity"]
+        # Which fix the identifiers past the bound need is not kept either,
+        # so they are not counted toward any one action.
+        rows.append(
+            row(described, "", rest, not omitted, by_title=bool(omitted), identifiers_omitted=omitted)
+        )
+    return rows
 
 
 def nexpose_scan_rows(
@@ -202,7 +342,9 @@ def nexpose_scan_rows(
     CAP, which may hold another scan's.
 
     Two identifiers that share a title in one scan give two rows, each with
-    its own systems, unless the CAP is distilled into actions.
+    its own systems, severity and fix (see ``_scan_title_rows``). When the
+    CAP is distilled into actions the rows carry no identifier, so one
+    action is one finding however many vulnerabilities it corrects.
 
     ``cap_rows`` are the CAP's vulnerability rows. One is returned in the
     second list when no stored scan reports its title, which is how a CAP
@@ -218,7 +360,8 @@ def nexpose_scan_rows(
             if not isinstance(metrics, dict) or not isinstance(metrics.get("unique_issues"), list):
                 continue
             scan_systems = _scan_systems(metrics)
-            seen: set = set()
+            by_title: Dict[str, List[Dict[str, Any]]] = {}
+            titles: Dict[str, str] = {}
             for entry in metrics["unique_issues"]:
                 if not isinstance(entry, dict):
                     continue
@@ -226,50 +369,12 @@ def nexpose_scan_rows(
                 title_key = _key(title)
                 if not title_key:
                     continue
-                action = str(entry.get("remediation") or "").strip()
-                recorded = (scan_systems or {}).get(title_key)
-                issue = f"Action needed: {action}" if distilled and action else title
-                base = {
-                    "section": "nexpose",
-                    "scope": scope,
-                    "score": entry.get("severity"),
-                    "numeric_score": coerce_score(entry.get("severity")),
-                    "issue": issue,
-                    "title": title,
-                    "recommendation": action,
-                }
-                by_id = recorded["ids"] if recorded else {}
-                entry_ids = [str(value) for value in entry.get("ids") or [] if value]
-                if not distilled and len(by_id) > 1:
-                    # The same title under more than one scanner identifier.
-                    # ``unique_issues`` lists a title once for each severity;
-                    # each identifier is reported once, under the entry that names it.
-                    wanted = [value for value in (entry_ids or sorted(by_id)) if value in by_id]
-                    for vulnerability_id in wanted:
-                        if (title_key, vulnerability_id) in seen:
-                            continue
-                        seen.add((title_key, vulnerability_id))
-                        systems = list(by_id[vulnerability_id])
-                        rows.append(
-                            dict(
-                                base,
-                                vulnerability_id=vulnerability_id,
-                                systems=systems,
-                                systems_known=True,
-                                system=", ".join(systems),
-                            )
-                        )
-                    continue
-                systems = list(recorded["systems"]) if recorded else []
-                only_id = next(iter(by_id), "") if len(by_id) == 1 else ""
-                rows.append(
-                    dict(
-                        base,
-                        vulnerability_id=only_id,
-                        systems=systems,
-                        # A scan stored without its systems, or without this title's.
-                        systems_known=recorded is not None,
-                        system=", ".join(systems),
+                by_title.setdefault(title_key, []).append(entry)
+                titles.setdefault(title_key, title)
+            for title_key, entries in by_title.items():
+                rows.extend(
+                    _scan_title_rows(
+                        titles[title_key], entries, (scan_systems or {}).get(title_key), scope, distilled
                     )
                 )
     unplaced = [row for row in cap_rows if _key(row.get("title")) not in title_scopes]
@@ -418,7 +523,8 @@ def rank_express_rows(
             finding["recommendation"] = recommendation
 
         systems = [name for name in (row.get("systems") or []) if name]
-        finding["systems"].update(_key(name) for name in systems)
+        # One system counts once, however each finding wrote it.
+        finding["systems"].update(_asset_key(name) for name in systems)
         if not systems or row.get("systems_known") is False:
             # A row that names no system, or a scan stored without them.
             finding["unknown"] = True
@@ -482,11 +588,14 @@ def _public(finding: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_express_findings(project) -> Dict[str, Any]:
-    """Return ``{"top": [...], "by_area": {area: [...]}, "unclassified": n}`` for an Express project.
+    """Return ``{"top": [...], "by_area": {area: [...]}, "unclassified": n, ...}`` for an Express project.
 
     ``unclassified`` counts the CAP rows left out because nothing stored says
-    which scan or activity they came from. Empty on a Comprehensive or a
-    legacy project, which get the CAP instead.
+    which scan or activity they came from. ``identifiers_omitted`` counts the
+    scanner identifiers, in the scans in scope, that were past the number a
+    scan keeps one by one for a title: their systems are reported under the
+    title, as a floor, rather than each under its own identifier. Empty on a
+    Comprehensive or a legacy project, which get the CAP instead.
     """
 
     if not getattr(project, "ca_is_express", False):
@@ -543,8 +652,14 @@ def build_express_findings(project) -> Dict[str, Any]:
         bucket = by_area[finding["area"]]
         if len(bucket) < EXPRESS_AREA_LIMIT:
             bucket.append(_public(finding))
+    identifiers_omitted = sum(
+        int(row.get("identifiers_omitted") or 0)
+        for row in rows
+        if row["scope"][0] in areas and finding_in_scope(scoping, {"area": row["scope"][0], "option": row["scope"][1]})
+    )
     return {
         "top": [_public(finding) for finding in ranked[:EXPRESS_TOP_LIMIT]],
         "by_area": by_area,
         "unclassified": unclassified,
+        "identifiers_omitted": identifiers_omitted,
     }

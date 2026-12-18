@@ -1,6 +1,7 @@
 """This contains all the database models used by the Rolodex application."""
 
 # Standard Libraries
+import json
 import os
 import re
 import uuid
@@ -13,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
-from django.db import models, transaction
+from django.db import models, router, transaction
 from django.urls import reverse
 from django.db.models import Q
 
@@ -34,6 +35,7 @@ from ghostwriter.rolodex.constants import (
     CLOUD_MANAGEMENT_FILE_NAME_KEY,
     FIREWALL_AUDITS_KEY,
     FIREWALL_PARSE_ERROR_KEY,
+    FIREWALL_POLICY_CHANGED_KEY,
     FIREWALL_SOURCE_KEY,
     FIREWALL_XML_FILE_NAME_KEY,
     IAM_MANAGEMENT_FILE_NAME_KEY,
@@ -1111,18 +1113,48 @@ class Project(models.Model):
             return
         rebuilt = validated_scope(scope, user=user, existing=self.ca_scope)
         self.ca_scope = rebuilt
-        self._ca_scope_validated = rebuilt
+        self.mark_ca_scope_validated(rebuilt)
         if set_scoping:
             self.scoping = normalize_project_scoping(rebuilt["resolved"]["scoping"])
 
-    def _stored_ca_state(self):
-        """Return ``(project_type_id, ca_scope)`` as saved, or ``None`` for a new project."""
+    @staticmethod
+    def _ca_scope_snapshot(scope) -> str:
+        return json.dumps(scope, sort_keys=True, default=str)
+
+    def mark_ca_scope_validated(self, scope) -> None:
+        """Remember that ``scope`` came out of ``validated_scope`` and need not be resolved again.
+
+        A copy of its content is kept, not the record itself, so a record
+        changed in place afterwards no longer matches and is checked again.
+        """
+
+        self._ca_scope_validated = self._ca_scope_snapshot(scope)
+
+    def _stored_ca_state(self, *, lock: bool = False, using=None):
+        """Return ``(project_type_id, ca_scope)`` as saved, or ``None`` for a new project.
+
+        With ``lock`` the row is locked until the surrounding transaction
+        ends, so what is read here is still what is stored when the save
+        that follows is written.
+        """
 
         if not self.pk:
             return None
-        return (
-            type(self).objects.filter(pk=self.pk).values_list("project_type_id", "ca_scope").first()
-        )
+        rows = type(self)._base_manager.using(using).filter(pk=self.pk).order_by()
+        if lock:
+            rows = rows.select_for_update()
+        found = list(rows.values_list("project_type_id", "ca_scope")[:1])
+        return found[0] if found else None
+
+    def _ca_fields_written(self, update_fields) -> Tuple[bool, bool]:
+        """Whether a save with these ``update_fields`` writes the type, and the scope."""
+
+        if update_fields is None:
+            # Django leaves a deferred field out of a full save.
+            deferred = self.get_deferred_fields()
+            return "project_type_id" not in deferred, "ca_scope" not in deferred
+        names = set(update_fields)
+        return bool(names & {"project_type", "project_type_id"}), "ca_scope" in names
 
     def clean(self):
         """Report a type and scope that do not belong together as a form error."""
@@ -1132,13 +1164,20 @@ class Project(models.Model):
 
     _STORED_UNKNOWN = object()
 
-    def enforce_ca_scope_invariant(self, stored=_STORED_UNKNOWN):
+    def enforce_ca_scope_invariant(self, stored=_STORED_UNKNOWN, written=(True, True)):
         """Keep the project type and the scope record in step.
 
         Only a "Cybersecurity Assessment" project carries a scope, it cannot
         be saved without a valid one, and no other type keeps one. A project
         whose type and scope are both as they were saved is left alone, so
         an older record is not refused when something else is edited.
+
+        What is checked is the row as it will be once the save is written,
+        not this object: ``written`` says whether the type and the scope are
+        each part of the save, and the one that is not is taken from what is
+        stored. A change of both therefore has to be saved as both; a save
+        that would write only one of them is refused, never completed with a
+        value it was not asked to write.
 
         Called by ``save()`` whenever either field is written, so the rule
         holds for every write that goes through the model, and by ``clean()``
@@ -1153,34 +1192,51 @@ class Project(models.Model):
             validated_scope,
         )
 
-        scope = self.ca_scope if isinstance(self.ca_scope, dict) and self.ca_scope else None
-        if not self.project_type_id:
-            return
         if stored is self._STORED_UNKNOWN:
             stored = None if self._state.adding else self._stored_ca_state()
-        stored_scope = stored[1] if stored else None
-        if stored and stored[0] == self.project_type_id and (stored_scope or None) == scope:
+        type_written, scope_written = written
+        if not stored:
+            # Nothing is stored yet: the save writes the whole row.
+            type_written = scope_written = True
+        stored_type = stored[0] if stored else None
+        stored_scope = (stored[1] or None) if stored else None
+        type_id = self.project_type_id if type_written else stored_type
+        scope = stored_scope
+        if scope_written:
+            scope = self.ca_scope if isinstance(self.ca_scope, dict) and self.ca_scope else None
+        if not type_id:
             return
-        type_name = (self.project_type.project_type or "").strip()
-        if type_name != CA_PROJECT_TYPE_NAME:
-            if scope:
-                raise ValidationError(
-                    {"ca_scope": "Only a Cybersecurity Assessment project carries a scope record."}
-                )
+        if stored and stored_type == type_id and stored_scope == scope:
             return
-        if not scope:
-            raise ValidationError(
-                {
-                    "ca_scope": "Enter the scope: the profile answers, the depth "
-                    "and the number of enabled users."
-                }
+        if type_id == self.project_type_id:
+            type_name = self.project_type.project_type
+        else:
+            type_name = (
+                ProjectType.objects.filter(pk=type_id).values_list("project_type", flat=True).first()
             )
-        if getattr(self, "_ca_scope_validated", None) == scope:
+        together = (
+            " The project type and the scope are saved together: "
+            "write both project_type and ca_scope in the same save."
+        )
+        if (type_name or "").strip() != CA_PROJECT_TYPE_NAME:
+            if scope:
+                message = "Only a Cybersecurity Assessment project carries a scope record."
+                if not (type_written and scope_written):
+                    message += together
+                raise ValidationError({"ca_scope": message})
+            return
+        if not scope or not scope_written:
+            message = "Enter the scope: the profile answers, the depth and the number of enabled users."
+            if not (type_written and scope_written):
+                message = "A Cybersecurity Assessment project is saved with its scope." + together
+            raise ValidationError({"ca_scope": message})
+        if getattr(self, "_ca_scope_validated", None) == self._ca_scope_snapshot(scope):
             return
         try:
             self.ca_scope = validated_scope(scope, existing=stored_scope)
         except CaScopeError as exc:
             raise ValidationError({"ca_scope": exc.messages}) from exc
+        self.mark_ca_scope_validated(self.ca_scope)
 
     @property
     def ca_firewall_audits(self):
@@ -1190,31 +1246,109 @@ class Project(models.Model):
 
         return firewall_audits(self._ca_scope_record())
 
-    def firewall_data_file_ids(self) -> Set[int]:
+    def firewall_data_files(self) -> List["ProjectDataFile"]:
+        """The uploaded firewall reports this project's firewall results are read from."""
+
         if not self.pk:
-            return set()
-        return set(
+            return []
+        return list(
             self.data_files.filter(
                 Q(requirement_label__iexact="firewall_xml.xml")
                 | Q(requirement_label="", file__iendswith="firewall_xml.xml")
-            ).values_list("pk", flat=True)
+            )
         )
+
+    def firewall_data_file_ids(self) -> Set[int]:
+        return {data_file.pk for data_file in self.firewall_data_files()}
+
+    def _firewall_audits_for(self, type_id, scope) -> List[str]:
+        """The Nipper audits this project would be read under with this type and scope."""
+
+        from types import SimpleNamespace
+
+        from ghostwriter.rolodex.ca_scope import firewall_audits
+        from ghostwriter.rolodex.data_parsers import (
+            nipper_effective_audits,
+            resolve_project_type_name,
+        )
+
+        type_name = ProjectType.objects.filter(pk=type_id).values_list("project_type", flat=True).first()
+        stand_in = SimpleNamespace(
+            type=getattr(self, "type", None),
+            workbook_data=self.workbook_data,
+            extra_fields=self.extra_fields,
+            project_type=SimpleNamespace(project_type=type_name),
+        )
+        record = scope if isinstance(scope, dict) and scope else None
+        depth = None
+        if record:
+            depth = "comprehensive" if record.get("depth") == "comprehensive" else "express"
+        return nipper_effective_audits(resolve_project_type_name(stand_in), depth, firewall_audits(record))
+
+    def _note_firewall_policy_change(self, stored, using) -> None:
+        """Mark firewall results of unknown provenance when the type they were read under changes.
+
+        Results stored before the audits were recorded say nothing about
+        what they were read under. That is left alone while the project
+        stays as it was. Once its type changes to one that reads different
+        audits, they can no longer be taken to match, and nothing shows it:
+        so the change is written down here, with the audits before and
+        after, and the results count as out of date until the report is read
+        again. No audits are written in as if the old results had been
+        checked. Called from ``save()`` with the project row locked.
+        """
+
+        current = (
+            type(self)._base_manager.using(using).filter(pk=self.pk).values_list("data_artifacts", flat=True).first()
+        )
+        artifacts = dict(current) if isinstance(current, dict) else {}
+        if isinstance(artifacts.get(FIREWALL_AUDITS_KEY), list):
+            # Recorded: the comparison with what applies now already shows a change.
+            return
+        if "firewall_findings" not in artifacts and "firewall_metrics" not in artifacts:
+            return
+        noted = artifacts.get(FIREWALL_POLICY_CHANGED_KEY)
+        previous = (
+            list(noted["previous_audits"])
+            if isinstance(noted, dict) and isinstance(noted.get("previous_audits"), list)
+            else self._firewall_audits_for(stored[0], stored[1])
+        )
+        now = self.effective_firewall_audits
+        was_scoped = isinstance(stored[1], dict) and bool(stored[1])
+        if previous == now and not was_scoped:
+            if noted is None:
+                return
+            # Back under the audits it started with.
+            artifacts.pop(FIREWALL_POLICY_CHANGED_KEY, None)
+        else:
+            artifacts[FIREWALL_POLICY_CHANGED_KEY] = {"previous_audits": previous, "audits": now}
+        type(self)._base_manager.using(using).filter(pk=self.pk).update(data_artifacts=artifacts)
+        if isinstance(self.data_artifacts, dict):
+            if FIREWALL_POLICY_CHANGED_KEY in artifacts:
+                self.data_artifacts[FIREWALL_POLICY_CHANGED_KEY] = artifacts[FIREWALL_POLICY_CHANGED_KEY]
+            else:
+                self.data_artifacts.pop(FIREWALL_POLICY_CHANGED_KEY, None)
 
     @property
     def firewall_artifacts_stale(self) -> bool:
-        """``True`` when the stored firewall results were read under another scope.
+        """``True`` when the stored firewall results are not what the uploaded report gives now.
 
-        The results record the audits they were read under. When the scope
-        now allows a different set, the findings, the CAP and the workbook
-        values that came from the firewall report no longer match what was
-        sold, and have to be read again from the uploaded report.
+        The results record the audits they were read under and which upload
+        they were read from, as the file and the version of it that storage
+        reported. They are current only while both still hold: the audits
+        are the ones the scope or tier reads now, and the upload is still
+        that file at that version. A report replaced under the same record,
+        one that can no longer be found, and results that do not say where
+        they came from all count as out of date, and have to be read again.
         """
+
+        from ghostwriter.rolodex.data_parsers import data_file_matches_version
 
         artifacts = self.data_artifacts if isinstance(self.data_artifacts, dict) else {}
         recorded = artifacts.get(FIREWALL_AUDITS_KEY)
         source = artifacts.get(FIREWALL_SOURCE_KEY)
-        file_ids = self.firewall_data_file_ids()
-        if not file_ids:
+        files = {data_file.pk: data_file for data_file in self.firewall_data_files()}
+        if not files:
             # No report to read. Results that say they came from one are left over.
             return isinstance(recorded, list) or bool(artifacts.get(FIREWALL_PARSE_ERROR_KEY))
         if artifacts.get(FIREWALL_PARSE_ERROR_KEY):
@@ -1223,13 +1357,23 @@ class Project(models.Model):
         if isinstance(recorded, list):
             if list(recorded) != self.effective_firewall_audits:
                 return True
-            # Read from a report that has since been replaced by another upload.
-            return isinstance(source, dict) and source.get("file_id") not in file_ids
+            # The audits match, which says nothing about the evidence: the
+            # results also have to name the upload they came from, and it
+            # has to be that upload still, unchanged.
+            if not isinstance(source, dict) or source.get("file_id") not in files:
+                return True
+            return not data_file_matches_version(files[source["file_id"]], source)
         # Nothing recorded. On a scoped project the results cannot be trusted
         # to match the scope. A tier project's results from before the record
-        # was kept are left as they are: they were read under its tier, and
-        # the record is written the next time its data is rebuilt.
-        return self.ca_firewall_audits is not None
+        # was kept are left as they are while nothing about them has changed:
+        # not once the project's type has moved to other audits, and not
+        # while a new firewall upload is waiting to be read.
+        if self.ca_firewall_audits is not None:
+            return True
+        if artifacts.get(FIREWALL_POLICY_CHANGED_KEY):
+            return True
+        processing = artifacts.get("processing_uploads")
+        return isinstance(processing, dict) and "firewall_xml" in processing
 
     @property
     def effective_firewall_audits(self) -> List[str]:
@@ -1363,12 +1507,26 @@ class Project(models.Model):
 
     def save(self, *args, **kwargs):  # type: ignore[override]
         update_fields = kwargs.get("update_fields")
-        update_field_set = set(update_fields) if update_fields is not None else None
         # The type and the scope are checked whenever either is written:
         # Django does not call clean() on save, so this is the one place
-        # every write through the model passes.
-        if update_field_set is None or update_field_set & CA_PROTECTED_FIELDS:
-            self.enforce_ca_scope_invariant()
+        # every write through the model passes. The stored row is locked
+        # from the check to the write, so two saves cannot each pass against
+        # the same stored values and leave a pair that neither was shown.
+        written = self._ca_fields_written(update_fields)
+        if any(written):
+            using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+            with transaction.atomic(using=using):
+                stored = None if self._state.adding else self._stored_ca_state(lock=True, using=using)
+                self.enforce_ca_scope_invariant(stored=stored, written=written)
+                if stored and written[0] and stored[0] != self.project_type_id:
+                    self._note_firewall_policy_change(stored, using)
+                self._save_refreshing_risks(*args, **kwargs)
+            return
+        self._save_refreshing_risks(*args, **kwargs)
+
+    def _save_refreshing_risks(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        update_field_set = set(update_fields) if update_fields is not None else None
         should_refresh = update_fields is None or (
             update_field_set is not None and "workbook_data" in update_field_set
         )

@@ -132,7 +132,7 @@ function makePage(initial, options) {
     'ca-scope-band', 'ca-scope-differences', 'ca-scope-messages', 'ca-scope-errors', 'ca-scope-apply',
     'ca-scope-file'].forEach(function (id) { panel.appendChild(add(id, makeElement('div'))); });
   add('project-scoping', makeElement('div'));
-  add('id_scoping', makeElement('input', { value: '{}' }));
+  add('id_scoping', makeElement('input', { value: JSON.stringify(options.scoping || {}) }));
   add('project-ca-scope-initial', makeElement('script', { _text: JSON.stringify(initial || {}) }));
   add('project-ca-scope-differences', makeElement('script', { _text: '[]' }));
 
@@ -144,8 +144,14 @@ function makePage(initial, options) {
   const window = {
     caScopeForm: {
       isCaProjectType: function () { return state.isCa; },
-      scopingHasExisting: false,
-      applyScopingState: function (scoping) { state.applied.push(scoping); }
+      scopingHasExisting: !!options.existing,
+      /* As the form does it: the boxes take the state given, and the hidden
+         field that is submitted is written from the boxes. */
+      applyScopingState: function (scoping) {
+        const copy = JSON.parse(JSON.stringify(scoping));
+        state.applied.push(copy);
+        byId.id_scoping.value = JSON.stringify(copy);
+      }
     },
     setTimeout: function (fn) { timers.push(fn); return timers.length; },
     clearTimeout: function (id) { if (id) { timers[id - 1] = null; } },
@@ -198,6 +204,16 @@ function makePage(initial, options) {
       state.isCa = isCa;
       typeListeners.forEach(function (fn) { fn({}, isCa); });
     },
+    scoping: function () { return JSON.parse(byId.id_scoping.value); },
+    /* The analyst ticks or unticks one option box by hand. */
+    setOption: function (category, option, on) {
+      const scoping = JSON.parse(byId.id_scoping.value);
+      scoping[category] = scoping[category] || {};
+      scoping[category][option] = on;
+      byId.id_scoping.value = JSON.stringify(scoping);
+      byId['project-scoping'].fire('change', { target: byId['project-scoping'] });
+    },
+    clickApply: function () { byId['ca-scope-apply'].fire('click', {}); },
     chooseFile: function () {
       const target = byId['ca-scope-file'];
       target.files = [{ name: 'scope.json' }];
@@ -469,7 +485,8 @@ test('choosing a second file makes the first out of date', async function () {
 
 test('the options the panel ticked are sent, so the server can tell them from the analyst\'s', async function () {
   const page = makePage({});
-  assert.ok(!('applied_scoping' in page.submitted()), 'nothing has been ticked from a scope yet');
+  /* Before any scope is applied, the boxes as the panel found them. */
+  assert.deepStrictEqual(page.submitted().applied_scoping, {});
   const first = reply('first');
   first.scope.resolved.scoping = { external: { selected: true, dns: true } };
   page.calls[0].answer(first);
@@ -482,12 +499,191 @@ test('the options the panel ticked are sent, so the server can tell them from th
   page.form.fire('submit', {});
   assert.strictEqual(page.submitted().form.users, '955');
   assert.deepStrictEqual(page.submitted().applied_scoping, { external: { selected: true, dns: true } });
-  /* An existing project is not ticked on opening, and sends no base. */
-  const saved = makePage({ answers: SAVED });
-  saved.state.scopingHasExisting = true;
+  /* An existing project is not ticked on opening, and sends no base: the
+     server compares with the saved scope's options, as the panel does. */
+  const saved = makePage(
+    { answers: SAVED, scoping: { external: { selected: true, dns: true } } },
+    { existing: true, scoping: { external: { selected: true, dns: false } } }
+  );
   saved.calls[0].answer(reply('saved'));
   await settle();
   assert.ok(!('applied_scoping' in saved.submitted()));
   page.setType(false);
   assert.strictEqual(page.field.value, '');
+});
+
+/* ---- third review (CW-07): a preview does not undo what the analyst set by hand ---- */
+
+function scoped(name, scoping) {
+  const data = reply(name);
+  data.scope.resolved.scoping = scoping;
+  return data;
+}
+
+const DNS_IN = { external: { selected: true, dns: true, nexpose: true }, wireless: { selected: false, walkthru: false } };
+
+async function resolved(page, scoping) {
+  /* The preview the panel asks for when it opens, applied to the boxes. */
+  page.calls[page.calls.length - 1].answer(scoped('first', scoping || DNS_IN));
+  await settle();
+}
+
+test('an option unticked while a preview is on its way stays unticked', async function () {
+  const page = makePage({});
+  await resolved(page);
+  assert.strictEqual(page.scoping().external.dns, true);
+  page.type('users', '700');
+  page.runTimers();
+  const pending = page.calls[page.calls.length - 1];
+  /* The request has gone; its answer has not come back. */
+  page.setOption('external', 'dns', false);
+  pending.answer(scoped('second', DNS_IN));
+  await settle();
+  assert.strictEqual(page.byId['ca-scope-name'].textContent, 'second', 'the answer is used');
+  assert.strictEqual(page.scoping().external.dns, false, 'and the box set by hand is not put back');
+  assert.strictEqual(page.scoping().external.nexpose, true);
+  page.form.fire('submit', {});
+  assert.strictEqual(page.scoping().external.dns, false);
+  /* What the scope gives is sent apart from the boxes, so the server sees the difference too. */
+  assert.strictEqual(page.submitted().applied_scoping.external.dns, true);
+  assert.strictEqual(page.byId['ca-scope-differences'].children.length, 1, 'shown as a difference from the scope');
+});
+
+test('an option ticked by hand survives a pending preview and later edits', async function () {
+  const page = makePage({});
+  await resolved(page);
+  page.type('users', '700');
+  page.runTimers();
+  const pending = page.calls[page.calls.length - 1];
+  page.setOption('wireless', 'selected', true);
+  page.setOption('wireless', 'walkthru', true);
+  pending.answer(scoped('second', DNS_IN));
+  await settle();
+  assert.deepStrictEqual(page.scoping().wireless, { selected: true, walkthru: true });
+  /* Two more edits, each answered: still there, and the rest follows the scope. */
+  const DNS_OUT = { external: { selected: true, dns: false, nexpose: true }, wireless: { selected: false, walkthru: false } };
+  page.type('users', '800');
+  page.runTimers();
+  page.calls[page.calls.length - 1].answer(scoped('third', DNS_OUT));
+  await settle();
+  assert.deepStrictEqual(page.scoping().wireless, { selected: true, walkthru: true });
+  assert.strictEqual(page.scoping().external.dns, false, 'a box left alone follows the latest scope');
+  page.type('users', '900');
+  page.runTimers();
+  page.calls[page.calls.length - 1].answer(scoped('fourth', DNS_IN));
+  await settle();
+  assert.deepStrictEqual(page.scoping().wireless, { selected: true, walkthru: true });
+  assert.strictEqual(page.scoping().external.dns, true);
+});
+
+test('what the panel ticks itself is never taken for the analyst\'s', async function () {
+  const page = makePage({});
+  await resolved(page);
+  const NARROW = { external: { selected: false, dns: false, nexpose: false }, wireless: { selected: true, walkthru: true } };
+  page.type('users', '700');
+  page.runTimers();
+  page.calls[page.calls.length - 1].answer(scoped('narrow', NARROW));
+  await settle();
+  /* Every box moved with the scope: none of the first scope's ticks was kept as an override. */
+  assert.deepStrictEqual(page.scoping(), NARROW);
+  page.type('users', '800');
+  page.runTimers();
+  page.calls[page.calls.length - 1].answer(scoped('back', DNS_IN));
+  await settle();
+  assert.deepStrictEqual(page.scoping(), DNS_IN);
+});
+
+test('submitting before the preview answers and after it leave the same options', async function () {
+  async function run(answerPending) {
+    const page = makePage({});
+    await resolved(page);
+    page.setOption('external', 'dns', false);
+    page.setOption('wireless', 'selected', true);
+    page.type('users', '700');
+    page.runTimers();
+    if (answerPending) {
+      page.calls[page.calls.length - 1].answer(scoped('second', DNS_IN));
+      await settle();
+    }
+    page.form.fire('submit', {});
+    /* What the server makes of the submission (merge_submitted_scoping), for the same final scope. */
+    const posted = page.scoping();
+    const base = page.submitted().applied_scoping;
+    const stored = JSON.parse(JSON.stringify(DNS_IN));
+    Object.keys(posted).forEach(function (category) {
+      Object.keys(posted[category]).forEach(function (option) {
+        if (!!posted[category][option] !== !!((base[category] || {})[option])) {
+          stored[category][option] = !!posted[category][option];
+        }
+      });
+    });
+    return stored;
+  }
+  const before = await run(false);
+  const after = await run(true);
+  assert.deepStrictEqual(before, after);
+  assert.strictEqual(after.external.dns, false);
+  assert.strictEqual(after.wireless.selected, true);
+});
+
+test('a saved project keeps the overrides it was saved with', async function () {
+  const SAVED_SCOPE = { external: { selected: true, dns: true, nexpose: true }, wireless: { selected: false, walkthru: false } };
+  const BOXES = { external: { selected: true, dns: false, nexpose: true }, wireless: { selected: true, walkthru: true } };
+  const page = makePage({ answers: SAVED, scoping: SAVED_SCOPE }, { existing: true, scoping: BOXES });
+  /* Opening it applies nothing. */
+  page.calls[0].answer(scoped('saved', SAVED_SCOPE));
+  await settle();
+  assert.deepStrictEqual(page.state.applied, []);
+  assert.deepStrictEqual(page.scoping(), BOXES);
+  /* An edit made before that first answer would have been enough too: the base is the saved scope's. */
+  page.type('users', '700');
+  page.runTimers();
+  const WIDER = { external: { selected: true, dns: true, nexpose: true, web: true }, wireless: { selected: false, walkthru: false } };
+  page.calls[page.calls.length - 1].answer(scoped('wider', WIDER));
+  await settle();
+  assert.strictEqual(page.scoping().external.dns, false, 'unticked when it was saved');
+  assert.deepStrictEqual(page.scoping().wireless, { selected: true, walkthru: true });
+  assert.strictEqual(page.scoping().external.web, true, 'the new scope adds what it adds');
+  assert.deepStrictEqual(page.submitted().applied_scoping, WIDER);
+});
+
+test('"apply scope to options" is what resets the boxes to the scope', async function () {
+  const page = makePage({});
+  await resolved(page);
+  page.setOption('external', 'dns', false);
+  page.setOption('wireless', 'selected', true);
+  page.clickApply();
+  assert.deepStrictEqual(page.scoping(), DNS_IN);
+  assert.deepStrictEqual(page.submitted().applied_scoping, DNS_IN);
+  /* A preset or an import loads answers; it is not that reset. */
+  page.setOption('external', 'dns', false);
+  page.chooseFile();
+  page.calls[page.calls.length - 1].answer({
+    result: 'success', kind: 'scoping_file', answers: { depth: 'express', users: 5 }, warnings: [], scope: { adjustments: {} }
+  });
+  await settle();
+  page.calls[page.calls.length - 1].answer(scoped('imported', DNS_IN));
+  await settle();
+  assert.strictEqual(page.scoping().external.dns, false);
+});
+
+test('coming back from another type starts from the boxes as they then are', async function () {
+  const page = makePage({});
+  await resolved(page);
+  page.setOption('external', 'dns', false);
+  page.setType(false);
+  /* The other type's preset has set the boxes meanwhile. */
+  const TIER = { external: { selected: true, dns: true, nexpose: false }, wireless: { selected: true, walkthru: true } };
+  page.byId.id_scoping.value = JSON.stringify(TIER);
+  page.setType(true);
+  assert.deepStrictEqual(page.submitted().applied_scoping, TIER);
+  page.type('users', '700');
+  page.runTimers();
+  page.setOption('external', 'nexpose', true);
+  page.calls[page.calls.length - 1].answer(scoped('again', DNS_IN));
+  await settle();
+  /* The preset's ticks are not overrides; the one made since is. */
+  assert.deepStrictEqual(page.scoping().wireless, { selected: false, walkthru: false });
+  assert.strictEqual(page.scoping().external.dns, true);
+  assert.strictEqual(page.scoping().external.nexpose, true);
 });

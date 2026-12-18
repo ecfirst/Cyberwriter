@@ -14,4 +14,7 @@ FIREWALL_SOURCE_KEY = "firewall_source"
 # Set when the uploaded firewall report could not be read. Never set beside
 # results that were read successfully from the same report.
 FIREWALL_PARSE_ERROR_KEY = "firewall_parse_error"
+# Set when a project's type changes while it holds firewall results from before the
+# audits were recorded: what they were read under is then unknown for the new type.
+FIREWALL_POLICY_CHANGED_KEY = "firewall_policy_changed"
 BURP_XML_FILE_NAME_KEY = "burp_xml_file_name"

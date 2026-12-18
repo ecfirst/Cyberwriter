@@ -1028,11 +1028,12 @@ class ScanProcessingConcurrencyTests(_ScanProcessingTestBase):
         token = self._token()
         dead_job = queue.call_args.kwargs["job_id"]
         # Expiry of the lock, of the admission slots, and of the parked file's marker
-        # (all three share the lock TTL).
+        # and parked-byte reservation (all four share the lock TTL).
         cache.delete(store._lock_key(token, store.SLOT_WEB))
         for key in queue.call_args.kwargs["admission_keys"]:
             cache.delete(key)
         cache.delete(store._upload_marker_key(queue.call_args.kwargs["storage_path"]))
+        cache.delete(store._PARKED_KEY)
 
         self.assertEqual(store.get_processing_uploads(token), {})
         self.assertIn("killed.xml", store.get_errors(token)["burp_xml"])

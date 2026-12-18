@@ -26,10 +26,29 @@ see that module for the fallback used by the test cache). Nothing here does a
   transaction, so no interrupted process can leave a retained result behind.
 * Admission reservations (uploading and processing, per user and global) are numbered
   ``add`` keys with a TTL, released by compare-and-delete.
-* Retained results are accounted in one *ledger* key (entry per published job: owner,
-  bytes, expiry). The ledger is updated in the same transaction that writes or deletes
-  the data, which is what makes the per-account and global quotas exact under
+* Retained results are accounted in one *ledger* key (entry per job that has data:
+  owner, bytes, expiry). The ledger is updated in the same transaction that writes or
+  deletes the data, which is what makes the per-account and global quotas exact under
   concurrency. Expired entries are ignored and pruned on the next write.
+* The ledger is also the index deletion works from. Clearing, removing, and replacing
+  delete every job the ledger names for the slot as well as the one the pointer
+  names, so data whose pointer expired or was evicted is still found; a ledger entry
+  is only ever dropped together with the keys it stands for.
+* Lifetime: a job's result and workbook (or its error), the slot's pointer, and the
+  workspace record are written by one transaction with one TTL and so expire
+  together, ``SCAN_PROCESSING_TTL`` after the data was stored.
+* A delete the cache cannot confirm is reported as not done (never as "cleared"), and
+  :func:`run_housekeeping` finishes it: it removes data nobody can reach any more,
+  jobs that are only partly left, and data no ledger entry accounts for.
+* Uploads parked on disk are bounded by parked-byte *reservations* taken, in a
+  transaction, before the file is written (see "Temporary upload files").
+
+Supported cache: one Redis server through django-redis (see ``scan_processing_cache``).
+With no ``maxmemory`` limit, or a ``noeviction`` policy, keys only disappear by TTL or
+by the transactions here. Under an evicting policy any key can vanish on its own;
+that never yields a false success, and the next housekeeping run (every 15 minutes
+by default) deletes whatever became unreachable or unaccounted. Until then such data
+stays in the cache, at most for its TTL.
 
 Everything here reuses the pure parser/metric builders in ``data_parsers`` and the
 workbook derivation in ``workbook_metrics``; nothing in ``build_project_artifacts`` or
@@ -40,6 +59,7 @@ from __future__ import annotations
 
 # Standard Libraries
 import base64
+import contextlib
 import copy
 import datetime
 import logging
@@ -47,7 +67,9 @@ import os
 import pickle
 import secrets
 import shutil
+import sys
 import tempfile
+import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -62,12 +84,14 @@ from django.utils import timezone
 from ghostwriter.rolodex import scan_processing_cache as atomic
 from ghostwriter.rolodex.data_parsers import (
     ElementTree,
+    WorkbookBudgetExceeded,
     _build_nexpose_metrics_payload,
     _build_web_metrics_payload,
     load_vulnerability_matrix,
     load_web_issue_matrix,
     parse_burp_xml_report,
     parse_nexpose_xml_report,
+    workbook_output_budget,
 )
 from ghostwriter.rolodex.workbook_defaults import WORKBOOK_DEFAULTS
 from ghostwriter.rolodex.workbook_metrics import (
@@ -118,6 +142,13 @@ _REMOVE_LOCK_TTL = 30
 # Extra lifetime for locks and admission slots beyond the queue and run time limits, so
 # a worker that is killed at its time limit has always lost them before they expire.
 _LOCK_GRACE_SECONDS = 300
+
+# Default ratio of workbook text to SCAN_PROCESSING_MAX_RESULT_BYTES; see
+# ``max_workbook_cell_bytes``. Measured on synthetic Nexpose exports of poorly
+# compressible text: 8-12 x the stored result. Real text compresses better, so the
+# default leaves headroom; it is a backstop against runaway generation, and the result
+# limit itself is still checked on the finished workbook.
+_WORKBOOK_TEXT_PER_RESULT_BYTE = 32
 
 INTERRUPTED_MESSAGE = (
     "Processing of {filename} did not finish, or its results are no longer available. "
@@ -203,6 +234,22 @@ def root_sniff_bytes() -> int:
 def max_result_bytes() -> int:
     """Largest result (generated workbook plus metrics) one upload may produce."""
     return _positive_setting("SCAN_PROCESSING_MAX_RESULT_BYTES", 128 * 1024 * 1024)
+
+
+def max_workbook_cell_bytes() -> int:
+    """Text (characters, plus a fixed allowance per cell) one generated workbook may hold.
+
+    Enforced while the workbook is being written (see ``_bounded_workbook``). Unset (0)
+    derives it from :func:`max_result_bytes`: XLSX is compressed, so a workbook that
+    fits the result limit can hold several times that much text.
+    """
+    derived = _WORKBOOK_TEXT_PER_RESULT_BYTE * max_result_bytes()
+    return _positive_setting("SCAN_PROCESSING_MAX_WORKBOOK_CELL_BYTES", derived)
+
+
+def upload_receive_timeout() -> int:
+    """Seconds the ASGI server may spend receiving the body of one upload request."""
+    return _positive_setting("SCAN_PROCESSING_UPLOAD_RECEIVE_TIMEOUT", 30 * 60)
 
 
 def max_retained_results_per_user() -> int:
@@ -331,12 +378,24 @@ def get_or_create_token(request) -> str:
     return new_token(request)
 
 
-def clear_workspace(request) -> str:
-    """Delete every cached value for the current workspace and start a new one."""
+def clear_workspace(request) -> Tuple[str, str]:
+    """Delete every cached value for the current workspace and start a new one.
+
+    Returns ``(token, status)``, where ``token`` is the workspace the session now uses
+    and ``status`` is what :func:`delete_workspace` reported for the old one:
+
+    * :data:`CLEARED`: everything is confirmed deleted; ``token`` is a new workspace.
+    * :data:`CLEAR_PENDING`: the old workspace was closed (nothing can read it or write
+      to it any more) and ``token`` is a new one, but the deletion of its stored data
+      is not confirmed. Housekeeping deletes what is left.
+    * :data:`CLEAR_FAILED`: the cache did not confirm anything. The session stays on
+      the old workspace, which may be fully intact, so it can be cleared again.
+    """
     old_token = request.session.get(SESSION_TOKEN_KEY)
-    if old_token:
-        delete_all(old_token)
-    return new_token(request)
+    status = delete_workspace(old_token) if old_token else CLEARED
+    if status == CLEAR_FAILED:
+        return old_token, status
+    return new_token(request), status
 
 
 def workspace_exists(token: str) -> bool:
@@ -344,7 +403,11 @@ def workspace_exists(token: str) -> bool:
 
 
 def touch_meta(token: str) -> None:
-    """Extend the workspace TTL so the meta record outlives its slot results."""
+    """Extend the workspace TTL so the meta record outlives its slot results.
+
+    ``begin_job``, ``publish_result``, and ``publish_error`` renew the record inside
+    their own transactions; this is only for callers outside those.
+    """
     cache.touch(_meta_key(token), SCAN_PROCESSING_TTL)
 
 
@@ -430,12 +493,41 @@ def release_upload_stage(keys: Optional[List[str]], request_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Retention ledger (per-account and global quotas on stored results)
+# Retention ledger (generation index, and quotas on stored results)
 # ---------------------------------------------------------------------------
+#
+# One cache key holds an entry per job that has data in the cache: a published result
+# (with its workbook) or a recorded error. The entry is written by the same transaction
+# that writes the data and removed by the same transaction that deletes it, so the
+# ledger is both the quota account and the index deletion works from. Nothing here
+# trusts the slot's pointer to be the only way to find a job's keys.
+#
+# Entry: ``{"u": owner id, "b": bytes, "e": expiry (epoch seconds)}`` plus ``"x": 1``
+# when a workbook was stored with the result, or ``"k": "e"`` for an error (which holds
+# no quota). Entries written by the previous release have neither and are read as
+# results whose workbook is not checked.
+
+_ENTRY_ERROR = "e"
+# Errors one account may have recorded at once, across all of its workspaces. The
+# oldest is dropped (with its key) when another is recorded, which keeps the ledger
+# small no matter how many failing uploads an account sends.
+_MAX_ERROR_ENTRIES_PER_USER = 32
 
 
 def _ledger_entry_id(token: str, slot: str, job_id: str) -> str:
     return f"{token}:{slot}:{job_id}"
+
+
+def _split_entry_id(entry_id: Any) -> Optional[Tuple[str, str, str]]:
+    """Return ``(token, slot, job id)`` for a well-formed ledger entry id."""
+    parts = str(entry_id).split(":")
+    if len(parts) != 3 or not all(parts) or parts[1] not in SLOTS:
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def _is_error_entry(entry: Mapping[str, Any]) -> bool:
+    return entry.get("k") == _ENTRY_ERROR
 
 
 def _live_ledger(raw: Any, now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
@@ -453,7 +545,12 @@ def _live_ledger(raw: Any, now: Optional[float] = None) -> Dict[str, Dict[str, A
         except (TypeError, ValueError):
             continue
         if expires > now:
-            live[str(entry_id)] = {"u": entry.get("u"), "b": max(size, 0), "e": expires}
+            record = {"u": entry.get("u"), "b": max(size, 0), "e": expires}
+            if _is_error_entry(entry):
+                record["k"] = _ENTRY_ERROR
+            if entry.get("x"):
+                record["x"] = 1
+            live[str(entry_id)] = record
     return live
 
 
@@ -461,7 +558,8 @@ def _ledger_update(raw: Any, drop: Callable[[str], bool]) -> Tuple[Dict[str, Dic
     """Return ``(ledger without the entries ``drop`` selects, whether a write is needed)``.
 
     Expired entries alone never force a write; they are dropped the next time
-    something else changes.
+    something else changes. Their data carries the same lifetime and is gone with
+    them; :func:`reconcile_retention` deletes it explicitly in case it is not.
     """
     ledger = _live_ledger(raw)
     kept = {entry_id: entry for entry_id, entry in ledger.items() if not drop(entry_id)}
@@ -473,17 +571,35 @@ def _slot_entry_filter(token: str, slot: str) -> Callable[[str], bool]:
     return lambda entry_id: entry_id.startswith(prefix)
 
 
+def _indexed_generations(raw: Any, token: str, slots) -> List[Tuple[str, str]]:
+    """Return ``(slot, job id)`` for every job the stored ledger names for ``slots``.
+
+    Reads the stored value as it is, expired and malformed entries included: this is
+    for finding keys to delete, where one key too many costs nothing.
+    """
+    found: List[Tuple[str, str]] = []
+    if isinstance(raw, dict):
+        for entry_id in raw:
+            parts = _split_entry_id(entry_id)
+            if parts and parts[0] == token and parts[1] in slots:
+                found.append((parts[1], parts[2]))
+    return found
+
+
 def _ledger_totals(
     ledger: Mapping[str, Mapping[str, Any]], user_id: Any
 ) -> Tuple[int, int, int, int]:
-    """Return ``(user count, user bytes, global count, global bytes)``."""
-    user_count = user_bytes = total_bytes = 0
+    """Return ``(user count, user bytes, global count, global bytes)`` of stored results."""
+    user_count = user_bytes = total_count = total_bytes = 0
     for entry in ledger.values():
+        if _is_error_entry(entry):
+            continue
+        total_count += 1
         total_bytes += entry["b"]
         if entry.get("u") == user_id:
             user_count += 1
             user_bytes += entry["b"]
-    return user_count, user_bytes, len(ledger), total_bytes
+    return user_count, user_bytes, total_count, total_bytes
 
 
 def _quota_exceeded(ledger: Mapping[str, Mapping[str, Any]], user_id: Any, size: int) -> str:
@@ -541,35 +657,164 @@ def retention_refusal(user_id: Any, token: str, slot: str) -> str:
     return _quota_exceeded(ledger, user_id, 1)
 
 
-def reconcile_retention() -> int:
-    """Drop ledger entries whose result is gone (evicted or lost). Returns the count.
+def _reconcile_entry(entry_id: str, entry: Any, now: float) -> bool:
+    """Delete one ledger entry and its data if the job is no longer whole or reachable.
 
-    Publication writes a result and its ledger entry in one transaction, so an entry
-    without a result is never "in flight". Skipped when the cache is unreachable: a
-    quiet ``None`` from a failed read must not be mistaken for a missing result.
+    A job's data is removed, together with its entry, when any of these holds:
+
+    * the entry is malformed or has expired (its keys carry the same lifetime and
+      should be gone already; deleting them again costs nothing);
+    * the workspace record is gone, or the slot's pointer names another job or none:
+      nobody can reach the data any more (an expired or evicted pointer, or a clear
+      whose delete could not be confirmed);
+    * part of it is missing: a result without its workbook, a workbook or error whose
+      result was evicted, an error entry without its error.
+
+    The decision is made inside the transaction, from the guard snapshot, so a quiet
+    ``None`` from an unreachable cache is never read as "missing": the raw read fails
+    and nothing is deleted. Keys believed missing are guards too, which makes the
+    transaction refuse if one of them appears after all.
+    """
+    parts = _split_entry_id(entry_id)
+    if parts is None:
+
+        def drop_malformed(values):
+            raw = values[_LEDGER_KEY]
+            if not isinstance(raw, dict) or entry_id not in raw:
+                return atomic.Abort("gone")
+            kept = {key: value for key, value in _live_ledger(raw).items() if key != entry_id}
+            return atomic.Plan(sets={_LEDGER_KEY: kept})
+
+        return atomic.transact([_LEDGER_KEY], drop_malformed, SCAN_PROCESSING_TTL).applied
+
+    token, slot, job_id = parts
+    meta_key = _meta_key(token)
+    pointer_key = _pointer_key(token, slot)
+    result_key = _result_key(token, slot, job_id)
+    xlsx_key = _xlsx_key(token, slot, job_id)
+    error_key = _error_key(token, slot, job_id)
+    record = entry if isinstance(entry, dict) else {}
+
+    if _is_error_entry(record):
+        required = [error_key]
+    else:
+        required = [result_key] + ([xlsx_key] if record.get("x") else [])
+    # Only keys that look missing become guards: a guard is read in full, and a
+    # present result can be very large.
+    missing = [key for key in required if not cache.has_key(key)]
+
+    def plan(values):
+        raw = values[_LEDGER_KEY]
+        if not isinstance(raw, dict) or entry_id not in raw:
+            return atomic.Abort("gone")
+        reachable = (
+            isinstance(values[meta_key], dict)
+            and _marker_job_id(values[pointer_key]) == job_id
+        )
+        whole = all(values[key] is not None for key in missing)
+        if reachable and whole and entry_id in _live_ledger(raw, now):
+            return atomic.Abort("live")
+        deletes = _job_data_keys(token, slot, job_id)
+        if _marker_job_id(values[pointer_key]) == job_id and not isinstance(values[meta_key], dict):
+            # The workspace is gone; its pointer would only keep naming deleted data.
+            deletes.append(pointer_key)
+        kept = {key: value for key, value in _live_ledger(raw).items() if key != entry_id}
+        return atomic.Plan(sets={_LEDGER_KEY: kept}, deletes=deletes)
+
+    guards = [_LEDGER_KEY, meta_key, pointer_key] + missing
+    return atomic.transact(guards, plan, SCAN_PROCESSING_TTL).applied
+
+
+def reconcile_retention() -> int:
+    """Bring the ledger and the stored job data back in line. Returns entries removed.
+
+    For every ledger entry (see :func:`_reconcile_entry`) the job's remaining data and
+    the entry are deleted together when the job is unreachable, expired, or partly
+    lost. An entry is never dropped while any of its job's keys is left behind, so the
+    account cannot fall below what is actually stored. Skipped when the cache is
+    unreachable.
     """
     if not atomic.healthy():
         return 0
-    ledger = _live_ledger(cache.get(_LEDGER_KEY))
-    orphaned = set()
-    for entry_id in ledger:
-        parts = entry_id.split(":")
-        if len(parts) != 3 or cache.get(_result_key(*parts)) is None:
-            orphaned.add(entry_id)
-    if not orphaned or not atomic.healthy():
+    raw = cache.get(_LEDGER_KEY)
+    if not isinstance(raw, dict) or not raw:
+        return 0
+    now = time.time()
+    removed = 0
+    for entry_id, entry in list(raw.items()):
+        if _reconcile_entry(str(entry_id), entry, now):
+            removed += 1
+    return removed
+
+
+_JOB_KEY_PATTERN = f"{CACHE_PREFIX}:*:job:*"
+
+
+def _parse_job_key(key: str) -> Optional[Tuple[str, str, str]]:
+    """Return ``(token, slot, job id)`` for a result, workbook, or error key."""
+    parts = str(key).split(":")
+    if len(parts) not in (5, 6) or parts[0] != CACHE_PREFIX or parts[3] != "job":
+        return None
+    if len(parts) == 6 and parts[5] not in ("xlsx", "error"):
+        return None
+    if parts[2] not in SLOTS or not parts[1] or not parts[4]:
+        return None
+    return parts[1], parts[2], parts[4]
+
+
+def sweep_unindexed_job_data() -> int:
+    """Delete job data the ledger does not account for. Returns the keys removed.
+
+    The reverse of :func:`reconcile_retention`: that one walks the ledger, this one
+    walks the cache. Results, workbooks, and errors are only ever written together
+    with a ledger entry, so a key without one is unaccounted (the ledger key was
+    evicted or lost, or the data was stored by a release that kept no entries for it)
+    and is deleted rather than left outside the quotas. The keys are listed *before*
+    the ledger is read, so data published in between is never mistaken for an orphan,
+    and the delete is a transaction on the ledger that re-checks every job against
+    the snapshot it deletes under.
+
+    Does nothing when the cache is unreachable or cannot list its keys.
+    """
+    if not atomic.healthy():
+        return 0
+    keys = atomic.list_keys(_JOB_KEY_PATTERN)
+    if not keys:
+        return 0
+    candidates: Dict[str, List[str]] = {}
+    for key in keys:
+        parts = _parse_job_key(key)
+        if parts is not None:
+            candidates.setdefault(_ledger_entry_id(*parts), []).append(key)
+    if not candidates or not atomic.healthy():
         return 0
 
+    chosen: List[str] = []
+
     def plan(values):
-        kept, changed = _ledger_update(values[_LEDGER_KEY], lambda entry_id: entry_id in orphaned)
-        return atomic.Plan(sets={_LEDGER_KEY: kept}) if changed else atomic.Abort("unchanged")
+        raw = values[_LEDGER_KEY]
+        indexed = {str(entry_id) for entry_id in raw} if isinstance(raw, dict) else set()
+        chosen.clear()
+        for entry_id, job_keys in candidates.items():
+            if entry_id not in indexed:
+                chosen.extend(job_keys)
+        return atomic.Plan(deletes=list(chosen)) if chosen else atomic.Abort("unchanged")
 
     outcome = atomic.transact([_LEDGER_KEY], plan, SCAN_PROCESSING_TTL)
-    return len(orphaned) if outcome.applied else 0
+    return len(chosen) if outcome.applied else 0
 
 
 # ---------------------------------------------------------------------------
 # Slot lock, job generations, and results
 # ---------------------------------------------------------------------------
+#
+# Lifetime. A job's result, workbook (or its error), the slot's pointer, and the
+# workspace record are written by one transaction with one TTL, so they expire
+# together: the data can never be kept longer than SCAN_PROCESSING_TTL after it was
+# stored, and the pointer that makes it reachable (and deletable) never expires before
+# it. A pointer that disappears anyway (eviction) leaves data that the ledger still
+# names; every delete below works from the ledger as well as the pointer, and
+# housekeeping removes what nobody can reach.
 
 
 def new_job_id() -> str:
@@ -590,6 +835,31 @@ def _job_data_keys(token: str, slot: str, job_id: Optional[str]) -> List[str]:
         _xlsx_key(token, slot, job_id),
         _error_key(token, slot, job_id),
     ]
+
+
+def _purge_generations(
+    token: str, slots, values: Mapping[str, Any], *, keep: Tuple[str, str] = ("", "")
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Plan the removal of every job ``slots`` hold: ``(keys to delete, ledger write)``.
+
+    For use inside a transaction that guards the ledger and each slot's pointer. The
+    jobs are taken from the pointer *and* from the ledger, so data whose pointer has
+    expired or been evicted is found and deleted too, and a ledger entry is dropped
+    only together with the keys it stands for. ``keep`` names one ``(slot, job id)``
+    to leave alone.
+    """
+    generations = set(_indexed_generations(values[_LEDGER_KEY], token, slots))
+    for slot in slots:
+        current = _marker_job_id(values[_pointer_key(token, slot)])
+        if current:
+            generations.add((slot, current))
+    generations.discard(keep)
+    deletes: List[str] = []
+    for slot, job_id in sorted(generations):
+        deletes.extend(_job_data_keys(token, slot, job_id))
+    dropped = {_ledger_entry_id(token, slot, job_id) for slot, job_id in generations}
+    kept, changed = _ledger_update(values[_LEDGER_KEY], lambda entry_id: entry_id in dropped)
+    return deletes, ({_LEDGER_KEY: kept} if changed else {})
 
 
 def acquire_slot(token: str, slot: str, job_id: str, *, filename: str) -> bool:
@@ -639,7 +909,9 @@ def _delete_job_data(token: str, slot: str, job_id: Optional[str]) -> None:
 
     if not atomic.transact([_LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied:
         # Cache trouble. The keys are job-specific, so a plain delete cannot hurt
-        # another job; the ledger entry (if any) is reconciled or expires.
+        # another job. The ledger entry is deliberately left: if the delete did not
+        # happen either, the data is still accounted for, and housekeeping removes
+        # whatever is left of the job together with the entry.
         cache.delete_many(data_keys)
 
 
@@ -648,26 +920,24 @@ def begin_job(token: str, slot: str, job_id: str, *, filename: str) -> bool:
 
     One transaction: it verifies that ``job_id`` *still* owns the slot lock (not merely
     that it acquired it earlier) and that the workspace still exists, swaps the
-    pointer, and deletes the previous generation's data and ledger entry. Returns
+    pointer, and deletes the data and ledger entry of every earlier generation of the
+    slot, whether the old pointer still names it or only the ledger does. Returns
     ``False`` and releases the lock (if still owned) when any of that does not hold;
-    the pointer is then untouched.
+    the pointer and the earlier data are then untouched.
     """
     lock_key = _lock_key(token, slot)
     meta_key = _meta_key(token)
     pointer_key = _pointer_key(token, slot)
-    slot_entries = _slot_entry_filter(token, slot)
 
     def plan(values):
         if _marker_job_id(values[lock_key]) != job_id:
             return atomic.Abort("lock_lost")
         if not isinstance(values[meta_key], dict):
             return atomic.Abort("cleared")
-        previous = _marker_job_id(values[pointer_key])
-        sets: Dict[str, Any] = {pointer_key: {"job_id": job_id, "filename": filename}}
-        kept, changed = _ledger_update(values[_LEDGER_KEY], slot_entries)
-        if changed:
-            sets[_LEDGER_KEY] = kept
-        deletes = _job_data_keys(token, slot, previous) if previous != job_id else []
+        deletes, sets = _purge_generations(token, [slot], values, keep=(slot, job_id))
+        sets[pointer_key] = {"job_id": job_id, "filename": filename}
+        # The workspace record must outlive everything it owns.
+        sets[meta_key] = values[meta_key]
         return atomic.Plan(sets=sets, deletes=deletes)
 
     outcome = atomic.transact(
@@ -676,7 +946,6 @@ def begin_job(token: str, slot: str, job_id: str, *, filename: str) -> bool:
     if not outcome.applied:
         release_slot(token, slot, job_id)
         return False
-    touch_meta(token)
     return True
 
 
@@ -760,20 +1029,59 @@ def _current_generation_plan(token: str, slot: str, job_id: str):
     return [meta_key, pointer_key], check
 
 
+def _renew_reachability(token: str, slot: str, values: Mapping[str, Any]) -> Dict[str, Any]:
+    """Sets that give the slot's pointer and the workspace record the data's lifetime.
+
+    Returned for the *end* of a plan's sets: on the non-atomic test backend the keys
+    written last expire last, so the data is never left behind by its pointer.
+    """
+    pointer_key = _pointer_key(token, slot)
+    meta_key = _meta_key(token)
+    return {pointer_key: values[pointer_key], meta_key: values[meta_key]}
+
+
 def publish_error(token: str, slot: str, job_id: str, message: str) -> bool:
     """Record ``job_id``'s failure. A stale job's error is discarded (returns ``False``).
 
-    The error is written only in a transaction that verifies the job is still current.
+    One transaction, which verifies the job is still current, writes the error and its
+    ledger entry, removes any result the job may have left (a publish whose outcome
+    was uncertain), and renews the pointer and the workspace record so the error
+    cannot outlive the means of finding and deleting it.
     """
     guard_keys, check = _current_generation_plan(token, slot, job_id)
     error_key = _error_key(token, slot, job_id)
+    entry_id = _ledger_entry_id(token, slot, job_id)
 
     def plan(values):
-        if check(values) is None:
+        meta = check(values)
+        if meta is None:
             return atomic.Abort(PUBLISH_STALE)
-        return atomic.Plan(sets={error_key: {"message": message}})
+        owner_id = meta.get("owner_id")
+        deletes, _sets = _purge_generations(token, [slot], values, keep=(slot, job_id))
+        deletes.extend([_result_key(token, slot, job_id), _xlsx_key(token, slot, job_id)])
+        ledger, _changed = _ledger_update(values[_LEDGER_KEY], _slot_entry_filter(token, slot))
+        recorded = sorted(
+            (entry["e"], candidate)
+            for candidate, entry in ledger.items()
+            if _is_error_entry(entry) and entry.get("u") == owner_id
+        )
+        while len(recorded) >= _MAX_ERROR_ENTRIES_PER_USER:
+            _expires, oldest = recorded.pop(0)
+            parts = _split_entry_id(oldest)
+            if parts is not None:
+                deletes.extend(_job_data_keys(*parts))
+            del ledger[oldest]
+        ledger[entry_id] = {
+            "u": owner_id,
+            "b": 0,
+            "e": time.time() + SCAN_PROCESSING_TTL,
+            "k": _ENTRY_ERROR,
+        }
+        sets: Dict[str, Any] = {_LEDGER_KEY: ledger, error_key: {"message": message}}
+        sets.update(_renew_reachability(token, slot, values))
+        return atomic.Plan(sets=sets, deletes=deletes)
 
-    return atomic.transact(guard_keys, plan, SCAN_PROCESSING_TTL).applied
+    return atomic.transact(guard_keys + [_LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied
 
 
 def get_errors(token: str) -> Dict[str, str]:
@@ -842,6 +1150,9 @@ def publish_result(
     afterwards deletes the data and the ledger entry in its own transaction. There is
     no moment at which a result exists without its workbook or outside the quota, and
     nothing for an interrupted worker to leave behind.
+
+    The same transaction rewrites the slot's pointer and the workspace record, so all
+    of them share one expiry: SCAN_PROCESSING_TTL from this publication, never later.
     """
     size = result_size(payload, xlsx_bytes)
     if size > max_result_bytes():
@@ -862,16 +1173,24 @@ def publish_result(
         exceeded = _quota_exceeded(ledger, owner_id, size)
         if exceeded:
             return atomic.Abort(PUBLISH_QUOTA_USER if exceeded == "user" else PUBLISH_QUOTA_GLOBAL)
-        ledger[entry_id] = {"u": owner_id, "b": size, "e": time.time() + SCAN_PROCESSING_TTL}
+        # Any other generation the ledger still names for this slot goes with its data.
+        deletes, _sets = _purge_generations(token, [slot], values, keep=(slot, job_id))
+        deletes.append(_error_key(token, slot, job_id))
+        entry = {"u": owner_id, "b": size, "e": time.time() + SCAN_PROCESSING_TTL}
+        if xlsx_bytes:
+            entry["x"] = 1
+        ledger[entry_id] = entry
         # On Redis these are one atomic script. The order only matters for the
         # non-atomic test backend: the ledger first, so an interrupted write is
         # over-counted (and reconciled) rather than stored outside the quota, then the
-        # workbook, so a readable result always has its workbook.
+        # workbook, so a readable result always has its workbook, and the pointer and
+        # workspace record last, so they expire last.
         sets: Dict[str, Any] = {_LEDGER_KEY: ledger}
         if xlsx_bytes:
             sets[xlsx_key] = bytes(xlsx_bytes)
         sets[result_key] = dict(payload)
-        return atomic.Plan(sets=sets, deletes=[_error_key(token, slot, job_id)])
+        sets.update(_renew_reachability(token, slot, values))
+        return atomic.Plan(sets=sets, deletes=deletes)
 
     keys = guard_keys + [_LEDGER_KEY]
     outcome = atomic.transact(keys, plan, SCAN_PROCESSING_TTL)
@@ -882,7 +1201,6 @@ def publish_result(
     if outcome.applied:
         stored = cache.has_key(result_key) and (not xlsx_bytes or cache.has_key(xlsx_key))
         if stored:
-            touch_meta(token)
             return PUBLISHED
         if not job_is_current(token, slot, job_id):
             # Cleared or replaced right after the write; that transaction deleted it.
@@ -920,129 +1238,384 @@ def read_xlsx(token: str, slot: str) -> Optional[bytes]:
     return read_slot(token, slot)[1]
 
 
-def delete_result(token: str, slot: str) -> None:
-    """Drop the slot's pointer, lock, current job data, and ledger entries, together.
+def delete_result(token: str, slot: str) -> bool:
+    """Drop the slot's pointer, lock, every job's data, and their ledger entries, together.
 
     One transaction, so a still-running job for this slot is stale from the same
-    instant its data disappears, and nothing it does afterwards can be stored.
+    instant its data disappears, and nothing it does afterwards can be stored. The
+    jobs come from the pointer and from the ledger, so data whose pointer is already
+    gone is deleted as well.
+
+    Returns whether the delete is confirmed. On ``False`` (the cache did not complete
+    the transaction) nothing may be assumed deleted; nothing is deleted piecemeal
+    either, so whatever survives is still accounted for and still reachable.
     """
     pointer_key = _pointer_key(token, slot)
     lock_key = _lock_key(token, slot)
-    slot_entries = _slot_entry_filter(token, slot)
 
     def plan(values):
-        deletes = [pointer_key, lock_key]
-        deletes.extend(_job_data_keys(token, slot, _marker_job_id(values[pointer_key])))
-        kept, changed = _ledger_update(values[_LEDGER_KEY], slot_entries)
-        return atomic.Plan(sets={_LEDGER_KEY: kept} if changed else {}, deletes=deletes)
+        deletes, sets = _purge_generations(token, [slot], values)
+        return atomic.Plan(sets=sets, deletes=[pointer_key, lock_key] + deletes)
 
-    if not atomic.transact([pointer_key, _LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied:
-        # Cache trouble: still try the plain deletes, pointer first (it is what makes
-        # a running job stale). Whatever survives expires by TTL.
-        job_id = _current_job_id(token, slot)
-        cache.delete(pointer_key)
-        cache.delete(lock_key)
-        cache.delete_many(_job_data_keys(token, slot, job_id))
+    return atomic.transact([pointer_key, _LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied
 
 
-def remove_result(token: str, slot: str) -> bool:
-    """Remove a slot's result unless an upload is being processed (returns ``False``).
+REMOVED = "removed"
+REMOVE_BUSY = "busy"
+REMOVE_FAILED = "failed"
 
-    Takes the slot lock itself, then deletes the pointer, the data, the ledger entry,
-    and its own lock in one transaction that verifies it still holds that lock, so it
-    cannot interleave with an upload being admitted for the same slot.
+
+def remove_slot(token: str, slot: str) -> str:
+    """Remove a slot's result. Returns :data:`REMOVED`, :data:`REMOVE_BUSY`, or :data:`REMOVE_FAILED`.
+
+    Takes the slot lock itself, then deletes the pointer, the data, the ledger
+    entries, and its own lock in one transaction that verifies it still holds that
+    lock, so it cannot interleave with an upload being admitted for the same slot.
+
+    :data:`REMOVE_BUSY` means an upload is being processed and nothing was touched.
+    :data:`REMOVE_FAILED` means the cache did not confirm the delete: the result may
+    or may not still be there, and the caller must not report it as removed.
     """
     owner = new_job_id()
     lock_key = _lock_key(token, slot)
     pointer_key = _pointer_key(token, slot)
-    slot_entries = _slot_entry_filter(token, slot)
     if not atomic.add(lock_key, {"kind": "remove", "job_id": owner}, _REMOVE_LOCK_TTL):
-        return False
+        # ``add`` also fails when the cache is down; that is not "busy".
+        return REMOVE_BUSY if atomic.healthy() else REMOVE_FAILED
 
     def plan(values):
         if _marker_job_id(values[lock_key]) != owner:
             return atomic.Abort("lock_lost")
-        deletes = [pointer_key, lock_key]
-        deletes.extend(_job_data_keys(token, slot, _marker_job_id(values[pointer_key])))
-        kept, changed = _ledger_update(values[_LEDGER_KEY], slot_entries)
-        return atomic.Plan(sets={_LEDGER_KEY: kept} if changed else {}, deletes=deletes)
+        deletes, sets = _purge_generations(token, [slot], values)
+        return atomic.Plan(sets=sets, deletes=[pointer_key, lock_key] + deletes)
 
     outcome = atomic.transact([lock_key, pointer_key, _LEDGER_KEY], plan, SCAN_PROCESSING_TTL)
-    if not outcome.applied:
-        release_slot(token, slot, owner)
-        return False
-    return True
+    if outcome.applied:
+        return REMOVED
+    release_slot(token, slot, owner)
+    return REMOVE_FAILED if outcome.failed else REMOVE_BUSY
 
 
-def delete_all(token: str) -> None:
-    # Meta first: it invalidates the workspace for every job still running (their
-    # transactions are guarded on it).
-    cache.delete(_meta_key(token))
-    for slot in SLOTS:
-        delete_result(token, slot)
+def remove_result(token: str, slot: str) -> bool:
+    """Whether :func:`remove_slot` removed the slot's result."""
+    return remove_slot(token, slot) == REMOVED
+
+
+def _invalidate_workspace(token: str) -> bool:
+    """Delete only the workspace record. Returns whether that is confirmed."""
+    meta_key = _meta_key(token)
+    return atomic.transact(
+        [meta_key], lambda values: atomic.Plan(deletes=[meta_key]), SCAN_PROCESSING_TTL
+    ).applied
+
+
+CLEARED = "cleared"
+CLEAR_PENDING = "pending"
+CLEAR_FAILED = "failed"
+
+
+def delete_workspace(token: str) -> str:
+    """Delete a workspace: its record, pointers, locks, every job's data, ledger entries.
+
+    One transaction. Deleting the workspace record in it is what makes every job
+    still running for the workspace stale (their writes are guarded on it). The jobs
+    are taken from the ledger as well as from the pointers.
+
+    Returns :data:`CLEARED` only when that transaction is confirmed. Otherwise the
+    workspace record alone is deleted in a second, smaller transaction: that still
+    closes the workspace and stops every running job, and it is what makes
+    :func:`reconcile_retention` delete the rest on its next run (the data left until
+    then is still in the ledger, and no longer reachable). :data:`CLEAR_PENDING` says
+    that this worked; :data:`CLEAR_FAILED` says that not even that is confirmed, so
+    the workspace may be untouched. Neither is ever reported as cleared.
+    """
+    meta_key = _meta_key(token)
+    pointer_keys = [_pointer_key(token, slot) for slot in SLOTS]
+    lock_keys = [_lock_key(token, slot) for slot in SLOTS]
+
+    def plan(values):
+        deletes, sets = _purge_generations(token, SLOTS, values)
+        return atomic.Plan(sets=sets, deletes=[meta_key] + pointer_keys + lock_keys + deletes)
+
+    if atomic.transact([meta_key] + pointer_keys + [_LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied:
+        return CLEARED
+    logger.warning(
+        "A Scan Processing workspace could not be confirmed cleared; housekeeping will retry"
+    )
+    return CLEAR_PENDING if _invalidate_workspace(token) else CLEAR_FAILED
+
+
+def delete_all(token: str) -> bool:
+    """Whether :func:`delete_workspace` confirmed the workspace cleared."""
+    return delete_workspace(token) == CLEARED
 
 
 # ---------------------------------------------------------------------------
 # Temporary upload files (shared media volume, worker-side cleanup)
 # ---------------------------------------------------------------------------
+#
+# Parked-byte accounting. ``SCAN_PROCESSING_MAX_PARKED_BYTES`` caps the uploads parked
+# for workers. Listing the directory and then saving a file are two steps, so the cap
+# is enforced by a *reservation* taken before the write, in one transaction on a single
+# cache key (``_PARKED_KEY``: one entry per job with its bytes, path, time, and expiry):
+#
+#   usage = bytes of every live reservation
+#         + size of every stored file that no live reservation names
+#
+# A file is therefore counted from the moment its job reserves it (before a byte is
+# written) until it is confirmed deleted: while its reservation lives it is counted
+# through the reservation, and if the reservation expires or is lost first (dead
+# worker, evicted key) it is counted through the storage listing, which is also how
+# files parked by an earlier release are counted. A reservation is released only by
+# its own job, only after its file is confirmed gone; one that cannot be released is
+# left to expire and to :func:`reconcile_parked_storage`.
+#
+# The storage is assumed to be the shared media volume (``FileSystemStorage``), which
+# can list the directory and report file sizes. If either fails, nothing is admitted.
 
 
 class ParkedStorageFull(RuntimeError):
     """The parked-upload directory is at ``SCAN_PROCESSING_MAX_PARKED_BYTES``."""
 
 
+class ParkedStorageUnavailable(ParkedStorageFull):
+    """Parked-upload usage cannot be established (storage or cache), so nothing is stored."""
+
+
+_PARKED_KEY = f"{CACHE_PREFIX}:parked"
+
+
 def _upload_marker_key(storage_path: str) -> str:
     return f"{CACHE_PREFIX}:upload:{os.path.basename(str(storage_path))}"
 
 
-def parked_upload_bytes() -> int:
-    """Total size of the files currently parked for workers."""
-    try:
-        _directories, files = default_storage.listdir(TEMP_UPLOAD_DIR)
-    except (FileNotFoundError, NotADirectoryError, OSError):
-        return 0
-    total = 0
-    for name in files:
-        try:
-            total += default_storage.size(f"{TEMP_UPLOAD_DIR}/{name}")
-        except (OSError, NotImplementedError):
+def _parked_write_grace() -> int:
+    """Seconds after which a reservation whose file never appeared is abandoned."""
+    return max(upload_stage_timeout(), 2 * 60)
+
+
+def _live_reservations(raw: Any, now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    """Return the well-formed, unexpired parked-byte reservations, keyed by job id."""
+    now = time.time() if now is None else now
+    live: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw, dict):
+        return live
+    for job_id, entry in raw.items():
+        if not isinstance(entry, dict):
             continue
-    return total
+        try:
+            size = int(entry.get("b", 0))
+            expires = float(entry.get("e", 0))
+            taken = float(entry.get("t", 0))
+        except (TypeError, ValueError):
+            continue
+        if expires > now:
+            live[str(job_id)] = {
+                "b": max(size, 0),
+                "e": expires,
+                "t": taken,
+                "p": str(entry.get("p") or ""),
+            }
+    return live
+
+
+def _list_parked_files() -> Dict[str, int]:
+    """Return ``{storage path: size}`` of the parked uploads.
+
+    Raises :class:`ParkedStorageUnavailable` when the directory cannot be listed or a
+    file's size cannot be read: an unknown size is not treated as zero.
+    """
+    try:
+        _directories, names = default_storage.listdir(TEMP_UPLOAD_DIR)
+    except FileNotFoundError:
+        return {}  # nothing has been parked yet
+    except (OSError, NotImplementedError) as exc:
+        raise ParkedStorageUnavailable("Scan Processing upload storage cannot be listed") from exc
+    files: Dict[str, int] = {}
+    for name in names:
+        path = f"{TEMP_UPLOAD_DIR}/{name}"
+        try:
+            files[path] = int(default_storage.size(path))
+        except FileNotFoundError:
+            continue  # deleted since the listing
+        except (OSError, NotImplementedError, TypeError, ValueError) as exc:
+            raise ParkedStorageUnavailable(
+                "Scan Processing upload storage cannot report file sizes"
+            ) from exc
+    return files
+
+
+def _parked_usage(reservations: Mapping[str, Mapping[str, Any]], files: Mapping[str, int]) -> int:
+    reserved_paths = {entry["p"] for entry in reservations.values() if entry.get("p")}
+    unreserved = sum(size for path, size in files.items() if path not in reserved_paths)
+    return sum(entry["b"] for entry in reservations.values()) + unreserved
+
+
+def parked_upload_bytes() -> int:
+    """Bytes counted against the parked-upload cap: reservations plus unreserved files.
+
+    Raises :class:`ParkedStorageUnavailable` if the storage cannot be measured.
+    """
+    return _parked_usage(_live_reservations(cache.get(_PARKED_KEY)), _list_parked_files())
+
+
+def reserve_parked_bytes(job_id: str, size: int, storage_path: str) -> None:
+    """Reserve ``size`` parked bytes for ``job_id``'s file at ``storage_path``.
+
+    Atomic across processes: of several uploads reserving at once, only those that fit
+    under :func:`max_parked_bytes` together succeed. Raises :class:`ParkedStorageFull`
+    when it does not fit and :class:`ParkedStorageUnavailable` when the storage or the
+    cache could not answer; nothing is reserved in either case.
+    """
+    if not job_id or size < 0:
+        raise ParkedStorageUnavailable("A parked upload needs a job and a size")
+    files = _list_parked_files()
+    cap = max_parked_bytes()
+    lifetime = job_lock_ttl()
+
+    def plan(values):
+        now = time.time()
+        live = _live_reservations(values[_PARKED_KEY], now)
+        if job_id in live:
+            return atomic.Abort("duplicate")
+        if _parked_usage(live, files) + size > cap:
+            return atomic.Abort("full")
+        live[job_id] = {"b": size, "e": now + lifetime, "t": now, "p": storage_path}
+        return atomic.Plan(sets={_PARKED_KEY: live})
+
+    outcome = atomic.transact([_PARKED_KEY], plan, lifetime + _LOCK_GRACE_SECONDS)
+    if outcome.applied:
+        return
+    if outcome.failed:
+        # The reservation may or may not exist. It names no stored file, so
+        # reconcile_parked_storage() drops it after the write grace period.
+        raise ParkedStorageUnavailable("Scan Processing upload storage could not be reserved")
+    raise ParkedStorageFull("Scan Processing upload storage is full")
+
+
+def _release_parked_bytes(job_id: str = "", storage_path: str = "") -> bool:
+    """Drop the reservation matching ``job_id`` and/or ``storage_path`` (all given must match)."""
+    if not job_id and not storage_path:
+        return False
+
+    def plan(values):
+        live = _live_reservations(values[_PARKED_KEY])
+        kept = {
+            owner: entry
+            for owner, entry in live.items()
+            if (job_id and owner != job_id) or (storage_path and entry["p"] != storage_path)
+        }
+        if len(kept) == len(live):
+            return atomic.Abort("absent")
+        return atomic.Plan(sets={_PARKED_KEY: kept})
+
+    return atomic.transact([_PARKED_KEY], plan, job_lock_ttl() + _LOCK_GRACE_SECONDS).applied
+
+
+def _rebind_parked_path(job_id: str, storage_path: str) -> bool:
+    """Point ``job_id``'s reservation at the path the storage actually used."""
+
+    def plan(values):
+        live = _live_reservations(values[_PARKED_KEY])
+        if job_id not in live:
+            return atomic.Abort("absent")
+        live[job_id]["p"] = storage_path
+        return atomic.Plan(sets={_PARKED_KEY: live})
+
+    return atomic.transact([_PARKED_KEY], plan, job_lock_ttl() + _LOCK_GRACE_SECONDS).applied
+
+
+def _remove_parked_file(storage_path: str) -> bool:
+    """Delete a parked file. ``True`` only when the storage confirms it is gone."""
+    try:
+        default_storage.delete(storage_path)
+        return not default_storage.exists(storage_path)
+    except (OSError, NotImplementedError):
+        logger.warning("Could not delete Scan Processing upload %s", storage_path, exc_info=True)
+        return False
 
 
 def save_temp_upload(upload, *, job_id: str = "") -> str:
     """Move an uploaded file to the shared media volume and return its storage path.
 
-    Refuses with :class:`ParkedStorageFull` when the directory would grow past
-    :func:`max_parked_bytes` even after reclaiming stale files. A marker naming the
-    file is written to the cache first and lives as long as the job's lock could; the
-    housekeeping never deletes a file whose marker is still there.
-    """
-    size = int(getattr(upload, "size", 0) or 0)
-    if parked_upload_bytes() + size > max_parked_bytes():
-        cleanup_stale_uploads()
-        if parked_upload_bytes() + size > max_parked_bytes():
-            raise ParkedStorageFull("Scan Processing upload storage is full")
+    The file's bytes are reserved against :func:`max_parked_bytes` first (see
+    :func:`reserve_parked_bytes`); :class:`ParkedStorageFull` is raised when they do
+    not fit even after reclaiming what dead jobs left behind, and
+    :class:`ParkedStorageUnavailable` when usage cannot be established. A marker
+    naming the file is written to the cache as well and lives as long as the job's
+    lock could; the housekeeping never deletes a file whose marker or reservation is
+    still there.
 
+    If the write fails, is cut short, or is cancelled, the partial file is deleted and
+    the reservation released, in that order. If the partial file cannot be deleted
+    the reservation is kept: the bytes are still on disk and still count.
+    """
+    try:
+        size = int(upload.size)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ParkedStorageUnavailable("The size of the upload is not known") from exc
+    owner = job_id or new_job_id()
     requested = f"{TEMP_UPLOAD_DIR}/{uuid.uuid4().hex}.xml"
+    try:
+        try:
+            reserve_parked_bytes(owner, size, requested)
+        except ParkedStorageUnavailable:
+            raise
+        except ParkedStorageFull:
+            cleanup_stale_uploads()
+            reconcile_parked_storage()
+            reserve_parked_bytes(owner, size, requested)
+    except ParkedStorageUnavailable:
+        # An unconfirmed reservation may exist; it stands for no file.
+        _release_parked_bytes(job_id=owner)
+        raise
+
     marker = {"job_id": job_id, "parked": timezone.now().isoformat()}
-    cache.set(_upload_marker_key(requested), marker, job_lock_ttl())
-    saved = default_storage.save(requested, upload)
-    if saved != requested:
-        cache.set(_upload_marker_key(saved), marker, job_lock_ttl())
-        cache.delete(_upload_marker_key(requested))
+    saved = requested
+    try:
+        cache.set(_upload_marker_key(requested), marker, job_lock_ttl())
+        saved = default_storage.save(requested, upload)
+        if saved != requested:
+            cache.set(_upload_marker_key(saved), marker, job_lock_ttl())
+            cache.delete(_upload_marker_key(requested))
+            if not _rebind_parked_path(owner, saved):
+                raise ParkedStorageUnavailable("The parked upload could not be accounted for")
+        if int(default_storage.size(saved)) > size:
+            raise ParkedStorageUnavailable("The parked upload is larger than its reservation")
+    except BaseException:
+        # Failed, partial, or cancelled write. BaseException: a cancelled request
+        # must not leave unaccounted bytes behind either.
+        removed = all([_remove_parked_file(path) for path in {requested, saved}])
+        if removed:
+            cache.delete_many([_upload_marker_key(requested), _upload_marker_key(saved)])
+            _release_parked_bytes(job_id=owner)
+        raise
     return saved
 
 
-def delete_temp_upload(storage_path: Optional[str]) -> None:
+def delete_temp_upload(storage_path: Optional[str], *, job_id: str = "") -> bool:
+    """Delete a parked upload, then its marker and its parked-byte reservation.
+
+    Returns whether the file is confirmed gone. The reservation is released only
+    then; if the storage fails, the file's bytes stay reserved (and, once the
+    reservation expires, counted from the storage listing) until housekeeping manages
+    to delete the file. With ``job_id``, a file reserved by a *different* job is left
+    alone, so a stale worker cannot delete or un-count a newer job's upload.
+    """
     if not storage_path:
-        return
-    try:
-        default_storage.delete(storage_path)
-    except OSError:  # pragma: no cover - defensive, nothing useful to do
-        logger.warning("Could not delete Scan Processing upload %s", storage_path, exc_info=True)
-        return
+        return True
+    if job_id:
+        for owner, entry in _live_reservations(cache.get(_PARKED_KEY)).items():
+            if entry["p"] == storage_path and owner != job_id:
+                logger.warning(
+                    "Refused to delete Scan Processing upload %s: reserved by another job", storage_path
+                )
+                return False
+    if not _remove_parked_file(storage_path):
+        return False
     cache.delete(_upload_marker_key(storage_path))
+    _release_parked_bytes(job_id=job_id, storage_path=storage_path)
+    return True
 
 
 def stale_upload_max_age() -> datetime.timedelta:
@@ -1061,9 +1634,10 @@ def cleanup_stale_uploads(max_age: Optional[datetime.timedelta] = None) -> int:
 
     A worker that crashed or was killed at its time limit never deletes its file. A
     file is removed only when it is older than ``max_age`` (default
-    :func:`stale_upload_max_age`) *and* its cache marker is gone; either condition
-    alone keeps it. With the cache unreachable the marker reads as absent, which
-    leaves the age rule, and that rule alone already outlasts every live job.
+    :func:`stale_upload_max_age`) *and* its cache marker is gone *and* no live
+    parked-byte reservation names it; any one of those keeps it. With the cache
+    unreachable the marker and the reservation read as absent, which leaves the age
+    rule, and that rule alone already outlasts every live job.
     """
     if max_age is None:
         max_age = stale_upload_max_age()
@@ -1072,6 +1646,7 @@ def cleanup_stale_uploads(max_age: Optional[datetime.timedelta] = None) -> int:
     except (FileNotFoundError, NotADirectoryError, OSError):
         return 0
     cutoff = timezone.now() - max_age
+    reserved = {entry["p"] for entry in _live_reservations(cache.get(_PARKED_KEY)).values()}
     removed = 0
     for name in files:
         path = f"{TEMP_UPLOAD_DIR}/{name}"
@@ -1083,11 +1658,62 @@ def cleanup_stale_uploads(max_age: Optional[datetime.timedelta] = None) -> int:
             modified = timezone.make_aware(modified)
         if modified >= cutoff:
             continue
-        if cache.get(_upload_marker_key(path)) is not None:
+        if path in reserved or cache.get(_upload_marker_key(path)) is not None:
             continue
-        delete_temp_upload(path)
-        removed += 1
+        if delete_temp_upload(path):
+            removed += 1
     return removed
+
+
+def reconcile_parked_storage() -> int:
+    """Drop parked-byte reservations that no longer stand for anything. Returns the count.
+
+    Two kinds: reservations past their expiry (their files, if any, are counted from
+    the storage listing from then on and deleted by :func:`cleanup_stale_uploads` once
+    old enough), and reservations whose file does not exist although the write should
+    long have started (the request died between reserving and writing, or the file
+    was deleted but the release was lost). A reservation whose file exists is never
+    dropped here, and neither is a young one: both may belong to a live job.
+
+    Does nothing when the cache or the storage cannot be read.
+    """
+    if not atomic.healthy():
+        return 0
+    raw = cache.get(_PARKED_KEY)
+    if not isinstance(raw, dict) or not raw:
+        return 0
+    try:
+        files = _list_parked_files()
+    except ParkedStorageUnavailable:
+        return 0
+    now = time.time()
+    grace = _parked_write_grace()
+    observed = _live_reservations(raw, now)
+    abandoned = {
+        owner: entry
+        for owner, entry in observed.items()
+        if entry["p"] not in files and now - entry["t"] > grace
+    }
+    if not abandoned and len(observed) == len(raw):
+        return 0
+
+    state = {"released": 0}
+
+    def plan(values):
+        stored = values[_PARKED_KEY]
+        live = _live_reservations(stored)
+        total = len(stored) if isinstance(stored, dict) else 0
+        for owner, entry in abandoned.items():
+            # Only the reservation that was examined: same job, same file, same time.
+            if live.get(owner) == entry:
+                del live[owner]
+        state["released"] = total - len(live)
+        if not state["released"]:
+            return atomic.Abort("unchanged")
+        return atomic.Plan(sets={_PARKED_KEY: live})
+
+    outcome = atomic.transact([_PARKED_KEY], plan, job_lock_ttl() + _LOCK_GRACE_SECONDS)
+    return state["released"] if outcome.applied else 0
 
 
 # What data_parsers.py puts in the system temp directory while rendering a workbook:
@@ -1139,13 +1765,131 @@ def run_housekeeping() -> Dict[str, int]:
     """Reclaim what dead jobs left behind. Safe to run at any time, from any process.
 
     Called by the scheduled ``scan_processing_housekeeping`` task and management
-    command; it does not depend on anyone uploading again.
+    command; it does not depend on anyone uploading again. Besides the files, this is
+    where parked-byte reservations are reconciled with the storage, and the retention
+    ledger with the cache, in both directions: entries whose job is unreachable or
+    incomplete are removed with the job's remaining data, and data no entry accounts
+    for is deleted. A clear or remove that could not be confirmed is finished here.
     """
     return {
         "uploads_removed": cleanup_stale_uploads(),
+        "parked_reservations_released": reconcile_parked_storage(),
         "temp_workbooks_removed": cleanup_stale_temp_workbooks(),
         "ledger_entries_removed": reconcile_retention(),
+        "unindexed_keys_removed": sweep_unindexed_job_data(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Worker resource bounds
+# ---------------------------------------------------------------------------
+
+
+def job_memory_limit_bytes() -> int:
+    """Configured address-space allowance for one job, or 0 when the limit is off."""
+    try:
+        value = int(getattr(settings, "SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(value, 0)
+
+
+def _address_space_bytes() -> Optional[int]:
+    """Size of this process's address space (Linux ``/proc``), or ``None`` if unknown."""
+    try:
+        with open("/proc/self/statm", "rb") as handle:
+            pages = int(handle.read().split()[0])
+        return pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def in_dedicated_worker() -> bool:
+    """Whether this code runs as a queued task in a Django-Q worker process.
+
+    False when Django-Q runs tasks inline (``Q_CLUSTER["sync"]``, as in tests) or the
+    caller is not the process's main thread, i.e. whenever the process may also be
+    serving web requests. Process-wide limits must not be set there.
+    """
+    if (getattr(settings, "Q_CLUSTER", {}) or {}).get("sync"):
+        return False
+    return threading.current_thread() is threading.main_thread()
+
+
+@contextlib.contextmanager
+def job_memory_limit(limit_bytes: Optional[int] = None, *, force: bool = False):
+    """Cap how much address space this process may add while one job runs.
+
+    An *enforced* limit, unlike the measured estimates in the settings comments: for
+    the duration of the block the soft ``RLIMIT_AS`` of the process is set to its
+    current address-space size plus ``limit_bytes`` (default
+    ``SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES``; 0 disables it), and restored
+    afterwards. An allocation beyond it fails with :class:`MemoryError` in this
+    process instead of growing until the host or the container's memory limit kills
+    something. Yields the limit that was set, or ``None`` when none was.
+
+    Limitations, all deliberate:
+
+    * Linux only. macOS accepts ``RLIMIT_AS`` but does not enforce it, and without
+      ``/proc`` the current size is unknown; nothing is set there.
+    * It bounds address space, not resident memory. Memory the allocator already
+      holds from earlier tasks is not counted, so this is "at most ``limit_bytes``
+      more than the worker had when the job started", not a cap on the process. The
+      cap on the process is the container memory limit (see ``production.yml``).
+    * The limit is process-wide while set, so it is applied only in a dedicated
+      Django-Q worker (:func:`in_dedicated_worker`), never in a process that serves
+      web requests. ``force`` is for tests.
+    * Only the soft limit is changed and the hard limit is never raised; if the
+      process already runs under a lower limit, that one stays.
+    """
+    limit = job_memory_limit_bytes() if limit_bytes is None else max(int(limit_bytes), 0)
+    if not limit or not sys.platform.startswith("linux") or not (force or in_dedicated_worker()):
+        yield None
+        return
+    try:
+        # Standard Libraries
+        import resource
+
+        current = _address_space_bytes()
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        if current is None:
+            raise OSError("the address-space size of the process is not known")
+        wanted = current + limit
+        if hard != resource.RLIM_INFINITY:
+            wanted = min(wanted, hard)
+        if soft != resource.RLIM_INFINITY and soft <= wanted:
+            wanted = None  # already under a limit at least as strict
+        else:
+            resource.setrlimit(resource.RLIMIT_AS, (wanted, hard))
+    except (ImportError, OSError, ValueError):
+        logger.warning("The Scan Processing job memory limit could not be applied", exc_info=True)
+        yield None
+        return
+    try:
+        yield wanted
+    finally:
+        if wanted is not None:
+            try:
+                resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+            except (OSError, ValueError):  # pragma: no cover - lowering succeeded, so this does too
+                logger.warning("The Scan Processing job memory limit could not be lifted", exc_info=True)
+
+
+@contextlib.contextmanager
+def _bounded_workbook(label: str):
+    """Abort workbook generation once it has written more text than a result may hold.
+
+    The check on the finished file (``SCAN_PROCESSING_MAX_RESULT_BYTES``) only runs
+    after everything was generated. This bounds the generation itself: the writers in
+    ``data_parsers`` count the text of every cell they write and stop at
+    :func:`max_workbook_cell_bytes`, which bounds the row files in the temp directory
+    (and, for the in-memory Burp workbook, the worker's RAM) before the output exists.
+    """
+    try:
+        with workbook_output_budget(max_workbook_cell_bytes()):
+            yield
+    except WorkbookBudgetExceeded as exc:
+        raise OutputTooLarge(f"The generated {label} workbook is too large") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1355,7 +2099,8 @@ def process_nexpose_upload(
     findings = findings if isinstance(findings, list) else []
     missing = _normalize_nexpose_missing_entries(parsed.get("missing_matrix_entries"))
 
-    metrics = _build_nexpose_metrics_payload(findings)
+    with _bounded_workbook("Nexpose"):
+        metrics = _build_nexpose_metrics_payload(findings)
     xlsx_bytes = _consume_nexpose_workbook(metrics)
     workbook = derive_nexpose_workbook_section(
         metrics, copy.deepcopy(WORKBOOK_DEFAULTS["external_nexpose"])
@@ -1393,7 +2138,8 @@ def process_burp_upload(
     findings = findings if isinstance(findings, list) else []
     missing = _normalize_web_missing_entries(parsed.get("missing_matrix_entries"))
 
-    metrics = _build_web_metrics_payload(findings)
+    with _bounded_workbook("Burp"):
+        metrics = _build_web_metrics_payload(findings)
     metrics = metrics if isinstance(metrics, dict) else {}
     xlsx_bytes: Optional[bytes] = None
     encoded = metrics.pop("xlsx_base64", None)

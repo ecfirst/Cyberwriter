@@ -37,6 +37,20 @@ Every other backend (``LocMemCache`` in the test settings)
     other shared backend it only serializes callers inside one process and is *not* a
     cross-process guarantee; a warning is logged once if such a backend is in use.
     Scan Processing is supported on django-redis only.
+
+    The writes of one plan are separate cache calls here: the sets, in the order the
+    plan lists them, then the deletes. Callers list an accounting key (the retention
+    ledger) before the data it accounts for, so a write that is interrupted part-way
+    leaves data over-counted (which housekeeping reconciles), never stored
+    unaccounted. This only matters to tests that interrupt a transaction on purpose;
+    ``LocMemCache`` data does not outlive its process.
+
+Expiry
+------
+
+Every key a plan sets gets the same ``ttl``. On Redis they are written by one script
+execution and therefore expire at the same instant. ``scan_processing.py`` relies on
+that to give a job's result, workbook, pointer, and workspace record one lifetime.
 """
 
 from __future__ import annotations
@@ -285,6 +299,33 @@ def _transact_redis(backend, guard_keys: List[str], plan: PlanFn, ttl: int) -> O
         logger.warning("Scan Processing cache transaction failed: %s: %s", type(exc).__name__, exc)
         return Outcome(failed=True, reason="backend", values=last.values)
     return last
+
+
+def list_keys(pattern: str) -> Optional[List[str]]:
+    """Return the cache keys matching the glob ``pattern``, or ``None`` if unknown.
+
+    Used by housekeeping to find Scan Processing data that no index names any more.
+    On django-redis this is an incremental ``SCAN`` (never ``KEYS``), with the
+    backend's own prefix and version applied and stripped again. ``None`` means the
+    keys could not be enumerated (backend error, or a backend without enumeration);
+    callers must treat that as "nothing is known", never as "there are no keys".
+    """
+    backend = _backend()
+    try:
+        if is_redis(backend):
+            return [str(key) for key in backend.iter_keys(pattern)]
+        if type(backend).__name__ == "LocMemCache":
+            # Standard Libraries
+            import fnmatch
+
+            prefix = backend.make_key("")
+            with _PROCESS_LOCK:
+                stored = [key for key in list(backend._cache) if key.startswith(prefix)]
+            names = [key[len(prefix):] for key in stored]
+            return [name for name in names if fnmatch.fnmatchcase(name, pattern)]
+    except Exception:
+        logger.warning("Scan Processing cache keys could not be listed", exc_info=True)
+    return None
 
 
 def healthy() -> bool:

@@ -8,8 +8,14 @@ Two layers, because the request body reaches Django differently per server:
     own. This wrapper sits in front of Django for the upload URL only. It refuses a
     declared ``Content-Length`` over the limit without reading anything, counts the
     bytes that actually arrive (so a chunked request with no ``Content-Length`` is
-    stopped at the limit, not spooled), and caps how many uploads one server process
-    receives at once.
+    stopped at the limit, not spooled), caps how many uploads one server process
+    receives at once, and stops receiving a body that has not arrived in full within
+    ``SCAN_PROCESSING_UPLOAD_RECEIVE_TIMEOUT`` (so a trickled upload cannot hold one
+    of those places, and its partly spooled body, indefinitely).
+
+    The in-flight cap is per server process. The bound across processes is the
+    reverse proxy's connection limit for this URL, and the proxy is configured not to
+    buffer these bodies, so what it admits is what this limiter sees arriving.
 
 :class:`ScanUploadHandler` (Django upload handler, installed by the upload view)
     Applies while the multipart body is parsed, under WSGI and ASGI alike, whatever
@@ -24,8 +30,10 @@ Neither replaces the reverse proxy's own body limit; see the Scan Processing not
 from __future__ import annotations
 
 # Standard Libraries
+import asyncio
 import json
 import logging
+import time
 from typing import Optional
 
 # Django Imports
@@ -41,6 +49,7 @@ REFUSED_UNEXPECTED = "unexpected"
 REFUSED_INVALID = "invalid_xml"
 
 TOO_LARGE_MESSAGE = "That file is too large to upload."
+TOO_SLOW_MESSAGE = "The upload took too long to arrive. Check your connection and try again."
 BUSY_MESSAGE = "The server is busy receiving other uploads. Try again in a few minutes."
 
 
@@ -119,19 +128,21 @@ class ScanUploadHandler(FileUploadHandler):
 class ScanProcessingIngressLimiter:
     """ASGI wrapper that bounds request bodies for the Scan Processing upload URL.
 
-    Every other request passes straight through. ``max_body_bytes``, ``max_in_flight``
-    and ``path`` default to the Scan Processing settings and URL, resolved on first
-    use (the URLconf is not importable while ``config/asgi.py`` is being loaded).
-    The in-flight cap is per server process; the per-account and cross-process limits
-    are the cache-backed reservations the view takes.
+    Every other request passes straight through. ``max_body_bytes``, ``max_in_flight``,
+    ``max_receive_seconds`` and ``path`` default to the Scan Processing settings and
+    URL, resolved on first use (the URLconf is not importable while ``config/asgi.py``
+    is being loaded). The in-flight cap is per server process; the per-account and
+    cross-process limits are the cache-backed reservations the view takes, and the
+    reverse proxy's connection limit for this URL.
     """
 
     def __init__(self, app, *, path: Optional[str] = None, max_body_bytes: Optional[int] = None,
-                 max_in_flight: Optional[int] = None):
+                 max_in_flight: Optional[int] = None, max_receive_seconds: Optional[float] = None):
         self.app = app
         self._path = path
         self._max_body_bytes = max_body_bytes
         self._max_in_flight = max_in_flight
+        self._max_receive_seconds = max_receive_seconds
         self._in_flight = 0
 
     def _upload_path(self) -> str:
@@ -153,6 +164,14 @@ class ScanProcessingIngressLimiter:
         if max_in_flight is None:
             max_in_flight = scan_processing.max_uploading_global()
         return max_body, max_in_flight
+
+    def _receive_timeout(self) -> float:
+        if self._max_receive_seconds is None:
+            # Imported here: scan_processing pulls in the report parsers.
+            from ghostwriter.rolodex import scan_processing
+
+            return scan_processing.upload_receive_timeout()
+        return self._max_receive_seconds
 
     @staticmethod
     async def _respond(send, status: int, message: str, retry_after: Optional[int] = None) -> None:
@@ -176,6 +195,7 @@ class ScanProcessingIngressLimiter:
             return await self.app(scope, receive, send)
 
         max_body, max_in_flight = self._limits()
+        max_receive = self._receive_timeout()
 
         declared = None
         for name, value in scope.get("headers") or []:
@@ -190,12 +210,28 @@ class ScanProcessingIngressLimiter:
         if self._in_flight >= max_in_flight:
             return await self._respond(send, 429, BUSY_MESSAGE, retry_after=60)
 
-        state = {"received": 0, "exceeded": False, "started": False}
+        state = {
+            "received": 0,
+            "exceeded": False,
+            "timed_out": False,
+            "complete": False,
+            "started": False,
+        }
+        deadline = time.monotonic() + max_receive
 
         async def limited_receive():
-            if state["exceeded"]:
+            if state["exceeded"] or state["timed_out"]:
                 return {"type": "http.disconnect"}
-            message = await receive()
+            if state["complete"]:
+                # The whole body is in; later calls only wait for a disconnect.
+                return await receive()
+            try:
+                message = await asyncio.wait_for(receive(), max(deadline - time.monotonic(), 0))
+            except asyncio.TimeoutError:
+                # Like an oversized body: Django sees the client going away, discards
+                # the partly spooled body, and produces no response of its own.
+                state["timed_out"] = True
+                return {"type": "http.disconnect"}
             if message.get("type") == "http.request":
                 state["received"] += len(message.get("body") or b"")
                 if state["received"] > max_body:
@@ -203,6 +239,8 @@ class ScanProcessingIngressLimiter:
                     # partly spooled body and produces no response of its own.
                     state["exceeded"] = True
                     return {"type": "http.disconnect"}
+                if not message.get("more_body"):
+                    state["complete"] = True
             return message
 
         async def tracking_send(message):
@@ -220,3 +258,8 @@ class ScanProcessingIngressLimiter:
                 "Refused a Scan Processing upload whose body exceeded %s bytes", max_body
             )
             await self._respond(send, 413, TOO_LARGE_MESSAGE)
+        elif state["timed_out"] and not state["started"]:
+            logger.warning(
+                "Stopped receiving a Scan Processing upload after %s seconds", max_receive
+            )
+            await self._respond(send, 408, TOO_SLOW_MESSAGE)

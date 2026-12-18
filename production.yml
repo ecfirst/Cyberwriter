@@ -56,6 +56,9 @@ services:
       - POSTGRES_PORT=${POSTGRES_PORT}
       - POSTGRES_USER=${POSTGRES_USER}
       - REDIS_URL=redis://${REDIS_HOST}:${REDIS_PORT}/0
+      # Per-job memory limit inside the queue workers, in bytes; 0 = off (see
+      # config/settings/base.py). Only the queue service acts on it.
+      - SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES=${SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES:-0}
       - WEB_CONCURRENCY=${DJANGO_WEB_CONCURRENCY}
     healthcheck:
       test: curl --insecure --fail https://nginx/status/simple/ || exit 1
@@ -149,6 +152,13 @@ services:
     ports: []
     labels:
       name: ghostwriter_queue
+    # Memory limit for the whole queue container (all Django-Q workers), e.g. "4g".
+    # Unset or 0 means no limit, which is the previous behaviour. The Scan Processing
+    # and project upload parsers load whole scanner exports into memory; this is the
+    # enforced bound on that (see the SCAN PROCESSING notes in config/settings/base.py
+    # for measured sizes). A worker that exceeds it is killed by the kernel and
+    # restarted by Django-Q; its upload is reported as not finished.
+    mem_limit: ${QUEUE_MEM_LIMIT:-0}
     command: /start-queue
 
   graphql_engine:

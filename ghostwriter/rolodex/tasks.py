@@ -17,6 +17,7 @@ from channels.layers import get_channel_layer
 # Ghostwriter Libraries
 from ghostwriter.modules.notifications_slack import SlackNotification
 from ghostwriter.rolodex import scan_processing
+from ghostwriter.rolodex.constants import FIREWALL_PARSE_ERROR_KEY
 from ghostwriter.rolodex.models import Project, ProjectDataFile
 
 # Using __name__ resolves to ghostwriter.rolodex.tasks
@@ -210,6 +211,31 @@ def process_project_data_upload(
 
     metrics_key = metadata.get("metrics_key")
     artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
+
+    firewall_error = artifacts.get(FIREWALL_PARSE_ERROR_KEY) if upload_field == "firewall_xml" else None
+    if isinstance(firewall_error, dict):
+        # The firewall report is read strictly: one that could not be read is
+        # a failure, not a report with nothing in it. The upload is kept, the
+        # results stay marked out of date, and nothing is reported as found.
+        logger.warning(
+            "Firewall upload for project ID=%s could not be read: %s", project_id, firewall_error.get("message")
+        )
+        _notify_user(
+            username,
+            title=f"{label} Upload Failed",
+            message=(
+                f"{data_file.filename} could not be read as a {metadata.get('file_type', 'file')} export, "
+                "so no firewall results were taken from it. Upload the report again."
+            ),
+            level="error",
+            event="workbook_upload_complete",
+            project_id=project_id,
+            upload_field=upload_field,
+            area_key=area_key,
+            status="error",
+        )
+        return {"status": "error", "reason": "parse_failed"}
+
     metrics_payload = artifacts.get(metrics_key) if metrics_key else None
     total_findings = 0
     if isinstance(metrics_payload, dict):
@@ -217,7 +243,20 @@ def process_project_data_upload(
         if isinstance(summary, dict):
             total_findings = summary.get("total") or 0
 
-    if total_findings:
+    if upload_field == "firewall_xml" and not total_findings:
+        # Read in full, with nothing to report: a result, not a doubt.
+        _notify_user(
+            username,
+            title=f"{label} Processed",
+            message=f"{data_file.filename} processed successfully (no findings).",
+            level="success",
+            event="workbook_upload_complete",
+            project_id=project_id,
+            upload_field=upload_field,
+            area_key=area_key,
+            status="success",
+        )
+    elif total_findings:
         _notify_user(
             username,
             title=f"{label} Processed",
@@ -301,14 +340,18 @@ def process_scan_processing_upload(
         if not scan_processing.job_may_start(token, slot, job_id):
             status = "discarded"
         else:
-            with default_storage.open(storage_path, "rb") as handle:
-                # Stream the whole document through the hardened parser first, so a
-                # malformed file is refused before it is loaded as a tree.
-                scan_processing.validate_scan_xml(handle, upload_field, full=True)
-                payload, xlsx_bytes = processor(handle)
-            payload["file_name"] = original_filename
-            payload["processed_at"] = timezone.now().isoformat()
-            outcome = scan_processing.publish_result(token, slot, job_id, payload, xlsx_bytes)
+            # Enforced (not estimated) bound on the memory this job may add to the
+            # worker; off unless SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES is set, and
+            # never applied when the task runs inline in a web process.
+            with scan_processing.job_memory_limit():
+                with default_storage.open(storage_path, "rb") as handle:
+                    # Stream the whole document through the hardened parser first, so
+                    # a malformed file is refused before it is loaded as a tree.
+                    scan_processing.validate_scan_xml(handle, upload_field, full=True)
+                    payload, xlsx_bytes = processor(handle)
+                payload["file_name"] = original_filename
+                payload["processed_at"] = timezone.now().isoformat()
+                outcome = scan_processing.publish_result(token, slot, job_id, payload, xlsx_bytes)
             if outcome == scan_processing.PUBLISH_STALE:
                 status = "discarded"
             elif outcome == scan_processing.PUBLISH_TOO_LARGE:
@@ -349,6 +392,18 @@ def process_scan_processing_upload(
             f"({scan_processing.format_bytes(scan_processing.max_result_bytes())}). "
             "Split the scan export and upload the parts separately."
         )
+    except MemoryError:
+        # The job memory limit (or the host) refused an allocation. No traceback:
+        # logging one would keep the frames, and the memory, alive.
+        logger.error(
+            "Scan Processing upload %s (field=%s) needed more memory than a job may use",
+            original_filename,
+            upload_field,
+        )
+        error_message = (
+            f"{original_filename} needs more memory to process than this server allows "
+            "for one upload. Split the scan export and upload the parts separately."
+        )
     except Exception:
         logger.exception(
             "Failed to process Scan Processing upload %s (field=%s)",
@@ -360,7 +415,7 @@ def process_scan_processing_upload(
             "Check the server logs for details."
         )
     finally:
-        scan_processing.delete_temp_upload(storage_path)
+        scan_processing.delete_temp_upload(storage_path, job_id=job_id)
         if status == "error" and not scan_processing.publish_error(
             token, slot, job_id, error_message
         ):
@@ -412,8 +467,9 @@ def scan_processing_housekeeping() -> Dict[str, int]:
     ``rolodex/signals.py`` after ``migrate``) and from the
     ``scan_processing_housekeeping`` management command. It does not depend on any
     further upload: parked files of workers that crashed or were killed at their time
-    limit, orphaned rendered workbooks, and retention-ledger entries whose results
-    the cache no longer holds are all removed here.
+    limit, parked-byte reservations that no longer stand for a file, orphaned rendered
+    workbooks, and cached results that are unreachable, incomplete, or unaccounted
+    (including what a clear or remove could not confirm deleted) are all removed here.
     """
     summary = scan_processing.run_housekeeping()
     if any(summary.values()):

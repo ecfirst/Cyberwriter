@@ -303,6 +303,8 @@
         .catch(function (error) {
           toast('error', error.message);
           showColumnError(column, error.message);
+          // The server may or may not have removed it; show what is really there.
+          refreshRoot(function () { showColumnError(column, error.message); });
         });
       return;
     }
@@ -319,7 +321,9 @@
           window.location.reload();
         })
         .catch(function (error) {
+          // Not confirmed cleared: keep the message and show the actual state.
           toast('error', error.message);
+          refreshRoot();
         });
     }
   });

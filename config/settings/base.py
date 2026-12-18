@@ -417,13 +417,29 @@ Q_CLUSTER = {
 # SCAN PROCESSING
 # ------------------------------------------------------------------------------
 # Limits for the project-less Scan Processing page (rolodex/scan_processing.py).
-# The parsers load a whole export into memory, so the size limits also bound worker RAM.
-# Measured on a synthetic, finding-dense Nexpose export: about 7-8 MiB of worker RSS and
-# 0.45 s per MiB of XML (120 MiB -> 1.0 GiB peak, 52 s), and a stored result of about half
-# the XML size. Worst case for the queue container is therefore roughly
-# SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL x 8 x the Nexpose limit. Lower the limits or
-# the job count on small hosts; raise them only with that RAM available, and keep the
-# Scan Processing ``client_max_body_size`` in compose/production/nginx/nginx.conf in step.
+#
+# MEASURED (estimates for sizing a host; nothing enforces them). The parsers load a
+# whole export into memory, so worker RAM grows with the upload size. On a synthetic,
+# finding-dense Nexpose export: about 7-8 MiB of worker RSS and 0.45 s per MiB of XML
+# (120 MiB -> 1.0 GiB peak, 52 s), and a stored result of about half the XML size. The
+# multiplier depends on the shape of the export: a second synthetic set, with many
+# hosts sharing few vulnerabilities, added 17-20 MiB of peak RSS per MiB of XML (9 to
+# 20 MiB of XML, macOS, Python 3.12; not measured at the 200 MiB limit). An estimate
+# of the queue container's worst case is therefore
+# SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL x 8-20 x the Nexpose limit. Lower the limits
+# or the job count on small hosts, and keep the Scan Processing
+# ``client_max_body_size`` in compose/production/nginx/nginx.conf in step with the
+# upload limit.
+#
+# ENFORCED. Upload size, concurrency, time, stored-result, parked-upload and
+# generated-output limits below are checked by the application. Memory is enforced in
+# two places, both off by default because the right value depends on the host:
+#   * SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES, below: per job, inside the worker.
+#   * the queue container's memory limit: ``mem_limit`` of the ``queue`` service in
+#     production.yml (set QUEUE_MEM_LIMIT in the environment that runs Docker
+#     Compose, e.g. ``4g``). This is the only bound on the resident memory of the
+#     whole queue container; a job that exceeds it is killed by the kernel and
+#     reported on the page as not finished.
 SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES = env.int(
     "SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES", default=200 * 1024 * 1024
 )
@@ -446,9 +462,39 @@ SCAN_PROCESSING_UPLOAD_STAGE_TIMEOUT = env.int("SCAN_PROCESSING_UPLOAD_STAGE_TIM
 # An upload's XML root element must start within this many bytes; only this much of a
 # file is parsed in the web request
 SCAN_PROCESSING_ROOT_SNIFF_BYTES = env.int("SCAN_PROCESSING_ROOT_SNIFF_BYTES", default=64 * 1024)
+# Seconds the ASGI server may spend receiving the body of one upload request before it
+# stops (rolodex/scan_processing_ingress.py). The proxy passes these bodies through
+# unbuffered, so this is what bounds an upload that is trickled in. 30 minutes allows
+# a 200 MiB file over a link of about 1 Mbit/s.
+SCAN_PROCESSING_UPLOAD_RECEIVE_TIMEOUT = env.int("SCAN_PROCESSING_UPLOAD_RECEIVE_TIMEOUT", default=30 * 60)
 # Largest result (generated workbook plus metrics) a single upload may produce. The
 # default leaves room for the result of a finding-dense export at the Nexpose limit.
 SCAN_PROCESSING_MAX_RESULT_BYTES = env.int("SCAN_PROCESSING_MAX_RESULT_BYTES", default=128 * 1024 * 1024)
+# Text a workbook may hold while it is being generated: characters written to cells
+# plus 64 per cell. Generation stops as soon as this is exceeded, instead of the
+# output only being measured once it exists. 0 derives it as 32 x
+# SCAN_PROCESSING_MAX_RESULT_BYTES (4 GiB with the defaults). XLSX is compressed, so
+# the text is much larger than the stored result: measured 8-12 x the result and about
+# 14 x the XML on synthetic Nexpose exports of poorly compressible text, i.e. about
+# 2.8 GiB for an export at the 200 MiB limit; real text compresses better, which is
+# why the default is not tighter. This is also the bound on temp-directory use in
+# the queue container: the row files hold that text (UTF-8, XML-escaped, so somewhat
+# more than the characters counted) and the assembled workbook is written beside them
+# before its size is checked, so allow up to about twice this value per job, times
+# SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL. Lower it on hosts with a small temp volume.
+SCAN_PROCESSING_MAX_WORKBOOK_CELL_BYTES = env.int("SCAN_PROCESSING_MAX_WORKBOOK_CELL_BYTES", default=0)
+# Enforced memory bound for one job, in bytes; 0 (the default) disables it. While a job
+# runs, the worker process may add at most this much address space (RLIMIT_AS, soft
+# limit, restored afterwards); an allocation beyond it fails and the upload is
+# reported as needing too much memory. Linux only (macOS does not enforce RLIMIT_AS),
+# only in a Django-Q worker process, never where tasks run inline in a web process.
+# It limits address space, not resident memory, and does not count memory the worker
+# already held when the job started, so set the container limit as well. A value to
+# start from is 10-20 x SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES (2-4 GiB with the
+# defaults); that is derived from the measurements above, not itself measured.
+# production.yml passes this variable (and only this SCAN_PROCESSING_* variable) from
+# the environment that runs Docker Compose into the containers.
+SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES = env.int("SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES", default=0)
 # Results kept in the cache (24 hours each) per account across all of its sessions, and
 # in total: both a count and a byte bound. The byte totals are Redis memory, so the
 # global byte bound is the most Redis RAM this feature can hold. A per-account byte
@@ -467,6 +513,10 @@ SCAN_PROCESSING_MAX_RETAINED_BYTES_GLOBAL = env.int(
 )
 # Total size of uploads parked on the media volume for workers. 0 derives it from the
 # limits above: SCAN_PROCESSING_MAX_ACTIVE_JOBS_GLOBAL x the largest accepted upload.
+# Enforced by a reservation taken before a file is written, so uploads arriving at the
+# same moment cannot exceed it together. Files already parked when this is deployed
+# count against it. The media storage must be able to list the directory and report
+# file sizes (the default FileSystemStorage does); if it cannot, uploads are refused.
 SCAN_PROCESSING_MAX_PARKED_BYTES = env.int("SCAN_PROCESSING_MAX_PARKED_BYTES", default=0)
 
 # SETTINGS

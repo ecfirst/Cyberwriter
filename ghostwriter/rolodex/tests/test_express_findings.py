@@ -251,7 +251,7 @@ class BuildExpressFindingsTests(TestCase):
         return project
 
     def test_empty_on_comprehensive_and_legacy(self):
-        empty = {"top": [], "by_area": {}, "unclassified": 0}
+        empty = {"top": [], "by_area": {}, "unclassified": 0, "identifiers_omitted": 0}
         self.assertEqual(build_express_findings(self.project(depth="comprehensive")), empty)
         legacy = ProjectFactory()
         legacy.cap = self.cap
@@ -614,3 +614,197 @@ class ActivityProvenanceTests(TestCase):
         ranked = {(f["area"], f["issue"]): f for f in rank_express_rows(rows)}
         self.assertEqual(ranked[("internal", "Action needed: Apply vendor patches.")]["affected"], 2)
         self.assertEqual(ranked[("external", "Action needed: Apply vendor patches.")]["affected"], 1)
+
+
+def scanned(title, vulnerability_id, address, severity=6, solution="Fix it.", **extra):
+    """One finding as the Nexpose parser hands it to the metrics builder."""
+
+    finding = {
+        "Vulnerability Title": title, "Vulnerability ID": vulnerability_id, "Asset IP Address": address,
+        "Vulnerability Severity Level": str(severity), "Solution": solution,
+    }
+    finding.update(extra)
+    return finding
+
+
+def built(*findings):
+    from ghostwriter.rolodex import data_parsers
+
+    return data_parsers._build_nexpose_metrics_payload(list(findings))  # pylint: disable=protected-access
+
+
+class IdentifierProvenanceTests(TestCase):
+    """CW-04, third review: an identifier keeps only what is recorded for it."""
+
+    project = ScanProvenanceTests.project
+
+    def rows(self, metrics, distilled=False):
+        rows, unplaced = nexpose_scan_rows({"internal_nexpose_metrics": metrics}, [], distilled=distilled)
+        self.assertEqual(unplaced, [])
+        return rows
+
+    def test_an_identifier_without_systems_is_not_given_anothers(self):
+        metrics = {
+            "unique_issues": [
+                {"issue": "Same title", "severity": 9, "remediation": "Update A", "ids": ["id-a"]},
+                {"issue": "Same title", "severity": 5, "remediation": "Update B", "ids": ["id-b"]},
+            ],
+            "cap_systems": [
+                {"title": "Same title", "systems": ["10.0.0.1", "10.0.0.2"], "ids": {"id-a": ["10.0.0.1"]}},
+            ],
+        }
+        rows = {row["vulnerability_id"]: row for row in self.rows(metrics)}
+        self.assertEqual(sorted(rows), ["id-a", "id-b"])
+        self.assertEqual((rows["id-a"]["systems"], rows["id-a"]["systems_known"]), (["10.0.0.1"], True))
+        self.assertEqual((rows["id-a"]["numeric_score"], rows["id-a"]["recommendation"]), (9.0, "Update A"))
+        self.assertEqual((rows["id-b"]["systems"], rows["id-b"]["systems_known"]), ([], False))
+        self.assertEqual((rows["id-b"]["numeric_score"], rows["id-b"]["recommendation"]), (5.0, "Update B"))
+        # The mapping the scan stored is not added to.
+        self.assertEqual(metrics["cap_systems"][0]["ids"], {"id-a": ["10.0.0.1"]})
+        ranked = {f["vulnerability_id"]: f for f in rank_express_rows(self.rows(metrics))}
+        self.assertEqual((ranked["id-a"]["affected"], ranked["id-a"]["affected_known"]), (1, True))
+        self.assertEqual(
+            (ranked["id-b"]["affected"], ranked["id-b"]["affected_known"], ranked["id-b"]["affected_label"]),
+            (None, False, "Not recorded"),
+        )
+        self.assertEqual((ranked["id-a"]["risk"], ranked["id-b"]["risk"]), ("High", "Medium"))
+
+    def test_distilled_actions_are_not_split_by_identifier(self):
+        metrics = {
+            "unique_issues": [
+                {"issue": "Old Apache", "severity": 7, "remediation": "Patch", "ids": ["apache"]},
+                {"issue": "Old PHP", "severity": 5, "remediation": "Patch", "ids": ["php"]},
+            ],
+            "cap_systems": [
+                {"title": "Old Apache", "systems": ["10.0.0.1"], "ids": {"apache": ["10.0.0.1"]}},
+                {"title": "Old PHP", "systems": ["10.0.0.2"], "ids": {"php": ["10.0.0.2"]}},
+            ],
+        }
+        ranked = rank_express_rows(self.rows(metrics, distilled=True))
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(
+            (ranked[0]["issue"], ranked[0]["affected"], ranked[0]["affected_known"], ranked[0]["vulnerability_id"]),
+            ("Action needed: Patch", 2, True, ""),
+        )
+        self.assertEqual(ranked[0]["risk"], "Medium")
+        # Not distilled, the same scan is two findings, each with its identifier.
+        apart = {f["vulnerability_id"]: f["affected"] for f in rank_express_rows(self.rows(metrics))}
+        self.assertEqual(apart, {"apache": 1, "php": 1})
+
+    def test_distilled_counts_a_system_once_across_vulnerabilities(self):
+        metrics = built(
+            scanned("Old Apache", "apache", "10.0.0.1", 7, "Patch"),
+            scanned("Old Apache", "apache", "10.0.0.2", 7, "Patch"),
+            scanned("Old PHP", "php", "10.0.0.2", 5, "Patch"),
+            # The same host again, as a potential result.
+            scanned("Old Lib", "lib", "10.0.0.2", 5, "Patch", **{"Vulnerability Test Result Code": "vp"}),
+            scanned("Old Lib", "lib", "10.0.0.3", 5, "Patch"),
+            scanned("Weak cipher", "cipher", "10.0.0.3", 4, "Reconfigure"),
+        )
+        ranked = {f["issue"]: f for f in rank_express_rows(self.rows(metrics, distilled=True))}
+        self.assertEqual(sorted(ranked), ["Action needed: Patch", "Action needed: Reconfigure"])
+        self.assertEqual(ranked["Action needed: Patch"]["affected"], 3)
+        self.assertEqual(ranked["Action needed: Reconfigure"]["affected"], 1)
+
+    def test_identifiers_with_one_title_and_severity_keep_their_own_fix(self):
+        metrics = built(
+            scanned("TLS weakness", "tls-a", "10.0.0.1", 6, "Disable TLS 1.0.", Impact="Downgrade"),
+            scanned("TLS weakness", "tls-b", "10.0.0.2", 6, "Remove RC4 suites.", Impact="Decryption"),
+            scanned("TLS weakness", "tls-b", "10.0.0.3", 6, "Remove RC4 suites.", Impact="Decryption"),
+        )
+        # One record for the title and severity, as the workbook counts it...
+        self.assertEqual(len(metrics["unique_issues"]), 1)
+        self.assertEqual(metrics["unique_issues"][0]["ids"], ["tls-a", "tls-b"])
+        # ...and each identifier's own details beside it.
+        details = metrics["cap_systems"][0]["id_details"]
+        self.assertEqual(details["tls-a"]["remediation"], "Disable TLS 1.0.")
+        self.assertEqual(details["tls-b"]["remediation"], "Remove RC4 suites.")
+        self.assertEqual((details["tls-a"]["impact"], details["tls-b"]["impact"]), ("Downgrade", "Decryption"))
+        rows = {row["vulnerability_id"]: row for row in self.rows(metrics)}
+        self.assertEqual(rows["tls-a"]["recommendation"], "Disable TLS 1.0.")
+        self.assertEqual(rows["tls-b"]["recommendation"], "Remove RC4 suites.")
+        self.assertEqual(len(rows["tls-b"]["systems"]), 2)
+        found = build_express_findings(self.project({"internal_nexpose_metrics": metrics}))["by_area"]["internal"]
+        self.assertEqual(
+            {f["vulnerability_id"]: (f["action"], f["affected"]) for f in found},
+            {"tls-a": ("Disable TLS 1.0.", 1), "tls-b": ("Remove RC4 suites.", 2)},
+        )
+        # Distilled, each is its own action, with its own systems.
+        actions = {f["issue"]: f["affected"] for f in rank_express_rows(self.rows(metrics, distilled=True))}
+        self.assertEqual(
+            actions, {"Action needed: Disable TLS 1.0.": 1, "Action needed: Remove RC4 suites.": 2}
+        )
+
+    def test_an_identifier_seen_at_two_severities_is_one_finding(self):
+        metrics = built(
+            scanned("SMB signing", "smb-1", "10.0.0.1", 9, "Require signing."),
+            scanned("SMB signing", "smb-1", "10.0.0.2", 5, "Require signing."),
+            scanned("SMB signing", "smb-2", "10.0.0.3", 5, "Require signing on clients."),
+        )
+        self.assertEqual(len(metrics["unique_issues"]), 2)
+        ranked = {f["vulnerability_id"]: f for f in rank_express_rows(self.rows(metrics))}
+        self.assertEqual(sorted(ranked), ["smb-1", "smb-2"])
+        self.assertEqual((ranked["smb-1"]["affected"], ranked["smb-1"]["risk"]), (2, "High"))
+        self.assertEqual((ranked["smb-2"]["affected"], ranked["smb-2"]["risk"]), (1, "Medium"))
+        self.assertEqual(ranked["smb-2"]["action"], "Require signing on clients.")
+
+    def test_systems_under_no_identifier_stay_with_the_title(self):
+        metrics = built(
+            scanned("Default page", "page-1", "10.0.0.1", 4, "Remove it."),
+            scanned("Default page", "", "10.0.0.2", 4, "Remove it."),
+        )
+        rows = {row["vulnerability_id"]: row for row in self.rows(metrics)}
+        self.assertEqual(rows["page-1"]["systems"], ["10.0.0.1"])
+        self.assertEqual((rows[""]["systems"], rows[""]["systems_known"]), (["10.0.0.2"], True))
+
+    def test_metrics_from_before_identifiers_were_kept(self):
+        old = scan(("Same title", 6, "Fix it.", ["10.0.0.1", "10.0.0.2"]))
+        rows = self.rows(old)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["vulnerability_id"], len(rows[0]["systems"])), ("", 2))
+        # Identifiers named, with no systems kept for any of them.
+        named = scan(("Same title", 6, "Fix it.", ["10.0.0.1", "10.0.0.2"]))
+        named["unique_issues"][0]["ids"] = ["id-a", "id-b"]
+        rows = self.rows(named)
+        self.assertEqual([(r["vulnerability_id"], r["systems"], r["systems_known"]) for r in rows],
+                         [("id-a", [], False), ("id-b", [], False)])
+
+    def test_identifiers_past_the_bound_are_counted_not_dropped(self):
+        from ghostwriter.rolodex import data_parsers
+
+        bound = data_parsers._NEXPOSE_IDS_PER_TITLE_MAX  # pylint: disable=protected-access
+        findings = [scanned("Missing patch", f"kb-{n:03d}", f"10.0.1.{n}", 5, "Patch.") for n in range(bound)]
+        findings += [
+            scanned("Missing patch", "kb-late-1", "10.0.2.1", 9, "Patch now."),
+            scanned("Missing patch", "kb-late-2", "10.0.2.2", 5, "Patch."),
+            # Also on a host a kept identifier already covers.
+            scanned("Missing patch", "kb-late-2", "10.0.1.0", 5, "Patch."),
+        ]
+        metrics = built(*findings)
+        entry = metrics["cap_systems"][0]
+        self.assertEqual(len(entry["ids"]), bound)
+        self.assertEqual(entry["ids_omitted"], {"count": 2, "severity": 9})
+        self.assertEqual(len(entry["systems"]), bound + 2)
+        # Nothing is lost from the scan's own totals.
+        self.assertEqual(metrics["summary"]["total"], bound + 3)
+        rows = self.rows(metrics)
+        self.assertEqual(len(rows), bound + 1)
+        rest = [row for row in rows if not row["vulnerability_id"]]
+        self.assertEqual(len(rest), 1)
+        self.assertEqual(sorted(rest[0]["systems"]), ["10.0.2.1", "10.0.2.2"])
+        self.assertFalse(rest[0]["systems_known"])
+        self.assertEqual((rest[0]["numeric_score"], rest[0]["identifiers_omitted"]), (9.0, 2))
+        self.assertFalse([row for row in rows if row["vulnerability_id"].startswith("kb-late")])
+        ranked = [f for f in rank_express_rows(rows) if not f["vulnerability_id"]]
+        self.assertEqual((ranked[0]["affected"], ranked[0]["affected_known"], ranked[0]["affected_label"]),
+                         (2, False, "At least 2"))
+        # Said on the summary while that scan is in scope, and only then.
+        findings = build_express_findings(self.project({"internal_nexpose_metrics": metrics}))
+        self.assertEqual(findings["identifiers_omitted"], 2)
+        out = build_express_findings(
+            self.project({"internal_nexpose_metrics": metrics}, untick=[("internal", "nexpose")])
+        )
+        self.assertEqual((out["identifiers_omitted"], out["top"]), (0, []))
+        # Distilled, they are not counted toward a fix that is not known to be theirs.
+        distilled = [row for row in self.rows(metrics, distilled=True) if row.get("identifiers_omitted")]
+        self.assertEqual(distilled[0]["issue"], "Missing patch")

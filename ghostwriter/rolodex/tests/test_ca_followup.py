@@ -681,8 +681,9 @@ class FirewallFreshnessTests(TestCase):
         project = self.rebuilt(ca_project("comprehensive"))
         data_file = project.data_files.get()
         data_file.file.storage.delete(data_file.file.name)
-        # Nothing changed yet: the stored results are still the report's.
-        self.assertFalse(project.firewall_artifacts_stale)
+        # The report the results were read from can no longer be found, so
+        # they cannot be shown to be current, whatever the scope says.
+        self.assertTrue(project.firewall_artifacts_stale)
         apply_scope(project, {"form": answers_for("On-Premises", "comprehensive"), "adjustments": REMOVE_RULES})
         project.save()
         self.assertTrue(project.firewall_artifacts_stale)

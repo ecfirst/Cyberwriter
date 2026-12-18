@@ -30,10 +30,16 @@
   var presets = initial.presets || {};
   var adjustments = initial.adjustments || {};
   var lastScope = null;
-  /* The options this panel last ticked from a resolved scope. Sent with the
-     form, so the server can tell a box the analyst changed from one that
-     only reflects an older set of answers. */
-  var appliedScoping = null;
+  /* What the option boxes were last set to by something other than the
+     analyst: the options a resolved scope gave when this panel last applied
+     one or, before it has, the state the boxes were in when the panel took
+     them over. A box that differs from it was changed by hand. Sent with the
+     form, so the server can tell such a box from one that only reflects an
+     older set of answers. */
+  var appliedScoping = isObject(initial.applied_scoping) ? initial.applied_scoping : null;
+  /* The options the saved scope gives. The base for a saved project until
+     this panel applies a scope; the server uses the same when none is sent. */
+  var savedScoping = isObject(initial.scoping) ? initial.scoping : null;
   var requestNumber = 0;
   var timer = null;
 
@@ -138,6 +144,39 @@
       if (entry.imported) { out[id].imported = entry.imported; }
     });
     return out;
+  }
+
+  function isObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function mergeOptions(current, base, derived) {
+    /* The options to show for a newly resolved scope: what it gives, except
+       where the analyst has changed a box by hand, which is kept. A box was
+       changed by hand when it differs from what it was last set to (base).
+       The server does the same when the form is saved
+       (merge_submitted_scoping), so a preview that arrives and one that
+       never does leave the same options. */
+    var merged = {};
+    Object.keys(derived || {}).forEach(function (category) {
+      merged[category] = {};
+      Object.keys(derived[category] || {}).forEach(function (option) {
+        merged[category][option] = !!derived[category][option];
+      });
+    });
+    if (!isObject(base)) { return merged; }
+    Object.keys(current || {}).forEach(function (category) {
+      if (!isObject(current[category])) { return; }
+      Object.keys(current[category]).forEach(function (option) {
+        var now = !!current[category][option];
+        var was = !!(isObject(base[category]) && base[category][option]);
+        if (now !== was) {
+          merged[category] = merged[category] || {};
+          merged[category][option] = now;
+        }
+      });
+    });
+    return merged;
   }
 
   function syncField() {
@@ -348,13 +387,20 @@
   function useScope(data, applyOptions) {
     lastScope = data.scope;
     applyGates(data.gates, data.scope);
-    if (applyOptions) { appliedScoping = data.scope.resolved.scoping; }
+    var options = null;
+    if (applyOptions) {
+      /* This answer was asked for a moment ago: a box the analyst has set by
+         hand, before or since, is not put back by it. Only "apply scope to
+         options" resets the boxes to the scope. */
+      options = mergeOptions(currentScoping(), appliedScoping || savedScoping, data.scope.resolved.scoping);
+      appliedScoping = data.scope.resolved.scoping;
+    }
     /* The add-on boxes are drawn again by the gates, so the field is too. */
     syncField();
     showMessages(data.errors || [], 'alert-warning', 'ca-scope-errors');
     renderResult(data.scope);
-    if (applyOptions) {
-      form.applyScopingState(data.scope.resolved.scoping);
+    if (options) {
+      form.applyScopingState(options);
     }
     renderDifferences(data.scope);
   }
@@ -447,7 +493,18 @@
       /* Leaving the type: whatever is still on its way back is out of date. */
       invalidate();
       field.value = '';
+      /* The boxes now follow the other type's preset: nothing known about
+         them here still holds. */
+      appliedScoping = null;
+      savedScoping = null;
       return;
+    }
+    if (!appliedScoping && !savedScoping) {
+      /* Nothing says what these boxes were set from (a new project, or one
+         coming from another type): as they stand now is the starting point,
+         and only a change from here on counts as the analyst's. */
+      appliedScoping = currentScoping();
+      syncField();
     }
     preview(!form.scopingHasExisting && !lastScope && !initial.answers);
   }

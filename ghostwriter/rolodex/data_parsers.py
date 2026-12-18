@@ -4,7 +4,10 @@ from __future__ import annotations
 
 # Standard Libraries
 import base64
+import contextlib
+import contextvars
 import csv
+import hashlib
 import io
 import logging
 import os
@@ -4665,7 +4668,10 @@ def _format_system_label(finding: Dict[str, Any]) -> str:
     return label
 
 
-# Scanner identifiers kept for one vulnerability title in one scan.
+# Scanner identifiers kept one by one for a vulnerability title in one scan. A
+# title with more keeps the first this many, each with its own systems and
+# details, and counts the rest in ``ids_omitted``: they are never dropped
+# without a trace, and their findings stay in the title's own totals.
 _NEXPOSE_IDS_PER_TITLE_MAX = 25
 
 
@@ -4702,6 +4708,9 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
     # that caller already groups CAP entries via _normalize_issue_key(title).
     cap_systems: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
     cap_systems_seen: Dict[str, Set[str]] = {}
+    # Identifiers past the per-title bound: counted, with their worst severity.
+    omitted_ids: Dict[str, Set[str]] = {}
+    omitted_severity: Dict[str, int] = {}
 
     for entry in findings or []:
         ip_address = (entry.get("Asset IP Address") or "").strip()
@@ -4751,14 +4760,6 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
                 "count": 0,
             }
         unique_entries[unique_key]["count"] += 1
-        # The scanner's own identifier, so two vulnerabilities that share a
-        # title can still be told apart downstream.
-        vulnerability_id = str(entry.get("Vulnerability ID") or "").strip()
-        if vulnerability_id:
-            known_ids = unique_entries[unique_key].setdefault("ids", [])
-            if vulnerability_id not in known_ids and len(known_ids) < _NEXPOSE_IDS_PER_TITLE_MAX:
-                known_ids.append(vulnerability_id)
-
         cap_key = title.lower()
         cap_entry = cap_systems.get(cap_key)
         if cap_entry is None:
@@ -4769,12 +4770,33 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
         if system_label and system_label not in cap_systems_seen[cap_key]:
             cap_systems_seen[cap_key].add(system_label)
             cap_entry["systems"].append(system_label)
-        if vulnerability_id and system_label:
+
+        # The scanner's own identifier, so two vulnerabilities that share a
+        # title can still be told apart downstream: each keeps the systems it
+        # was found on and its own severity and fix, which the entry for the
+        # title (one for each severity) cannot hold for more than one of them.
+        vulnerability_id = str(entry.get("Vulnerability ID") or "").strip()
+        if vulnerability_id:
             id_systems = cap_entry.setdefault("ids", {})
             if vulnerability_id in id_systems or len(id_systems) < _NEXPOSE_IDS_PER_TITLE_MAX:
                 labels = id_systems.setdefault(vulnerability_id, [])
-                if system_label not in labels:
+                if system_label and system_label not in labels:
                     labels.append(system_label)
+                known_ids = unique_entries[unique_key].setdefault("ids", [])
+                if vulnerability_id not in known_ids:
+                    known_ids.append(vulnerability_id)
+                id_details = cap_entry.setdefault("id_details", {})
+                detail = id_details.get(vulnerability_id)
+                if detail is None or severity > detail["severity"]:
+                    id_details[vulnerability_id] = {
+                        "severity": severity,
+                        "remediation": solution or remediation,
+                        "impact": impact,
+                        "category": category,
+                    }
+            else:
+                omitted_ids.setdefault(cap_key, set()).add(vulnerability_id)
+                omitted_severity[cap_key] = max(omitted_severity.get(cap_key, 0), severity)
 
         bucket = host_counters.setdefault(host_identifier, {"high": 0, "med": 0, "low": 0})
         if severity >= 8:
@@ -4789,6 +4811,16 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
 
         if impact:
             impact_counter[impact] += 1
+
+    for cap_key, cap_entry in cap_systems.items():
+        if len(cap_entry.get("ids") or {}) < 2:
+            # One identifier: the title's own entries already describe it.
+            cap_entry.pop("id_details", None)
+        if cap_key in omitted_ids:
+            cap_entry["ids_omitted"] = {
+                "count": len(omitted_ids[cap_key]),
+                "severity": omitted_severity[cap_key],
+            }
 
     total_entries = _sort_by_risk(total_entries)
 
@@ -4926,6 +4958,46 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
     return metrics_payload
 
 
+class WorkbookBudgetExceeded(RuntimeError):
+    """A workbook being generated has written more than its output budget allows."""
+
+
+# Remaining budget of the workbook being generated in this context, as a one-item list
+# (so the writers can decrement it), or ``None`` when no budget applies.
+_WORKBOOK_BUDGET: contextvars.ContextVar = contextvars.ContextVar(
+    "workbook_output_budget", default=None
+)
+# Charged per cell on top of its text: roughly the XML a cell costs in a worksheet.
+_WORKBOOK_CELL_OVERHEAD = 64
+# XlsxWriter truncates longer strings, so no cell stores more than this.
+_WORKBOOK_MAX_CELL_CHARS = 32767
+
+
+@contextlib.contextmanager
+def workbook_output_budget(max_cell_bytes: int):
+    """Bound the workbooks generated inside the block (CW-05).
+
+    Every cell the Nexpose, Burp, and firewall writers put in a workbook goes through
+    :func:`_write_literal_cell`, which charges the cell's text (in characters) plus
+    ``_WORKBOOK_CELL_OVERHEAD`` against ``max_cell_bytes`` and raises
+    :class:`WorkbookBudgetExceeded` once it is used up. The writers then stop, remove
+    what they wrote, and let that exception through. This bounds the work, the row
+    files XlsxWriter keeps in the temp directory, and (for the in-memory Burp
+    workbook) the memory, *while* the workbook is generated instead of after it
+    exists. It is an estimate of the uncompressed sheet data, not an exact byte
+    count: text is stored UTF-8 encoded and XML-escaped, so the files on disk can be
+    somewhat larger than the characters counted.
+
+    No budget applies outside such a block, which is how project uploads use the
+    writers.
+    """
+    token = _WORKBOOK_BUDGET.set([int(max_cell_bytes)])
+    try:
+        yield
+    finally:
+        _WORKBOOK_BUDGET.reset(token)
+
+
 def _write_literal_cell(worksheet, row: int, col: int, value: Any, cell_format: Any = None):
     """Write scanner-derived ``value`` to a worksheet cell without interpreting it (CW-12).
 
@@ -4937,16 +5009,32 @@ def _write_literal_cell(worksheet, row: int, col: int, value: Any, cell_format: 
     booleans, ``None`` is a blank formatted cell, and everything else is written with
     ``write_string()``, which never produces a formula or a hyperlink. None of these
     workbooks contain intentional formulas.
+
+    Also charges the cell against the active :func:`workbook_output_budget`, if any,
+    before writing it.
     """
+    budget = _WORKBOOK_BUDGET.get()
+    text = None
+    if value is not None and not isinstance(value, bool):
+        # NaN and infinity are not valid XLSX numbers; keep them as text.
+        is_number = isinstance(value, (int, float)) and (
+            value == value and value not in (float("inf"), float("-inf"))
+        )
+        if not is_number:
+            text = str(value)
+    if budget is not None:
+        budget[0] -= _WORKBOOK_CELL_OVERHEAD + (
+            min(len(text), _WORKBOOK_MAX_CELL_CHARS) if text is not None else 0
+        )
+        if budget[0] < 0:
+            raise WorkbookBudgetExceeded("The workbook exceeds its output budget")
     if value is None:
         return worksheet.write_blank(row, col, None, cell_format)
     if isinstance(value, bool):
         return worksheet.write_boolean(row, col, value, cell_format)
-    if isinstance(value, (int, float)):
-        # NaN and infinity are not valid XLSX numbers; keep them as text.
-        if value == value and value not in (float("inf"), float("-inf")):
-            return worksheet.write_number(row, col, value, cell_format)
-    return worksheet.write_string(row, col, str(value), cell_format)
+    if text is None:
+        return worksheet.write_number(row, col, value, cell_format)
+    return worksheet.write_string(row, col, text, cell_format)
 
 
 def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Optional[str]:
@@ -5255,6 +5343,16 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
         write_issue_sheet("Low Risk Issues", build_full_rows(metrics.get("low_issues", [])), full_headers)
 
         workbook.close()
+    except WorkbookBudgetExceeded:
+        # The output budget ran out (CW-05): stop and let the caller report it. The
+        # workbook is deliberately not closed, since closing would assemble and
+        # compress everything written so far. The row files go with ``row_tmpdir``
+        # below, which leaves only the still empty output file to remove.
+        try:
+            os.unlink(output_path)
+        except OSError:  # pragma: no cover - best-effort cleanup
+            pass
+        raise
     except Exception:
         logger.exception("Failed to render Nexpose metrics workbook")
         try:
@@ -5709,6 +5807,13 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
         write_issue_sheet("Vulnerability Issues", metrics.get("vuln_issues"))
 
         workbook.close()
+    except WorkbookBudgetExceeded:
+        # The output budget ran out (CW-05); see the Nexpose renderer above.
+        try:
+            os.unlink(output_path)
+        except OSError:  # pragma: no cover - best-effort cleanup
+            pass
+        raise
     except Exception:
         logger.exception("Failed to render firewall metrics workbook")
         try:
@@ -6461,6 +6566,95 @@ def _resolve_cached_or_fresh_parse(
     return result, False
 
 
+def _normalize_modified(value: Any) -> Optional[str]:
+    """A modification time as one comparable string: ISO 8601, in UTC when it has a zone."""
+
+    from datetime import datetime, timezone as utc_zone
+
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(utc_zone.utc)
+    return value.isoformat()
+
+
+def _data_file_sha256(data_file: "ProjectDataFile") -> Optional[str]:
+    """The SHA-256 of an upload's content, or ``None`` when it cannot be read."""
+
+    digest = hashlib.sha256()
+    try:
+        with data_file.file.storage.open(data_file.file.name, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return digest.hexdigest()
+
+
+def data_file_version(data_file: "ProjectDataFile", *, digest: Optional[bool] = None) -> Dict[str, Any]:
+    """What identifies the content of an upload as storage holds it now.
+
+    ``modified`` is the storage backend's modification time, the same value
+    the parse cache goes by, and ``size`` its size; either is ``None`` when
+    the backend cannot say. Where there is no modification time a ``sha256``
+    of the content is taken instead (or always, with ``digest=True``), so a
+    backend that reports no times still has something to compare.
+    """
+
+    storage = data_file.file.storage
+    name = data_file.file.name
+    try:
+        modified = _normalize_modified(storage.get_modified_time(name))
+    except Exception:  # pylint: disable=broad-except
+        modified = None
+    try:
+        size: Optional[int] = int(storage.size(name))
+    except Exception:  # pylint: disable=broad-except
+        size = None
+    version: Dict[str, Any] = {"modified": modified, "size": size}
+    if digest or (digest is None and modified is None):
+        version["sha256"] = _data_file_sha256(data_file)
+    return version
+
+
+def data_file_version_state(data_file: "ProjectDataFile", recorded: Any) -> str:
+    """Compare an upload with a version recorded earlier: ``same``, ``changed`` or ``unknown``.
+
+    ``unknown`` is when it cannot be established either way: nothing usable
+    was recorded, or the upload cannot be found or read now.
+    """
+
+    if not isinstance(recorded, Mapping):
+        return "unknown"
+    wanted_modified = _normalize_modified(recorded.get("modified"))
+    wanted_digest = recorded.get("sha256")
+    current = data_file_version(data_file, digest=False)
+    if wanted_modified and current["modified"]:
+        if current["modified"] != wanted_modified:
+            return "changed"
+        wanted_size = recorded.get("size")
+        if wanted_size is not None and current["size"] is not None and wanted_size != current["size"]:
+            return "changed"
+        return "same"
+    if wanted_digest:
+        found = _data_file_sha256(data_file)
+        if found is None:
+            return "unknown"
+        return "same" if found == wanted_digest else "changed"
+    return "unknown"
+
+
+def data_file_matches_version(data_file: "ProjectDataFile", recorded: Any) -> bool:
+    """``True`` only when the upload is shown to be the version recorded."""
+
+    return data_file_version_state(data_file, recorded) == "same"
+
+
 def resolve_project_type_name(project: "Project") -> Optional[str]:
     """Return the tier or type name the parsers read a legacy project under."""
 
@@ -6683,12 +6877,10 @@ def build_project_artifacts(
             firewall_cache_key = (
                 f"firewall_xml:{data_file.pk}:{'+'.join(effective_firewall_audits) or 'none'}"
             )
-            try:
-                firewall_modified = data_file.file.storage.get_modified_time(
-                    data_file.file.name
-                ).isoformat()
-            except Exception:  # pylint: disable=broad-except
-                firewall_modified = None
+            # Taken before the report is read: if it is replaced meanwhile,
+            # the results say they came from the older version and show as
+            # out of date, whichever content the read happened to get.
+            firewall_version = data_file_version(data_file)
             try:
                 # A failure raises, so it is never cached and never stored
                 # as a report with nothing in it.
@@ -6716,7 +6908,7 @@ def build_project_artifacts(
                 if (
                     isinstance(previous_source, dict)
                     and previous_source.get("file_id") == data_file.pk
-                    and firewall_modified in (None, previous_source.get("modified"))
+                    and data_file_version_state(data_file, previous_source) != "changed"
                     and "firewall_findings" in previous_artifacts
                 ):
                     # The same report, unreadable just now: what was read from
@@ -6746,7 +6938,7 @@ def build_project_artifacts(
             artifacts[FIREWALL_AUDITS_KEY] = list(effective_firewall_audits)
             artifacts[FIREWALL_SOURCE_KEY] = {
                 "file_id": data_file.pk,
-                "modified": firewall_modified,
+                **firewall_version,
                 "policy": "scope" if firewall_audits is not None else "tier",
             }
             if parsed_firewall_xml is not None:

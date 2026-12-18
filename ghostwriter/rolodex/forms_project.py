@@ -1543,6 +1543,12 @@ class ProjectForm(forms.ModelForm):
         if isinstance(scope, dict) and scope:
             payload["answers"] = ca_scope_rules.answers_from_record(scope)[0]
             payload["adjustments"] = ca_scope_rules.clean_adjustments(scope.get("adjustments"))
+            # The options the stored scope gives. The panel tells a box the
+            # analyst set from one that only follows the scope by comparing
+            # with these, as ``clean`` does when the form is saved.
+            resolved = scope.get("resolved")
+            if isinstance(resolved, dict) and isinstance(resolved.get("scoping"), dict):
+                payload["scoping"] = normalize_project_scoping(resolved["scoping"])
         if self.is_bound:
             # A form that failed validation is drawn again with what was
             # typed, including an answer that was left blank.
@@ -1560,6 +1566,10 @@ class ProjectForm(forms.ModelForm):
             elif isinstance(submitted, dict) and submitted:
                 payload["answers"] = ca_scope_rules.answers_from_record(submitted)[0]
                 payload["adjustments"] = ca_scope_rules.clean_adjustments(submitted.get("adjustments"))
+            if isinstance(submitted, dict) and isinstance(submitted.get("applied_scoping"), dict):
+                # Drawn again after an error: the boxes are as they were
+                # submitted, so what they are compared with is too.
+                payload["applied_scoping"] = normalize_project_scoping(submitted["applied_scoping"])
         return payload
 
     @staticmethod
@@ -1622,7 +1632,7 @@ class ProjectForm(forms.ModelForm):
         submitted = cleaned_data.get("ca_scope")
         cleaned_data["ca_scope"] = scope
         # ``Project.clean`` runs next and need not check the record again.
-        self.instance._ca_scope_validated = scope
+        self.instance.mark_ca_scope_validated(scope)
         if "scoping" in cleaned_data and "scoping" not in self.errors:
             # The checkboxes may have been set from answers older than the
             # ones just validated (a preview that had not come back). A box
