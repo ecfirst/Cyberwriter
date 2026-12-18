@@ -168,8 +168,11 @@ def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]
     ``ids``, those systems again under each scanner identifier that shares
     the title (empty for a scan stored before identifiers were kept);
     ``details``, each identifier's own severity and fix where the scan kept
-    them; and ``omitted``, how many identifiers were past the bound the scan
-    keeps one by one, with their worst severity.
+    them; ``omitted``, how many identifiers were past the bound the scan
+    keeps one by one, with their worst severity; ``unnamed``, the findings
+    that carried no identifier (their systems, worst severity, and ``fix``,
+    which is ``None`` when they do not share one); and ``itemized``, whether
+    the scan says these account for every finding of the title.
     """
 
     cap_systems = metrics.get("cap_systems")
@@ -182,10 +185,21 @@ def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]
         title = _key(entry.get("key") or entry.get("title"))
         if not title:
             continue
-        slot = recorded.setdefault(
-            title, {"systems": [], "ids": {}, "details": {}, "omitted": 0, "omitted_severity": None}
-        )
+        slot = recorded.get(title)
+        if slot is None:
+            slot = {
+                "systems": [],
+                "ids": {},
+                "details": {},
+                "omitted": 0,
+                "omitted_severity": None,
+                "unnamed": None,
+                "itemized": True,
+            }
+            recorded[title] = slot
         slot["systems"].extend(str(name) for name in entry["systems"] if name)
+        # Every record of the title has to say so for it to hold of them together.
+        slot["itemized"] = slot["itemized"] and entry.get("itemized") is True
         ids = entry.get("ids")
         if isinstance(ids, dict):
             for vulnerability_id, names in ids.items():
@@ -205,7 +219,88 @@ def _scan_systems(metrics: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]
             severity = coerce_score(omitted.get("severity"))
             if severity is not None and (slot["omitted_severity"] is None or severity > slot["omitted_severity"]):
                 slot["omitted_severity"] = severity
+        unnamed = entry.get("unnamed")
+        if isinstance(unnamed, dict):
+            names = unnamed.get("systems")
+            fix = _fix(unnamed) if "remediation" in unnamed else None
+            kept = slot["unnamed"]
+            if kept is None:
+                kept = {"systems": [], "severity": unnamed.get("severity"), "fix": fix}
+                slot["unnamed"] = kept
+            else:
+                if kept["fix"] is None or fix is None or _key(kept["fix"]) != _key(fix):
+                    kept["fix"] = None
+                if (coerce_score(unnamed.get("severity")) or 0.0) > (coerce_score(kept["severity"]) or 0.0):
+                    kept["severity"] = unnamed.get("severity")
+            kept["systems"].extend(str(name) for name in names or [] if name)
     return recorded
+
+
+def _fix(record: Dict[str, Any]) -> str:
+    return str(record.get("remediation") or "").strip()
+
+
+def _entry_ids(entry: Dict[str, Any]) -> List[str]:
+    return [str(value) for value in entry.get("ids") or [] if value]
+
+
+def _worst(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return max(entries, key=lambda item: coerce_score(item.get("severity")) or 0.0)
+
+
+def _one_finding(entry: Dict[str, Any]) -> bool:
+    """Whether a record of a title counts exactly one finding."""
+
+    count = entry.get("count")
+    return isinstance(count, int) and not isinstance(count, bool) and count == 1
+
+
+def _one_action(fixes: List[Optional[str]]) -> bool:
+    """Whether what a title covers is known to be one thing to fix.
+
+    ``fixes`` holds the fix of each thing found under the title, ``None``
+    where it cannot be told. One thing is one action whatever its fix. More
+    than one are one action only when every fix is known, is the same and
+    is not empty: two findings that each record no fix are not thereby known
+    to need the same one.
+    """
+
+    if not fixes or None in fixes:
+        return False
+    if len(fixes) == 1:
+        return True
+    return len({_key(fix) for fix in fixes}) == 1 and bool(_key(fixes[0]))
+
+
+def _accounts_for_every_finding(entries: List[Dict[str, Any]], by_id: Dict[str, List[str]], names: List[str]) -> bool:
+    """Whether a scan stored without ``itemized`` can still be shown to hold only identified findings.
+
+    The title's records count its findings; each identifier lists the
+    systems it was found on, and each of those is at least one finding. When
+    the two totals are equal there is exactly one finding for each system of
+    each identifier and none left over, so nothing under the title lacks an
+    identifier. When there are more findings than that, the rest may be an
+    identifier found twice on one system or a finding with no identifier:
+    the scan did not keep which.
+    """
+
+    findings = 0
+    named: set = set()
+    for entry in entries:
+        count = entry.get("count")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            return False
+        findings += count
+        named.update(_entry_ids(entry))
+    placed = 0
+    for vulnerability_id in names:
+        own = by_id.get(vulnerability_id)
+        if not own or vulnerability_id not in named:
+            # No systems kept for it, or no record of the title names it:
+            # the records and the identifiers do not describe the same findings.
+            return False
+        placed += len(set(own))
+    return findings == placed
 
 
 def _asset_key(label: Any) -> str:
@@ -227,25 +322,38 @@ def _scan_title_rows(
     it was seen at. A scan that kept no identifier gives one row for each,
     with the systems it found the title on. One that kept identifiers gives
     a row for each identifier, with only what is recorded for that
-    identifier: its own systems, and its own severity and fix where they
-    were kept. An identifier with no systems recorded says so, and is given
-    neither the title's whole list nor another identifier's. Systems that
-    belong to no identifier that was kept get a row of their own, without one.
+    identifier: its own systems, severity and fix. An identifier with no
+    systems recorded says so, and is given neither the title's whole list nor
+    another identifier's. Findings that carried no identifier get a row of
+    their own, without one, as do identifiers past the bound a scan keeps.
 
-    A fix is carried only by the identifier it was recorded for. A record
-    for the title holds the fix of whichever finding was read first, which
-    with several identifiers under one title is one of them and not the
-    others. So an identifier whose own details say it has no fix keeps none,
-    one with no details takes the title record's fix only when that record
-    can only be its own (it names that identifier alone, and no finding
-    without an identifier can have been read into it), and the row for
-    identifiers past the bound, whose fixes were not kept, has none. A fix that is not known is left empty, never
-    filled in from the title.
+    **Whose fix.** A record for the title holds the fix of whichever finding
+    was read first, which need not be the identifier it names: a finding
+    with no identifier, or another identifier, can share its title and
+    severity. So a fix is reported for an identifier only where it is known
+    to be its own:
 
-    ``reviewed_action`` on a row says whether a reviewed one-line action
-    filed under the title may stand for it. That holds while the title is
-    one thing to fix: a single identifier, or several whose recorded fixes
-    are the same. It does not when they differ or are not all known.
+    * the identifier's own details, where the scan kept them. An empty fix
+      there is the scan saying it has none, and stays empty;
+    * otherwise a record that names that identifier alone, and only when
+      nothing but that identifier's findings can be in it: the record
+      counts a single finding, or the title holds identified findings only.
+      A scan marked ``itemized`` says the latter itself. One stored before
+      that marker has to show it (``_accounts_for_every_finding``); that an
+      identifier is the only one named, or was found on all the title's
+      systems, does not.
+
+    Anything else is left empty, never filled in from the title: the row for
+    identifiers past the bound, whose fixes were not kept; findings without
+    an identifier in a scan that did not record them apart; an identifier
+    whose only record is shared. Processing the scan again records all of it.
+
+    **Reviewed actions.** ``reviewed_action`` on a row says whether a
+    reviewed one-line action filed under the title may stand for it. It may
+    only when everything the scan found under the title is known to be one
+    thing to fix (``_one_action``), counting the findings without an
+    identifier and the identifiers past the bound, not just the identifiers
+    that have rows.
 
     Distilled into actions, a row is named for its fix and carries no
     identifier, so that every vulnerability one action corrects counts
@@ -253,15 +361,14 @@ def _scan_title_rows(
     toward no action.
     """
 
-    def row(entry_like, vulnerability_id, systems, known, reviewed=True, **extra):
-        action = str(entry_like.get("remediation") or "").strip()
+    def row(severity, action, vulnerability_id, systems, known, reviewed, **extra):
         issue = f"Action needed: {action}" if distilled and action else title
         return dict(
             {
                 "section": "nexpose",
                 "scope": scope,
-                "score": entry_like.get("severity"),
-                "numeric_score": coerce_score(entry_like.get("severity")),
+                "score": severity,
+                "numeric_score": coerce_score(severity),
                 "issue": issue,
                 "title": title,
                 "recommendation": action,
@@ -279,101 +386,109 @@ def _scan_title_rows(
     details = recorded["details"] if recorded else {}
     omitted = recorded["omitted"] if recorded else 0
     title_systems = list(recorded["systems"]) if recorded else []
+    itemized = bool(recorded and recorded["itemized"])
+    # Findings without an identifier, where the scan recorded them apart.
+    apart = recorded["unnamed"] if itemized else None
 
-    # Every identifier known for the title, each under the record that names it.
-    named: List[Tuple[str, Optional[Dict[str, Any]]]] = []
-    seen: set = set()
+    # Every identifier known for the title.
+    names: List[str] = []
     for entry in entries:
-        for value in entry.get("ids") or []:
-            vulnerability_id = str(value or "")
-            if vulnerability_id and vulnerability_id not in seen:
-                seen.add(vulnerability_id)
-                named.append((vulnerability_id, entry))
+        for vulnerability_id in _entry_ids(entry):
+            if vulnerability_id not in names:
+                names.append(vulnerability_id)
     for vulnerability_id in by_id:
-        if vulnerability_id not in seen:
-            seen.add(vulnerability_id)
-            # Systems are recorded for it, and no record of the title names it.
-            named.append((vulnerability_id, None))
+        if vulnerability_id not in names:
+            names.append(vulnerability_id)
 
-    if not named:
-        # Stored before identifiers were kept: the title is all there is.
-        return [row(entry, "", title_systems, recorded is not None) for entry in entries]
+    if not names:
+        # No identifier was kept: the title's own records are all there is.
+        reviewed = _one_action([_fix(entry) for entry in entries])
+        return [
+            row(entry.get("severity"), _fix(entry), "", title_systems, recorded is not None, reviewed)
+            for entry in entries
+        ]
 
-    if len(named) == 1 and not omitted:
-        vulnerability_id, entry = named[0]
-        own = by_id.get(vulnerability_id)
-        if entry is not None and vulnerability_id not in details and (
-            own is None or {_asset_key(name) for name in own} == {_asset_key(name) for name in title_systems}
-        ):
-            # The title's only identifier, with nothing recorded apart from
-            # it: every record of the title is this identifier.
-            return [row(item, vulnerability_id, title_systems, recorded is not None) for item in entries]
+    # Whether every finding under the title is known to belong to an
+    # identifier that was kept.
+    if itemized:
+        complete = apart is None and not omitted
+    else:
+        complete = not omitted and _accounts_for_every_finding(entries, by_id, names)
 
-    worst_entry = max(entries, key=lambda item: coerce_score(item.get("severity")) or 0.0)
-    covered = {_asset_key(name) for vulnerability_id, _entry in named for name in by_id.get(vulnerability_id) or []}
-    # Systems found with the title under no identifier that was kept, and the
-    # records of the title that name no identifier.
-    rest = [name for name in title_systems if _asset_key(name) not in covered]
-    unnamed = [item for item in entries if not item.get("ids")]
-    # An identifier named by the scan with no systems recorded for it: the
-    # systems left over may be its own, so they say nothing about the rest.
-    unmapped = any(by_id.get(vulnerability_id) is None for vulnerability_id, _entry in named)
-    # Whether a finding without an identifier may share a record that names one.
-    shared_with_unnamed = bool(rest) and not unmapped and not unnamed
-
-    # What is recorded for each identifier itself. ``None`` for a fix that
-    # cannot be told: the only record of it is shared with another identifier.
-    described: List[Tuple[str, Dict[str, Any], Optional[str]]] = []
-    for vulnerability_id, entry in named:
+    # What is recorded for each identifier itself; ``None`` for a fix that cannot be told.
+    described: List[Tuple[str, Any, Optional[str]]] = []
+    for vulnerability_id in names:
+        naming = [entry for entry in entries if vulnerability_id in _entry_ids(entry)]
         detail = details.get(vulnerability_id)
         detail = detail if isinstance(detail, dict) else {}
-        severity = detail.get("severity", (entry or worst_entry).get("severity"))
+        severity = detail.get("severity", _worst(naming or entries).get("severity"))
         fix: Optional[str] = None
         if "remediation" in detail:
-            # Its own, as recorded. An empty one is the scan saying it has none.
-            fix = str(detail.get("remediation") or "").strip()
-        elif (
-            entry is not None
-            and [str(value) for value in entry.get("ids") or [] if value] == [vulnerability_id]
-            and not shared_with_unnamed
-        ):
-            # No details of its own (a scan stored before they were kept):
-            # the title record that names it alone is its record, unless
-            # findings without an identifier may have been read into it too.
-            fix = str(entry.get("remediation") or "").strip()
-        described.append((vulnerability_id, {"severity": severity, "remediation": fix or ""}, fix))
+            fix = _fix(detail)
+        else:
+            alone = [
+                entry
+                for entry in naming
+                if _entry_ids(entry) == [vulnerability_id] and (complete or _one_finding(entry))
+            ]
+            if alone:
+                fix = _fix(_worst(alone))
+        described.append((vulnerability_id, severity, fix))
 
-    fixes = {fix for _vulnerability_id, _record, fix in described}
-    # One title, one thing to fix: every identifier's fix is known and the same.
-    uniform = not omitted and None not in fixes and len(fixes) == 1
+    # Everything found under the title, for whether it is one thing to fix.
+    found: List[Optional[str]] = [fix for _vulnerability_id, _severity, fix in described]
+    if omitted:
+        found.append(None)
+    if apart is not None:
+        found.append(apart["fix"])
+    elif not itemized and not complete:
+        # Findings without an identifier cannot be ruled out, nor their fix told.
+        found.append(None)
+    reviewed = _one_action(found)
 
     rows: List[Dict[str, Any]] = []
-    for vulnerability_id, record, _fix in described:
+    covered: set = set()
+    unmapped = False
+    for vulnerability_id, severity, fix in described:
         own = by_id.get(vulnerability_id)
         if own is None:
             # Named by the scan, with no systems recorded for it.
-            rows.append(row(record, vulnerability_id, [], False, reviewed=uniform))
+            unmapped = True
+            rows.append(row(severity, fix or "", vulnerability_id, [], False, reviewed))
             continue
-        rows.append(row(record, vulnerability_id, own, True, reviewed=uniform))
+        covered.update(_asset_key(name) for name in own)
+        rows.append(row(severity, fix or "", vulnerability_id, own, True, reviewed))
 
-    if (rest and not unmapped) or omitted:
-        # Reported for the title, never handed to an identifier. With
-        # identifiers past the bound, these are a floor, not the count.
-        worst = max(unnamed or entries, key=lambda item: coerce_score(item.get("severity")) or 0.0)
-        record = {"severity": worst.get("severity"), "remediation": ""}
-        reviewed = False
-        if omitted:
-            # Which fix the identifiers past the bound need was not kept, so
-            # the row has none and counts toward no action: not a kept
-            # identifier's, and not one filed under the title.
-            if recorded and recorded.get("omitted_severity") is not None:
-                record["severity"] = recorded["omitted_severity"]
-        elif unnamed:
-            # A record of the title that names no identifier describes
-            # findings that had none, which is what these systems are.
-            record["remediation"] = str(worst.get("remediation") or "").strip()
-            reviewed = uniform and fixes == {record["remediation"]}
-        rows.append(row(record, "", rest, not omitted, reviewed=reviewed, identifiers_omitted=omitted))
+    # Systems found with the title under no identifier that was kept.
+    rest = [name for name in title_systems if _asset_key(name) not in covered]
+    unnamed_entries = [entry for entry in entries if not _entry_ids(entry)]
+
+    if omitted:
+        # Identifiers past the bound. Which fix they need was not kept, so
+        # the row has none and counts toward no action; its systems are a
+        # floor, not the count. Findings without an identifier are reported
+        # with them, so their fix is not handed to these either.
+        severity = recorded["omitted_severity"] if recorded else None
+        if severity is None:
+            severity = _worst(unnamed_entries or entries).get("severity")
+        if apart is not None and (coerce_score(apart["severity"]) or 0.0) > (coerce_score(severity) or 0.0):
+            severity = apart["severity"]
+        rows.append(row(severity, "", "", rest, False, False, identifiers_omitted=omitted))
+    elif apart is not None:
+        # Recorded apart by the scan: their own systems, severity and fix.
+        systems = list(apart["systems"])
+        listed = {_asset_key(name) for name in systems}
+        stray = [name for name in rest if _asset_key(name) not in listed]
+        if stray:
+            # Systems the scan's own records do not place: nothing is said of their fix.
+            rows.append(row(apart["severity"], "", "", systems + stray, False, False, identifiers_omitted=0))
+        else:
+            rows.append(row(apart["severity"], apart["fix"] or "", "", systems, True, reviewed, identifiers_omitted=0))
+    elif rest and not unmapped:
+        # Reported for the title, never handed to an identifier. The scan did
+        # not record these findings apart, so whose fix a record holds is not known.
+        severity = _worst(unnamed_entries or entries).get("severity")
+        rows.append(row(severity, "", "", rest, True, False, identifiers_omitted=0))
     return rows
 
 
@@ -529,9 +644,10 @@ def rank_express_rows(
     (highest first), systems affected (most first), then issue text.
 
     ``action`` is the reviewed one-line action for the issue where there is
-    one and the row allows it (see ``_scan_title_rows``), otherwise the
-    finding's own recommendation, shortened. It is empty when neither is
-    known. It is never another finding's.
+    one and every row grouped into the finding allows it and maps to the
+    same one (see ``_scan_title_rows``); otherwise the finding's own
+    recommendation, shortened. It is empty when neither is known. It is
+    never another finding's.
     """
 
     title_scopes = title_scopes or {}
@@ -567,7 +683,7 @@ def rank_express_rows(
                 "unknown": False,
                 "vulnerability_id": vulnerability_id,
                 "recommendation": "",
-                "lookup_keys": [],
+                "reviewed": [],
             }
             grouped[group_key] = finding
 
@@ -586,14 +702,17 @@ def rank_express_rows(
         if not systems or row.get("systems_known") is False:
             # A row that names no system, or a scan stored without them.
             finding["unknown"] = True
-        # A reviewed action is looked up by title. A row whose title covers
-        # identifiers with different or unknown fixes gives no key: an action
-        # filed under the title is not known to be this row's.
+        # The reviewed action each row may take: looked up by its own title,
+        # or ``None`` for a row that may take none (see ``_scan_title_rows``).
+        reviewed: Optional[str] = None
         if row.get("reviewed_action", True):
+            reviewed = ""
             for text in (row.get("title"), issue):
                 lookup_key = _key(text)
-                if lookup_key and lookup_key not in finding["lookup_keys"]:
-                    finding["lookup_keys"].append(lookup_key)
+                reviewed = short_actions.get((section, lookup_key)) or short_actions.get(("", lookup_key)) or ""
+                if reviewed:
+                    break
+        finding["reviewed"].append(reviewed)
 
     findings: List[Dict[str, Any]] = []
     for finding in grouped.values():
@@ -609,11 +728,11 @@ def rank_express_rows(
             affected_label = f"At least {named}"
         else:
             affected_label = AFFECTED_UNKNOWN_LABEL
-        action = ""
-        for lookup_key in finding["lookup_keys"]:
-            action = short_actions.get((finding["section"], lookup_key)) or short_actions.get(("", lookup_key)) or ""
-            if action:
-                break
+        # A reviewed action stands for a finding only when every row in it
+        # may take one and they all take the same. A finding distilled from
+        # several titles is not given the action reviewed for one of them.
+        reviewed_actions = set(finding["reviewed"])
+        action = reviewed_actions.pop() if len(reviewed_actions) == 1 else ""
         if not action:
             action = shorten_action(finding["recommendation"])
         findings.append(

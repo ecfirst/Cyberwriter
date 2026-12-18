@@ -1,0 +1,449 @@
+{
+  "about": "Nexpose scan metrics as stored by _build_nexpose_metrics_payload at commit 0ff78f4011d03022d4315950fdfac7c645d582f0, before a scan recorded findings without an identifier apart from the rest ('itemized'). Each case holds the synthetic findings it was built from and the two metrics keys the Express summary reads, unedited. Do not regenerate with a later parser: the point is the shape that is already in databases.",
+  "cases": {
+    "unnamed_first_same_severity": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Remove B."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Remove B.",
+            "category": "",
+            "severity": 6,
+            "count": 2,
+            "ids": [
+              "id-a"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "named_first_same_severity": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Remove B."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Upgrade A.",
+            "category": "",
+            "severity": 6,
+            "count": 2,
+            "ids": [
+              "id-a"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "unnamed_other_system_same_severity": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "",
+          "Asset IP Address": "10.0.0.2",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Remove B."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Remove B.",
+            "category": "",
+            "severity": 6,
+            "count": 2,
+            "ids": [
+              "id-a"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.2",
+              "10.0.0.1"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "unnamed_other_severity": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "9",
+          "Solution": "Upgrade A."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "",
+          "Asset IP Address": "10.0.0.2",
+          "Vulnerability Severity Level": "5",
+          "Solution": "Remove B."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "High",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Upgrade A.",
+            "category": "",
+            "severity": 9,
+            "count": 1,
+            "ids": [
+              "id-a"
+            ]
+          },
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Remove B.",
+            "category": "",
+            "severity": 5,
+            "count": 1
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1",
+              "10.0.0.2"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "one_identifier_alone": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.2",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Upgrade A.",
+            "category": "",
+            "severity": 6,
+            "count": 2,
+            "ids": [
+              "id-a"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1",
+              "10.0.0.2"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1",
+                "10.0.0.2"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "one_identifier_twice_on_one_system": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A.",
+          "Service Port": "443"
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A.",
+          "Service Port": "8443"
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Upgrade A.",
+            "category": "",
+            "severity": 6,
+            "count": 2,
+            "ids": [
+              "id-a"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "two_identifiers": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-b",
+          "Asset IP Address": "10.0.0.2",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Remove B."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Upgrade A.",
+            "category": "",
+            "severity": 6,
+            "count": 2,
+            "ids": [
+              "id-a",
+              "id-b"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1",
+              "10.0.0.2"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ],
+              "id-b": [
+                "10.0.0.2"
+              ]
+            },
+            "id_details": {
+              "id-a": {
+                "severity": 6,
+                "remediation": "Upgrade A.",
+                "impact": "",
+                "category": ""
+              },
+              "id-b": {
+                "severity": 6,
+                "remediation": "Remove B.",
+                "impact": "",
+                "category": ""
+              }
+            }
+          }
+        ]
+      }
+    },
+    "two_identifiers_and_unnamed": {
+      "findings": [
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-a",
+          "Asset IP Address": "10.0.0.1",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "id-b",
+          "Asset IP Address": "10.0.0.2",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Upgrade A."
+        },
+        {
+          "Vulnerability Title": "Shared title",
+          "Vulnerability ID": "",
+          "Asset IP Address": "10.0.0.2",
+          "Vulnerability Severity Level": "6",
+          "Solution": "Remove B."
+        }
+      ],
+      "metrics": {
+        "unique_issues": [
+          {
+            "risk": "Medium",
+            "issue": "Shared title",
+            "impact": "",
+            "remediation": "Upgrade A.",
+            "category": "",
+            "severity": 6,
+            "count": 3,
+            "ids": [
+              "id-a",
+              "id-b"
+            ]
+          }
+        ],
+        "cap_systems": [
+          {
+            "key": "shared title",
+            "title": "Shared title",
+            "systems": [
+              "10.0.0.1",
+              "10.0.0.2"
+            ],
+            "ids": {
+              "id-a": [
+                "10.0.0.1"
+              ],
+              "id-b": [
+                "10.0.0.2"
+              ]
+            },
+            "id_details": {
+              "id-a": {
+                "severity": 6,
+                "remediation": "Upgrade A.",
+                "impact": "",
+                "category": ""
+              },
+              "id-b": {
+                "severity": 6,
+                "remediation": "Upgrade A.",
+                "impact": "",
+                "category": ""
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

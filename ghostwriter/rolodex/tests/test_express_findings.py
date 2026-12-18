@@ -646,8 +646,8 @@ class IdentifierProvenanceTests(TestCase):
     def test_an_identifier_without_systems_is_not_given_anothers(self):
         metrics = {
             "unique_issues": [
-                {"issue": "Same title", "severity": 9, "remediation": "Update A", "ids": ["id-a"]},
-                {"issue": "Same title", "severity": 5, "remediation": "Update B", "ids": ["id-b"]},
+                {"issue": "Same title", "severity": 9, "remediation": "Update A", "ids": ["id-a"], "count": 1},
+                {"issue": "Same title", "severity": 5, "remediation": "Update B", "ids": ["id-b"], "count": 1},
             ],
             "cap_systems": [
                 {"title": "Same title", "systems": ["10.0.0.1", "10.0.0.2"], "ids": {"id-a": ["10.0.0.1"]}},
@@ -672,8 +672,8 @@ class IdentifierProvenanceTests(TestCase):
     def test_distilled_actions_are_not_split_by_identifier(self):
         metrics = {
             "unique_issues": [
-                {"issue": "Old Apache", "severity": 7, "remediation": "Patch", "ids": ["apache"]},
-                {"issue": "Old PHP", "severity": 5, "remediation": "Patch", "ids": ["php"]},
+                {"issue": "Old Apache", "severity": 7, "remediation": "Patch", "ids": ["apache"], "count": 1},
+                {"issue": "Old PHP", "severity": 5, "remediation": "Patch", "ids": ["php"], "count": 1},
             ],
             "cap_systems": [
                 {"title": "Old Apache", "systems": ["10.0.0.1"], "ids": {"apache": ["10.0.0.1"]}},
@@ -931,7 +931,9 @@ class RemediationAttributionTests(TestCase):
     def test_a_fix_is_taken_from_the_title_record_only_when_it_names_that_identifier_alone(self):
         """Metrics with identifiers and no details for them, as a scan stored before those were kept."""
         shared = {
-            "unique_issues": [{"issue": self.TITLE, "severity": 6, "remediation": "Fix A.", "ids": ["id-a", "id-b"]}],
+            "unique_issues": [
+                {"issue": self.TITLE, "severity": 6, "remediation": "Fix A.", "ids": ["id-a", "id-b"], "count": 2},
+            ],
             "cap_systems": [
                 {"title": self.TITLE, "systems": ["10.0.0.1", "10.0.0.2"],
                  "ids": {"id-a": ["10.0.0.1"], "id-b": ["10.0.0.2"]}},
@@ -945,8 +947,8 @@ class RemediationAttributionTests(TestCase):
 
         apart = {
             "unique_issues": [
-                {"issue": self.TITLE, "severity": 9, "remediation": "Fix A.", "ids": ["id-a"]},
-                {"issue": self.TITLE, "severity": 5, "remediation": "Fix B.", "ids": ["id-b"]},
+                {"issue": self.TITLE, "severity": 9, "remediation": "Fix A.", "ids": ["id-a"], "count": 1},
+                {"issue": self.TITLE, "severity": 5, "remediation": "Fix B.", "ids": ["id-b"], "count": 1},
             ],
             "cap_systems": shared["cap_systems"],
         }
@@ -955,29 +957,40 @@ class RemediationAttributionTests(TestCase):
 
         # Systems recorded under an identifier that no record of the title names.
         stray = {
-            "unique_issues": [{"issue": self.TITLE, "severity": 6, "remediation": "Fix A.", "ids": ["id-a"]}],
+            "unique_issues": [
+                {"issue": self.TITLE, "severity": 6, "remediation": "Fix A.", "ids": ["id-a"], "count": 1},
+            ],
             "cap_systems": shared["cap_systems"],
         }
         self.assertEqual({row["vulnerability_id"]: row["recommendation"] for row in self.rows(stray)},
                          {"id-a": "Fix A.", "id-b": ""})
+        # A record of more than one finding that names it alone may hold others too.
+        stray["unique_issues"][0]["count"] = 2
+        self.assertEqual({row["vulnerability_id"]: row["recommendation"] for row in self.rows(stray)},
+                         {"id-a": "", "id-b": ""})
 
-    def test_systems_under_no_identifier_do_not_take_an_identifiers_fix(self):
+    def test_findings_without_an_identifier_keep_their_own_fix_and_never_an_identifiers(self):
         both = built(
             scanned("Default page", "page-1", "10.0.0.1", 4, "Remove it."),
             scanned("Default page", "", "10.0.0.2", 4, "Restrict it."),
         )
+        # One record for the title and severity; the scan records the two apart beside it.
+        self.assertEqual(len(both["unique_issues"]), 1)
+        self.assertEqual(
+            both["cap_systems"][0]["unnamed"],
+            {"systems": ["10.0.0.2"], "severity": 4, "remediation": "Restrict it."},
+        )
         rows = {row["vulnerability_id"]: row for row in self.rows(both)}
-        self.assertEqual(rows["page-1"]["recommendation"], "Remove it.")
-        # Recorded with the identifier's findings, at the same severity: not known to be theirs.
-        self.assertEqual((rows[""]["systems"], rows[""]["recommendation"]), (["10.0.0.2"], ""))
+        self.assertEqual((rows["page-1"]["systems"], rows["page-1"]["recommendation"]), (["10.0.0.1"], "Remove it."))
+        self.assertEqual((rows[""]["systems"], rows[""]["recommendation"]), (["10.0.0.2"], "Restrict it."))
 
         apart = built(
             scanned("Default page", "page-1", "10.0.0.1", 6, "Remove it."),
             scanned("Default page", "", "10.0.0.2", 4, "Restrict it."),
         )
         rows = {row["vulnerability_id"]: row for row in self.rows(apart)}
-        # A record of its own, naming no identifier: that is theirs.
         self.assertEqual((rows[""]["recommendation"], rows[""]["numeric_score"]), ("Restrict it.", 4.0))
+        self.assertEqual((rows["page-1"]["recommendation"], rows["page-1"]["numeric_score"]), ("Remove it.", 6.0))
 
     def test_an_identifier_keeps_its_own_fix_whichever_finding_was_read_first(self):
         """A finding with no identifier, read first, puts its fix in the title's record."""
@@ -989,24 +1002,21 @@ class RemediationAttributionTests(TestCase):
         self.assertEqual(metrics["cap_systems"][0]["id_details"]["page-1"]["remediation"], "Remove it.")
         rows = {row["vulnerability_id"]: row for row in self.rows(metrics)}
         self.assertEqual((rows["page-1"]["recommendation"], rows["page-1"]["systems"]), ("Remove it.", ["10.0.0.1"]))
-        self.assertEqual((rows[""]["recommendation"], rows[""]["systems"]), ("", ["10.0.0.2"]))
-        # On the same system the identifier is the finding reported, with its own fix.
+        self.assertEqual((rows[""]["recommendation"], rows[""]["systems"]), ("Restrict it.", ["10.0.0.2"]))
+        # On the same system both are reported, each with its own fix: sharing a system proves nothing.
         same_host = built(
             scanned("Default page", "", "10.0.0.1", 4, "Restrict it."),
             scanned("Default page", "page-1", "10.0.0.1", 4, "Remove it."),
         )
         self.assertEqual(
-            [(row["vulnerability_id"], row["recommendation"]) for row in self.rows(same_host)],
-            [("page-1", "Remove it.")],
+            [(row["vulnerability_id"], row["recommendation"], row["systems"]) for row in self.rows(same_host)],
+            [("page-1", "Remove it.", ["10.0.0.1"]), ("", "Restrict it.", ["10.0.0.1"])],
         )
-        # Stored before details were kept: whose fix the record holds cannot be told.
-        for entry in metrics["cap_systems"]:
-            entry.pop("id_details")
-        rows = {row["vulnerability_id"]: row["recommendation"] for row in self.rows(metrics)}
-        self.assertEqual(rows, {"page-1": "", "": ""})
-        # A title with one identifier and nothing else still keeps no separate details.
+        # A title with one identifier and nothing else keeps no separate details: the scan
+        # says its records hold nothing else, so they are that identifier's.
         alone = built(scanned("Default page", "page-1", "10.0.0.1", 4, "Remove it."))
         self.assertNotIn("id_details", alone["cap_systems"][0])
+        self.assertIs(alone["cap_systems"][0]["itemized"], True)
         self.assertEqual([row["recommendation"] for row in self.rows(alone)], ["Remove it."])
 
     # -- identifiers past the bound -------------------------------------------
@@ -1160,3 +1170,448 @@ class RemediationAttributionTests(TestCase):
         project.data_artifacts = {"internal_nexpose_metrics": self.one_blank()}
         project.save()
         self.assertEqual(build_express_findings(project)["top"], [])
+
+
+def general_action(title, short_action):
+    return GeneralCapMapping.objects.create(
+        issue_text=title, recommendation_text="General.", score=5, short_action=short_action,
+    )
+
+
+def told(findings):
+    """What a reader is told for each finding: issue, identifier, action, systems, risk."""
+
+    return sorted(
+        (f["issue"], f["vulnerability_id"], f["action"], f["affected_label"], f["risk"]) for f in findings
+    )
+
+
+class MixedIdentifierTests(TestCase):
+    """CW-04-A, fifth review: a title is one thing to fix only if everything found under it is."""
+
+    project = ScanProvenanceTests.project
+    rows = RemediationAttributionTests.rows
+    internal = RemediationAttributionTests.internal
+    actions = RemediationAttributionTests.actions
+    TITLE = "Shared title"
+
+    def mixed(self):
+        """The reviewed case: an identifier, and a finding without one that needs something else."""
+
+        return built(
+            scanned(self.TITLE, "id-a", "10.0.0.1", 9, "Upgrade A."),
+            scanned(self.TITLE, "", "10.0.0.2", 5, "Remove B."),
+        )
+
+    def assert_each_keeps_its_own(self, metrics=None):
+        metrics = metrics or self.mixed()
+        self.assertEqual(
+            told(self.internal(metrics)),
+            [
+                (self.TITLE, "", "Remove B.", "1", "Medium"),
+                (self.TITLE, "id-a", "Upgrade A.", "1", "High"),
+            ],
+        )
+        # Distilled, the action a finding is named for is the action it reports.
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [
+                ("Action needed: Remove B.", "", "Remove B.", "1", "Medium"),
+                ("Action needed: Upgrade A.", "", "Upgrade A.", "1", "High"),
+            ],
+        )
+
+    def test_without_a_reviewed_action(self):
+        self.assert_each_keeps_its_own()
+
+    def test_a_reviewed_vulnerability_action_does_not_replace_the_identifiers_fix(self):
+        """The reviewed defect: id-a was told "Reviewed: remove B."."""
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        self.assert_each_keeps_its_own()
+
+    def test_a_reviewed_general_action_does_not_replace_the_identifiers_fix(self):
+        general_action(self.TITLE, "Reviewed: remove B.")
+        self.assert_each_keeps_its_own()
+
+    def test_at_one_severity_on_one_system_or_two_in_either_order(self):
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        named = scanned(self.TITLE, "id-a", "10.0.0.1", 6, "Upgrade A.")
+        for address in ("10.0.0.1", "10.0.0.2"):
+            unnamed = scanned(self.TITLE, "", address, 6, "Remove B.")
+            for order in ((named, unnamed), (unnamed, named)):
+                with self.subTest(address=address, first=order[0]["Vulnerability ID"] or "unnamed"):
+                    metrics = built(*order)
+                    # One record for the title, holding whichever fix was read first.
+                    self.assertEqual(len(metrics["unique_issues"]), 1)
+                    self.assertEqual(
+                        told(self.internal(metrics)),
+                        [
+                            (self.TITLE, "", "Remove B.", "1", "Medium"),
+                            (self.TITLE, "id-a", "Upgrade A.", "1", "Medium"),
+                        ],
+                    )
+                    self.assertEqual(
+                        told(self.internal(metrics, distilled=True)),
+                        [
+                            ("Action needed: Remove B.", "", "Remove B.", "1", "Medium"),
+                            ("Action needed: Upgrade A.", "", "Upgrade A.", "1", "Medium"),
+                        ],
+                    )
+
+    def test_a_finding_without_an_identifier_or_a_fix(self):
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        metrics = built(
+            scanned(self.TITLE, "id-a", "10.0.0.1", 9, "Upgrade A."),
+            scanned(self.TITLE, "", "10.0.0.2", 5, ""),
+        )
+        self.assertEqual(
+            told(self.internal(metrics)),
+            [(self.TITLE, "", "", "1", "Medium"), (self.TITLE, "id-a", "Upgrade A.", "1", "High")],
+        )
+        # Its system counts toward no action.
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [("Action needed: Upgrade A.", "", "Upgrade A.", "1", "High"), (self.TITLE, "", "", "1", "Medium")],
+        )
+
+    def test_findings_without_an_identifier_that_need_different_fixes(self):
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        metrics = built(
+            scanned(self.TITLE, "id-a", "10.0.0.1", 9, "Upgrade A."),
+            scanned(self.TITLE, "", "10.0.0.2", 5, "Remove B."),
+            scanned(self.TITLE, "", "10.0.0.3", 5, "Remove C."),
+        )
+        # Which of their systems needs which was not kept, so the scan records no fix for them.
+        self.assertEqual(metrics["cap_systems"][0]["unnamed"], {"systems": ["10.0.0.2", "10.0.0.3"], "severity": 5})
+        for distilled in (False, True):
+            with self.subTest(distilled=distilled):
+                found = self.internal(metrics, distilled=distilled)
+                rest = [f for f in found if f["issue"] == self.TITLE and not f["vulnerability_id"]]
+                self.assertEqual([(f["action"], f["affected_label"]) for f in rest], [("", "2")])
+                self.assertEqual([f["action"] for f in found if f not in rest], ["Upgrade A."])
+                self.assertNotIn("Remove", self.actions(found))
+                self.assertNotIn("Reviewed", self.actions(found))
+
+    def test_a_title_that_is_one_thing_to_fix_keeps_its_reviewed_action(self):
+        matrix_entry(self.TITLE, "Reviewed: fix it.")
+        metrics = built(
+            scanned(self.TITLE, "id-a", "10.0.0.1", 9, "Fix it."),
+            scanned(self.TITLE, "", "10.0.0.2", 5, "Fix it."),
+        )
+        self.assertEqual(
+            told(self.internal(metrics)),
+            [
+                (self.TITLE, "", "Reviewed: fix it.", "1", "Medium"),
+                (self.TITLE, "id-a", "Reviewed: fix it.", "1", "High"),
+            ],
+        )
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [("Action needed: Fix it.", "", "Reviewed: fix it.", "2", "High")],
+        )
+
+    def test_several_identifiers_with_no_fix_are_not_known_to_share_one(self):
+        matrix_entry(self.TITLE, "Reviewed: fix it.")
+        blank = built(
+            scanned(self.TITLE, "id-a", "10.0.0.1", 6, ""),
+            scanned(self.TITLE, "id-b", "10.0.0.2", 6, ""),
+        )
+        for distilled in (False, True):
+            with self.subTest(distilled=distilled):
+                self.assertEqual({f["action"] for f in self.internal(blank, distilled=distilled)}, {""})
+        # One identifier with no fix is one thing, and the action reviewed for its title is its.
+        alone = built(scanned(self.TITLE, "id-a", "10.0.0.1", 6, ""))
+        self.assertEqual(told(self.internal(alone)), [(self.TITLE, "id-a", "Reviewed: fix it.", "1", "Medium")])
+
+    def test_records_of_a_title_without_identifiers_that_name_different_fixes(self):
+        matrix_entry(self.TITLE, "Reviewed: fix it.")
+        different = scan(
+            (self.TITLE, 9, "Fix X.", ["10.0.0.1"]),
+            (self.TITLE, 5, "Fix Y.", ["10.0.0.2"]),
+        )
+        self.assertEqual(told(self.internal(different)), [(self.TITLE, "", "Fix X.", "2", "High")])
+        self.assertNotIn("Reviewed", self.actions(self.internal(different, distilled=True)))
+        same = scan(
+            (self.TITLE, 9, "Fix X.", ["10.0.0.1"]),
+            (self.TITLE, 5, "Fix X.", ["10.0.0.2"]),
+        )
+        self.assertEqual(told(self.internal(same)), [(self.TITLE, "", "Reviewed: fix it.", "2", "High")])
+
+    def test_identifiers_past_the_bound_beside_a_finding_without_one(self):
+        from ghostwriter.rolodex import data_parsers
+
+        bound = data_parsers._NEXPOSE_IDS_PER_TITLE_MAX  # pylint: disable=protected-access
+        matrix_entry("Missing patch", "Reviewed: patch it.")
+        findings = [scanned("Missing patch", f"kb-{n:03d}", f"10.0.1.{n}", 5, "Fix A.") for n in range(bound)]
+        findings += [
+            scanned("Missing patch", "kb-late", "10.0.2.1", 9, "Rebuild the host."),
+            scanned("Missing patch", "", "10.0.3.1", 7, "Remove B."),
+        ]
+        metrics = built(*findings)
+        entry = metrics["cap_systems"][0]
+        self.assertEqual(entry["ids_omitted"], {"count": 1, "severity": 9})
+        self.assertEqual(entry["unnamed"], {"systems": ["10.0.3.1"], "severity": 7, "remediation": "Remove B."})
+        # One row for both, so neither is told the other's fix: it has none.
+        rest = [row for row in self.rows(metrics) if not row["vulnerability_id"]]
+        self.assertEqual(len(rest), 1)
+        self.assertEqual((rest[0]["recommendation"], rest[0]["reviewed_action"]), ("", False))
+        self.assertEqual((sorted(rest[0]["systems"]), rest[0]["systems_known"]), (["10.0.2.1", "10.0.3.1"], False))
+        self.assertEqual((rest[0]["numeric_score"], rest[0]["identifiers_omitted"]), (9.0, 1))
+        for distilled in (False, True):
+            with self.subTest(distilled=distilled):
+                found = self.internal(metrics, distilled=distilled)
+                first = found[0]
+                self.assertEqual(
+                    (first["issue"], first["action"], first["affected_label"], first["risk"]),
+                    ("Missing patch", "", "At least 2", "High"),
+                )
+                self.assertNotIn("Reviewed", self.actions(found))
+                self.assertNotIn("Remove B", self.actions(found))
+                self.assertEqual({f["action"] for f in found[1:]}, {"Fix A."})
+
+    def test_a_finding_distilled_from_several_titles_takes_no_one_titles_reviewed_action(self):
+        matrix_entry("Old Apache", "Reviewed: upgrade Apache.")
+        metrics = built(
+            scanned("Old Apache", "apache", "10.0.0.1", 7, "Apply vendor patches."),
+            scanned("Old PHP", "php", "10.0.0.2", 5, "Apply vendor patches."),
+        )
+        # Apart, each title has its own: the reviewed one, and the scan's.
+        self.assertEqual(
+            told(self.internal(metrics)),
+            [
+                ("Old Apache", "apache", "Reviewed: upgrade Apache.", "1", "Medium"),
+                ("Old PHP", "php", "Apply vendor patches.", "1", "Medium"),
+            ],
+        )
+        # As one action for both, it is the action they share, not the one reviewed for Apache.
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [("Action needed: Apply vendor patches.", "", "Apply vendor patches.", "2", "Medium")],
+        )
+        matrix_entry("Old PHP", "Reviewed: upgrade Apache.")
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [("Action needed: Apply vendor patches.", "", "Reviewed: upgrade Apache.", "2", "Medium")],
+        )
+
+    def test_each_scan_is_reported_in_its_own_area_and_only_while_in_scope(self):
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        project = self.project({"external_nexpose_metrics": self.mixed()})
+        summary = build_express_findings(project)
+        self.assertEqual(summary["by_area"]["internal"], [])
+        self.assertEqual(
+            told(summary["by_area"]["external"]),
+            [(self.TITLE, "", "Remove B.", "1", "Medium"), (self.TITLE, "id-a", "Upgrade A.", "1", "High")],
+        )
+        self.assertEqual({(f["area"], f["option"]) for f in summary["top"]}, {("external", "nexpose")})
+        out = build_express_findings(
+            self.project({"external_nexpose_metrics": self.mixed()}, untick=[("external", "nexpose")])
+        )
+        self.assertEqual(out["top"], [])
+
+    def test_what_a_scan_records_for_a_title(self):
+        metrics = built(
+            scanned("No identifier", "", "10.0.0.1", 6, "Fix it."),
+            scanned("One identifier", "one", "10.0.0.1", 6, "Fix it."),
+            scanned("Two identifiers", "two-a", "10.0.0.1", 6, "Fix A."),
+            scanned("Two identifiers", "two-b", "10.0.0.2", 6, "Fix B."),
+            scanned(self.TITLE, "id-a", "10.0.0.1", 9, "Upgrade A."),
+            scanned(self.TITLE, "", "10.0.0.2", 5, "Remove B."),
+            scanned(self.TITLE, "", "10.0.0.2", 7, "Remove B."),
+        )
+        by_title = {entry["title"]: entry for entry in metrics["cap_systems"]}
+        # A title with no identifier is its own records, as it always was.
+        self.assertEqual(sorted(by_title["No identifier"]), ["key", "systems", "title"])
+        self.assertEqual(sorted(by_title["One identifier"]), ["ids", "itemized", "key", "systems", "title"])
+        self.assertEqual(
+            sorted(by_title["Two identifiers"]), ["id_details", "ids", "itemized", "key", "systems", "title"]
+        )
+        mixed = by_title[self.TITLE]
+        self.assertEqual(sorted(mixed), ["id_details", "ids", "itemized", "key", "systems", "title", "unnamed"])
+        self.assertEqual(mixed["unnamed"], {"systems": ["10.0.0.2"], "severity": 7, "remediation": "Remove B."})
+        self.assertEqual(mixed["id_details"]["id-a"]["remediation"], "Upgrade A.")
+        self.assertEqual([entry["itemized"] for entry in metrics["cap_systems"] if "ids" in entry], [True] * 3)
+        # The workbook's own figures do not depend on any of it.
+        self.assertEqual((metrics["summary"]["total"], metrics["summary"]["unique"]), (7, 6))
+
+
+HISTORICAL = Path(__file__).resolve().parent / "fixtures" / "express" / "nexpose_metrics_0ff78f40.json"
+
+
+class HistoricalMetricsTests(TestCase):
+    """CW-04-B, fifth review: metrics stored before a scan recorded what each fix belongs to.
+
+    The fixture holds what the parser stored at 0ff78f40, unedited, beside the
+    findings it was built from. Nothing in such a record says whether a
+    finding without an identifier shares it, so the fix it holds is reported
+    for an identifier only where the record can be shown to be that
+    identifier's alone.
+    """
+
+    project = ScanProvenanceTests.project
+    rows = RemediationAttributionTests.rows
+    internal = RemediationAttributionTests.internal
+    actions = RemediationAttributionTests.actions
+    TITLE = "Shared title"
+    # The record names one identifier and counts two findings: the second may be anything.
+    AMBIGUOUS = (
+        "unnamed_first_same_severity",
+        "named_first_same_severity",
+        "unnamed_other_system_same_severity",
+        "one_identifier_twice_on_one_system",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with open(HISTORICAL, encoding="utf-8") as handle:
+            cls.cases = json.load(handle)["cases"]
+
+    def stored(self, name):
+        return json.loads(json.dumps(self.cases[name]["metrics"]))
+
+    def processed_again(self, name):
+        return built(*json.loads(json.dumps(self.cases[name]["findings"])))
+
+    def test_the_fixture_is_what_was_stored(self):
+        self.assertEqual(
+            self.stored("unnamed_first_same_severity"),
+            {
+                "unique_issues": [
+                    {
+                        "risk": "Medium", "issue": "Shared title", "impact": "", "remediation": "Remove B.",
+                        "category": "", "severity": 6, "count": 2, "ids": ["id-a"],
+                    }
+                ],
+                "cap_systems": [
+                    {
+                        "key": "shared title", "title": "Shared title", "systems": ["10.0.0.1"],
+                        "ids": {"id-a": ["10.0.0.1"]},
+                    }
+                ],
+            },
+        )
+        for name in self.cases:
+            for entry in self.stored(name)["cap_systems"]:
+                self.assertNotIn("itemized", entry)
+                self.assertNotIn("unnamed", entry)
+
+    def test_an_identifier_is_not_told_the_fix_in_a_record_it_may_share(self):
+        """The reviewed defect: id-a was told "Remove B.", the fix of a finding without an identifier."""
+        for reviewed in (None, matrix_entry, general_action):
+            if reviewed:
+                reviewed(self.TITLE, "Reviewed: remove B.")
+            for name in self.AMBIGUOUS:
+                with self.subTest(case=name, reviewed=getattr(reviewed, "__name__", "none")):
+                    found = self.internal(self.stored(name))
+                    named = [f for f in found if f["vulnerability_id"] == "id-a"]
+                    self.assertEqual(
+                        [(f["issue"], f["action"], f["affected_label"], f["risk"]) for f in named],
+                        [(self.TITLE, "", "1", "Medium")],
+                    )
+                    self.assertEqual({f["action"] for f in found}, {""})
+                    # Distilled, it counts toward no action: it stays under its title.
+                    distilled = self.internal(self.stored(name), distilled=True)
+                    self.assertEqual({(f["issue"], f["action"]) for f in distilled}, {(self.TITLE, "")})
+                    self.assertEqual(sum(f["affected"] for f in distilled), sum(f["affected"] for f in found))
+
+    def test_the_same_systems_do_not_make_a_record_an_identifiers(self):
+        """Whichever finding was read first, and so whichever fix the record holds."""
+        first = self.stored("unnamed_first_same_severity")
+        second = self.stored("named_first_same_severity")
+        self.assertEqual(
+            (first["unique_issues"][0]["remediation"], second["unique_issues"][0]["remediation"]),
+            ("Remove B.", "Upgrade A."),
+        )
+        self.assertEqual(first["cap_systems"], second["cap_systems"])
+        self.assertEqual(self.internal(first), self.internal(second))
+        self.assertEqual(told(self.internal(first)), [(self.TITLE, "id-a", "", "1", "Medium")])
+
+    def test_systems_under_no_identifier_are_reported_without_a_fix(self):
+        rows = {row["vulnerability_id"]: row for row in self.rows(self.stored("unnamed_other_system_same_severity"))}
+        self.assertEqual((rows["id-a"]["systems"], rows["id-a"]["recommendation"]), (["10.0.0.1"], ""))
+        self.assertEqual(
+            (rows[""]["systems"], rows[""]["systems_known"], rows[""]["recommendation"]), (["10.0.0.2"], True, "")
+        )
+        self.assertFalse(rows["id-a"]["reviewed_action"] or rows[""]["reviewed_action"])
+
+    def test_a_record_of_one_finding_that_names_an_identifier_is_that_identifiers(self):
+        metrics = self.stored("unnamed_other_severity")
+        self.assertEqual([entry["count"] for entry in metrics["unique_issues"]], [1, 1])
+        expected = [(self.TITLE, "", "", "1", "Medium"), (self.TITLE, "id-a", "Upgrade A.", "1", "High")]
+        self.assertEqual(told(self.internal(metrics)), expected)
+        # The title also holds a finding whose fix is not known, so no action reviewed for it applies.
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        self.assertEqual(told(self.internal(metrics)), expected)
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [("Action needed: Upgrade A.", "", "Upgrade A.", "1", "High"), (self.TITLE, "", "", "1", "Medium")],
+        )
+
+    def test_a_title_that_holds_one_identifier_and_nothing_else_keeps_its_fix(self):
+        """Two findings on two systems: there is no room in the record for anything else."""
+        metrics = self.stored("one_identifier_alone")
+        self.assertEqual(told(self.internal(metrics)), [(self.TITLE, "id-a", "Upgrade A.", "2", "Medium")])
+        self.assertEqual(
+            told(self.internal(metrics, distilled=True)),
+            [("Action needed: Upgrade A.", "", "Upgrade A.", "2", "Medium")],
+        )
+        matrix_entry(self.TITLE, "Reviewed: upgrade A.")
+        self.assertEqual(told(self.internal(metrics)), [(self.TITLE, "id-a", "Reviewed: upgrade A.", "2", "Medium")])
+
+    def test_details_kept_for_an_identifier_are_still_its_own(self):
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        apart = self.stored("two_identifiers")
+        self.assertEqual(
+            told(self.internal(apart)),
+            [(self.TITLE, "id-a", "Upgrade A.", "1", "Medium"), (self.TITLE, "id-b", "Remove B.", "1", "Medium")],
+        )
+        # Three findings, two identifiers with one system each: something else shares the title.
+        beside = self.stored("two_identifiers_and_unnamed")
+        self.assertEqual(beside["unique_issues"][0]["count"], 3)
+        self.assertEqual(
+            told(self.internal(beside)),
+            [(self.TITLE, "id-a", "Upgrade A.", "1", "Medium"), (self.TITLE, "id-b", "Upgrade A.", "1", "Medium")],
+        )
+        self.assertEqual(
+            told(self.internal(beside, distilled=True)),
+            [("Action needed: Upgrade A.", "", "Upgrade A.", "2", "Medium")],
+        )
+
+    def test_the_same_findings_processed_again_say_whose_fix_is_whose(self):
+        matrix_entry(self.TITLE, "Reviewed: remove B.")
+        for name, case in self.cases.items():
+            unnamed = [f for f in case["findings"] if not f["Vulnerability ID"]]
+            with self.subTest(case=name):
+                metrics = self.processed_again(name)
+                self.assertTrue(all(entry["itemized"] is True for entry in metrics["cap_systems"]))
+                found = self.internal(metrics)
+                own = {f["vulnerability_id"]: f["action"] for f in found if f["vulnerability_id"]}
+                expected = {
+                    f["Vulnerability ID"]: f["Solution"] for f in case["findings"] if f["Vulnerability ID"]
+                }
+                if not unnamed and len(set(expected.values())) == 1:
+                    # One thing to fix, and now known to be: the reviewed action stands.
+                    expected = dict.fromkeys(expected, "Reviewed: remove B.")
+                self.assertEqual(own, expected)
+                rest = [(f["action"], f["affected_label"]) for f in found if not f["vulnerability_id"]]
+                self.assertEqual(rest, [("Remove B.", "1")] if unnamed else [])
+        # The reviewed case, in both orders: each finding with its own fix.
+        for name in ("unnamed_first_same_severity", "named_first_same_severity"):
+            with self.subTest(distilled=name):
+                self.assertEqual(
+                    told(self.internal(self.processed_again(name), distilled=True)),
+                    [
+                        ("Action needed: Remove B.", "", "Remove B.", "1", "Medium"),
+                        ("Action needed: Upgrade A.", "", "Upgrade A.", "1", "Medium"),
+                    ],
+                )
+
+    def test_stored_metrics_are_read_not_rewritten(self):
+        for name in self.cases:
+            with self.subTest(case=name):
+                metrics = self.stored(name)
+                project = self.project({"internal_nexpose_metrics": metrics})
+                build_express_findings(project)
+                project.refresh_from_db()
+                self.assertEqual(project.data_artifacts["internal_nexpose_metrics"], self.stored(name))

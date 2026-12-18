@@ -4674,6 +4674,26 @@ def _format_system_label(finding: Dict[str, Any]) -> str:
 # without a trace, and their findings stay in the title's own totals.
 _NEXPOSE_IDS_PER_TITLE_MAX = 25
 
+# What ``cap_systems`` records for a title that has scanner identifiers, so a
+# reader never has to work out which finding a fix belongs to:
+#
+#   ``ids``          each kept identifier and the systems it was found on
+#   ``id_details``   each kept identifier's own severity and fix. Left out for
+#                    a title with one identifier and nothing else, where the
+#                    title's entries in ``unique_issues`` are that identifier's
+#   ``unnamed``      the findings that carried no identifier: their systems,
+#                    worst severity and fix (no ``remediation`` key when they
+#                    do not all have the same one)
+#   ``ids_omitted``  how many identifiers were past the bound, and their worst
+#                    severity
+#   ``itemized``     true: the four above account for every finding of the
+#                    title in this scan
+#
+# Metrics stored before ``itemized`` was written do not have it, and it is never
+# added to them: they did not record findings without an identifier apart from
+# the rest, so a reader cannot rule those out (see ``express_findings``). A title
+# with no identifier at all gets none of these keys.
+
 
 def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Build summary metrics, top lists, and workbook bytes for Nexpose findings."""
@@ -4711,8 +4731,8 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
     # Identifiers past the per-title bound: counted, with their worst severity.
     omitted_ids: Dict[str, Set[str]] = {}
     omitted_severity: Dict[str, int] = {}
-    # Titles with a finding that carried no identifier at all.
-    unnamed_titles: Set[str] = set()
+    # Findings that carried no identifier at all, for each title.
+    unnamed_findings: Dict[str, Dict[str, Any]] = {}
 
     for entry in findings or []:
         ip_address = (entry.get("Asset IP Address") or "").strip()
@@ -4800,7 +4820,18 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
                 omitted_ids.setdefault(cap_key, set()).add(vulnerability_id)
                 omitted_severity[cap_key] = max(omitted_severity.get(cap_key, 0), severity)
         else:
-            unnamed_titles.add(cap_key)
+            own_fix = solution or remediation
+            unnamed = unnamed_findings.get(cap_key)
+            if unnamed is None:
+                unnamed = {"systems": [], "severity": severity, "remediation": own_fix}
+                unnamed_findings[cap_key] = unnamed
+            elif unnamed.get("remediation") != own_fix:
+                # More than one fix among them: which system needs which is not kept.
+                unnamed.pop("remediation", None)
+                unnamed["mixed"] = True
+            unnamed["severity"] = max(unnamed["severity"], severity)
+            if system_label and system_label not in unnamed["systems"]:
+                unnamed["systems"].append(system_label)
 
         bucket = host_counters.setdefault(host_identifier, {"high": 0, "med": 0, "low": 0})
         if severity >= 8:
@@ -4817,16 +4848,23 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
             impact_counter[impact] += 1
 
     for cap_key, cap_entry in cap_systems.items():
-        if len(cap_entry.get("ids") or {}) < 2 and cap_key not in unnamed_titles:
-            # One identifier and nothing else: the title's own entries
-            # already describe it. Kept when a finding without an identifier
-            # shares the title, whose details those entries may hold instead.
-            cap_entry.pop("id_details", None)
+        if not cap_entry.get("ids"):
+            # No identifier: the title's own entries are all there is to say.
+            continue
+        unnamed = unnamed_findings.get(cap_key)
+        if unnamed is not None:
+            unnamed.pop("mixed", None)
+            cap_entry["unnamed"] = unnamed
         if cap_key in omitted_ids:
             cap_entry["ids_omitted"] = {
                 "count": len(omitted_ids[cap_key]),
                 "severity": omitted_severity[cap_key],
             }
+        elif len(cap_entry["ids"]) < 2 and unnamed is None:
+            # One identifier and nothing else: every entry of the title is
+            # this identifier's, which ``itemized`` lets a reader rely on.
+            cap_entry.pop("id_details", None)
+        cap_entry["itemized"] = True
 
     total_entries = _sort_by_risk(total_entries)
 
