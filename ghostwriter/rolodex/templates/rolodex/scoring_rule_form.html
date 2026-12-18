@@ -1,0 +1,70 @@
+{% extends "base_generic.html" %}
+
+{% load crispy_forms_tags %}
+
+{% block pagetitle %}{{ form_heading }}{% endblock %}
+
+{% block breadcrumbs %}
+<nav aria-label="breadcrumb">
+  <ul class="breadcrumb">
+    <li class="breadcrumb-item"><a href="{% url 'home:dashboard' %}">Dashboard</a></li>
+    <li class="breadcrumb-item"><a href="{{ list_url }}">{{ matrix_title }}</a></li>
+    <li class="breadcrumb-item active" aria-current="page">{{ form_heading }}</li>
+  </ul>
+</nav>
+{% endblock %}
+
+{% block content %}
+<div class="card">
+  <div class="card-body">
+    <h4 class="card-title">{{ form_heading }}</h4>
+    <form method="post">
+      {% csrf_token %}
+      {{ form|crispy }}
+      <div class="d-flex justify-content-between mt-4">
+        <a class="btn btn-outline-secondary" href="{{ list_url }}">Cancel</a>
+        <button type="submit" class="btn btn-primary icon save-icon">Save rule</button>
+      </div>
+    </form>
+    {% if delete_url %}
+      <form method="post" action="{{ delete_url }}" class="mt-3 text-right"
+            onsubmit="return confirm('Remove this rule?');">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-sm btn-outline-danger">Remove this rule</button>
+      </form>
+    {% endif %}
+
+    <hr>
+    <h5>Writing a condition</h5>
+    <p class="small">
+      A condition compares the option's values: <code>unique_high &gt; 0</code>,
+      <code>cracked_pct &gt;= 10 and not lockout_set</code>,
+      <code>reach in ("domain_controller", "database")</code>. Use <code>==</code>, <code>!=</code>,
+      <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>,
+      <code>and</code>, <code>or</code>, <code>not</code> and brackets. Write <code>true</code> for a rule that
+      always applies; put it last. A value that is not known makes its comparison unknown, and a rule whose
+      condition is not known to be true is passed over. In the explanation, a name in braces such as
+      <code>{unique_high}</code> is replaced by its value.
+    </p>
+    <h5>Names each option provides</h5>
+    <div class="table-responsive">
+      <table class="table table-sm">
+        <thead>
+        <tr><th class="text-left">Option</th><th class="text-left">Name</th><th class="text-left">Meaning</th></tr>
+        </thead>
+        <tbody>
+        {% for option in rule_options %}
+          {% for name, meaning in option.inputs %}
+            <tr>
+              <td class="text-left">{% if forloop.first %}{{ option.option_id }}{% endif %}</td>
+              <td class="text-left"><code>{{ name }}</code></td>
+              <td class="text-left small">{{ meaning }}</td>
+            </tr>
+          {% endfor %}
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}

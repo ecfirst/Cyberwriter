@@ -194,7 +194,7 @@ from ghostwriter.rolodex.workbook_defaults import (
 )
 from ghostwriter.rolodex.workbook import _slugify_identifier, scoping_option_selected
 from ghostwriter.rolodex.workbook_entry import OSINT_FIELDS, build_workbook_entry_payload
-from ghostwriter.rolodex.option_cards import build_option_cards, upload_allowed
+from ghostwriter.rolodex.option_cards import build_option_cards, build_option_scoring, upload_allowed
 from ghostwriter.rolodex.option_uploads import (
     MAX_DOMAIN_CHARS,
     MAX_LEGACY_BYTES,
@@ -3610,6 +3610,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             category: {option: float(weight) for option, weight in weights.items()}
             for category, weights in object.scoping_weights.items()
         }
+        ctx["project_scoping_weight_gaps_json"] = object.scoping_weight_gaps()
         ctx["project_scoping_config_json"] = {
             key: {"label": value.get("label"), "options": value.get("options", {})}
             for key, value in object.get_scoping_configuration().items()
@@ -3628,6 +3629,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             else None
         )
         ctx["option_cards_json"] = build_option_cards(object)
+        ctx["option_scoring_json"] = build_option_scoring(object)
         # The attack-path metrics and context file added with the new model:
         # the page draws their upload rows and rubric from these.
         ctx["attack_paths_extra_json"] = {
@@ -4889,7 +4891,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             "Inactive Account Counts:",
             {
                 "active accounts": "active",
+                # ``IAM_Audit.ps1`` counts at 45 days. A log from before
+                # that change says 30, and still loads.
                 "30+ days": "30_days",
+                "45+ days": "45_days",
                 "90+ days": "90_days",
                 "180+ days": "180_days",
                 "1+ year": "1_year",
@@ -5812,6 +5817,15 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 if not isinstance(existing_inactive, dict):
                     existing_inactive = {}
                 existing_inactive = dict(existing_inactive)
+                # Which rule this log's counts were collected under. The
+                # bucket of the other rule belongs to an earlier log and
+                # would be read as this one's.
+                if "45_days" in inactive_counts:
+                    match["inactive_days"] = 45
+                    existing_inactive.pop("30_days", None)
+                elif "30_days" in inactive_counts:
+                    match["inactive_days"] = 30
+                    existing_inactive.pop("45_days", None)
                 existing_inactive.update(
                     {k: v for k, v in inactive_counts.items() if v is not None}
                 )

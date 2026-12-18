@@ -518,9 +518,11 @@
         {{ project_data_artifacts_json|json_script:"project-data-artifacts" }}
         {{ project_scoping_json|json_script:"project-scoping-data" }}
         {{ project_scoping_weights_json|json_script:"project-scoping-weights" }}
+        {{ project_scoping_weight_gaps_json|json_script:"project-scoping-weight-gaps" }}
         {{ project_scoping_config_json|json_script:"project-scoping-config" }}
         {{ ca_scope_json|json_script:"project-ca-scope" }}
         {{ option_cards_json|json_script:"project-option-cards" }}
+        {{ option_scoring_json|json_script:"project-option-scoring" }}
         {{ attack_paths_extra_json|json_script:"project-attack-paths-extra" }}
         {{ risk_score_map_json|json_script:"project-risk-score-map" }}
         {{ scoring_config_json|json_script:"project-scoring-config" }}
@@ -1612,6 +1614,9 @@
         syncUploadProcessingState();
         const scopingState = parseJsonScript('project-scoping-data') || {};
         const scopingWeights = parseJsonScript('project-scoping-weights') || {};
+        // Options in scope that do not count with a weight of their own
+        // (models.scoping_weight_gaps). Normally empty.
+        const scopingWeightGaps = parseJsonScript('project-scoping-weight-gaps') || {};
         const scopingConfig = parseJsonScript('project-scoping-config') || {};
         // Profile, Depth and Size scope. Null on a project scoped by tier, where
         // every item counts as in scope and nothing below changes.
@@ -1627,6 +1632,10 @@
         // 'area.option'. Drawn by static/js/ca_option_cards.js. Empty on a
         // project scoped by tier.
         const optionCardSchemas = parseJsonScript('project-option-cards') || {};
+        // How each in-scope option with a scorer is scored, keyed by
+        // 'area.option': mode 'prefill' (the computed score is the score) or
+        // 'advisory' (it is shown beside the score the analyst types).
+        const optionScoring = parseJsonScript('project-option-scoring') || {};
         const getOptionCardSchema = function(areaKey, subkey) {
           return window.caOptionCards ? (optionCardSchemas[areaKey + '.' + subkey] || null) : null;
         };
@@ -1642,14 +1651,17 @@
         const areaScoreExponent = Math.max(toPositiveNumber(scoringConfig.area_exponent, 3), 1);
         const overallScoreExponent = Math.max(toPositiveNumber(scoringConfig.overall_exponent, 2), 1);
         const wirelessOverallWeight = Math.min(Math.max(toPositiveNumber(scoringConfig.wireless_overall_weight, 0.9), 0), 1);
+        // Used only when the server sends no thresholds. The values are
+        // those of rolodex/ad_thresholds.py (CA model spec, section 9.1).
         const adThresholdDefaults = {
-          min_enabled_ratio: {value: 0.9, threshold_type: 'min_ratio'},
+          min_enabled_ratio: {value: 0.75, threshold_type: 'min_ratio'},
           generic_accounts_pct: {value: 0.05, threshold_type: 'percent_of_enabled'},
           generic_logins_pct: {value: 0.05, threshold_type: 'percent_of_enabled'},
           inactive_accounts_pct: {value: 0.05, threshold_type: 'percent_of_enabled'},
           passwords_never_exp_pct: {value: 0.05, threshold_type: 'percent_of_enabled'},
           exp_passwords_pct: {value: 0.05, threshold_type: 'percent_of_enabled'},
-          domain_admin_pct: {value: 0.005, threshold_type: 'percent_of_enabled'},
+          old_passwords_pct: {value: 0.05, threshold_type: 'percent_of_enabled'},
+          domain_admin_absolute: {value: 2, threshold_type: 'absolute'},
           ent_admin_absolute: {value: 1, threshold_type: 'absolute'},
         };
         const adThresholdMap = Object.assign({}, adThresholdDefaults, parseJsonScript('project-ad-thresholds') || {});
@@ -1907,6 +1919,7 @@
         const defaultInactiveAccountCounts = {
           active: null,
           '30_days': null,
+          '45_days': null,
           '90_days': null,
           '180_days': null,
           '1_year': null,
@@ -1916,14 +1929,46 @@
         };
 
         const adFieldThresholdMap = {
-          domain_admins: 'domain_admin_pct',
+          domain_admins: 'domain_admin_absolute',
           ent_admins: 'ent_admin_absolute',
           exp_passwords: 'exp_passwords_pct',
           passwords_never_exp: 'passwords_never_exp_pct',
           inactive_accounts: 'inactive_accounts_pct',
           generic_accounts: 'generic_accounts_pct',
           generic_logins: 'generic_logins_pct',
+          old_passwords: 'old_passwords_pct',
           enabled_accounts: 'min_enabled_ratio',
+        };
+
+        // The ten account hygiene metrics, in the order they are scored
+        // (rolodex/ad_hygiene_scoring.py).
+        const AD_HYGIENE_METRICS = [
+          {key: 'ent_admins', label: 'Enterprise Admins'},
+          {key: 'domain_admins', label: 'Domain Admins'},
+          {key: 'generic_logins', label: 'Systems with generic accounts logged in'},
+          {key: 'generic_accounts', label: 'Generic accounts'},
+          {key: 'exp_passwords', label: 'Expired passwords'},
+          {key: 'passwords_never_exp', label: 'Passwords that never expire'},
+          {key: 'old_passwords', label: 'Old passwords'},
+          {key: 'inactive_accounts', label: 'Potentially inactive accounts'},
+          {key: 'functionality_level', label: 'Domain functional level'},
+          {key: 'disabled_accounts', label: 'Disabled accounts'},
+        ];
+
+        // How many days without a logon the domain's inactive counts were
+        // collected under: 45, or 30 for a log from before the change.
+        const adInactiveDays = function(domain) {
+          if (domain && (domain.inactive_days === 30 || domain.inactive_days === 45)) {
+            return domain.inactive_days;
+          }
+          const counts = (domain && domain.inactive_account_counts) || {};
+          if (typeof counts['45_days'] === 'number') {
+            return 45;
+          }
+          if (typeof counts['30_days'] === 'number') {
+            return 30;
+          }
+          return 45;
         };
 
         const normalizeNumber = function(value) {
@@ -1969,6 +2014,10 @@
               return false;
             }
             return (enabled / total) < threshold.value;
+          }
+          if (threshold.type === 'level') {
+            // A level is text; the server reads it and says so on the card.
+            return false;
           }
           return fieldValue > threshold.value;
         };
@@ -2797,6 +2846,18 @@
               old_password_counts: normalizeCounts(domain.old_password_counts, defaultOldPasswordCounts),
               inactive_account_counts: normalizeCounts(domain.inactive_account_counts, defaultInactiveAccountCounts),
             };
+            if (domain.inactive_days === 30 || domain.inactive_days === 45) {
+              normalizedDomain.inactive_days = domain.inactive_days;
+            }
+            // An override of a hygiene metric's score, with its reason. One
+            // that was not touched is posted as stored and changes nothing.
+            AD_HYGIENE_METRICS.forEach(function(metric) {
+              const overrideKey = metric.key + '_score_override';
+              if (overrideKey in domain) {
+                normalizedDomain[overrideKey] = normalizeNumber(domain[overrideKey]);
+                normalizedDomain[overrideKey + '_note'] = (domain[overrideKey + '_note'] || '').toString();
+              }
+            });
 
             const hasCounts = Object.values(normalizedDomain.old_password_counts || {}).some(function(value) { return value !== null; })
               || Object.values(normalizedDomain.inactive_account_counts || {}).some(function(value) { return value !== null; });
@@ -6792,6 +6853,147 @@
           renderDomains();
         }
 
+        // The account hygiene score of one domain, metric by metric, as the
+        // last rebuild worked it out (rolodex/ad_hygiene_scoring.py). Shown
+        // on a project scoped by profile, depth and size. While the score is
+        // advisory nothing here can be changed; once it is the option's
+        // score, each metric can be overridden with a reason.
+        const buildAdHygieneBlock = function(domain, areaKey) {
+          const scoring = optionScoring['iam.ad'];
+          if (!scoring) {
+            return null;
+          }
+          const grade = ((workbookState.external_internal_grades || {}).iam || {}).ad || {};
+          const results = (grade.details && grade.details.domains) || {};
+          const domainName = (domain.domain || '').toString().trim();
+          const result = results[domainName];
+          const section = document.createElement('div');
+          section.className = 'mt-3 text-left workbook-ad-hygiene';
+          const heading = document.createElement('div');
+          heading.className = 'font-weight-bold mb-2';
+          const advisory = scoring.mode !== 'prefill';
+          heading.textContent = 'Account hygiene score' + (advisory ? ' (advisory)' : '');
+          section.appendChild(heading);
+          if (!result) {
+            const empty = document.createElement('p');
+            empty.className = 'small text-muted mb-0';
+            empty.textContent = 'Worked out when the domain is saved.';
+            section.appendChild(empty);
+            return section;
+          }
+          const summary = document.createElement('p');
+          summary.className = 'mb-2';
+          summary.textContent = 'Score for this domain: '
+            + (typeof result.aggregate === 'number' ? result.aggregate.toFixed(1) : 'not assessed')
+            + (typeof result.floor === 'number'
+              ? ' (raised to one point below the higher of Enterprise Admins and Domain Admins)'
+              : '')
+            + '. The option\u2019s score is the highest domain\u2019s.';
+          section.appendChild(summary);
+          if (result.unrecognised_level) {
+            const warning = document.createElement('p');
+            warning.className = 'small text-danger mb-2';
+            warning.textContent = 'The functional level \u201c' + result.unrecognised_level
+              + '\u201d was not recognised, so it is not scored. Enter it as the directory reports it,'
+              + ' such as Windows2016Domain.';
+            section.appendChild(warning);
+          }
+          const holder = document.createElement('div');
+          holder.className = 'table-responsive';
+          const table = document.createElement('table');
+          table.className = 'table table-sm mb-0';
+          const headRow = document.createElement('tr');
+          (advisory ? ['Metric', 'Score', 'Why'] : ['Metric', 'Score', 'Why', 'Override', 'Reason for the override'])
+            .forEach(function(text) {
+              const cell = document.createElement('th');
+              cell.textContent = text;
+              headRow.appendChild(cell);
+            });
+          const head = document.createElement('thead');
+          head.appendChild(headRow);
+          table.appendChild(head);
+          const body = document.createElement('tbody');
+          AD_HYGIENE_METRICS.forEach(function(metric) {
+            const row = document.createElement('tr');
+            const labelCell = document.createElement('td');
+            labelCell.textContent = metric.label;
+            row.appendChild(labelCell);
+            const scoreCell = document.createElement('td');
+            scoreCell.className = 'text-nowrap';
+            const metricScore = (result.metric_scores || {})[metric.key];
+            scoreCell.textContent = typeof metricScore === 'number' ? metricScore : 'Not scored';
+            row.appendChild(scoreCell);
+            const whyCell = document.createElement('td');
+            whyCell.className = 'small';
+            // The metric is named in the first column; the reason follows it.
+            const why = ((result.explanations || {})[metric.key] || '').toString();
+            whyCell.textContent = why.indexOf(metric.label + ': ') === 0 ? why.slice(metric.label.length + 2) : why;
+            const by = domain[metric.key + '_score_override_by'];
+            const at = domain[metric.key + '_score_override_at'];
+            if (by || at) {
+              const stamp = document.createElement('div');
+              stamp.className = 'text-muted';
+              stamp.textContent = 'Override' + (by ? ' by ' + by : '') + (at ? ' on ' + String(at).slice(0, 10) : '');
+              whyCell.appendChild(stamp);
+            }
+            row.appendChild(whyCell);
+            if (!advisory) {
+              const overrideKey = metric.key + '_score_override';
+              const overrideCell = document.createElement('td');
+              const select = document.createElement('select');
+              select.className = 'custom-select custom-select-sm';
+              select.setAttribute('data-area-field', areaKey);
+              select.setAttribute('aria-label', 'Override for ' + metric.label);
+              ['', '1', '2', '3', '4', '5', '6'].forEach(function(value) {
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value || '\u2014';
+                select.appendChild(option);
+              });
+              const stored = domain[overrideKey];
+              select.value = typeof stored === 'number' ? String(stored) : '';
+              const noteCell = document.createElement('td');
+              const note = document.createElement('input');
+              note.type = 'text';
+              note.className = 'form-control form-control-sm';
+              note.maxLength = 2000;
+              note.setAttribute('data-area-field', areaKey);
+              note.setAttribute('aria-label', 'Reason for the override of ' + metric.label);
+              note.value = domain[overrideKey + '_note'] || '';
+              const syncRequired = function() { note.required = select.value !== ''; };
+              select.addEventListener('change', function() {
+                domain[overrideKey] = select.value === '' ? null : Number(select.value);
+                if (!(overrideKey + '_note' in domain)) {
+                  domain[overrideKey + '_note'] = note.value;
+                }
+                syncRequired();
+              });
+              note.addEventListener('input', function() {
+                if (!(overrideKey in domain)) {
+                  domain[overrideKey] = select.value === '' ? null : Number(select.value);
+                }
+                domain[overrideKey + '_note'] = note.value;
+              });
+              syncRequired();
+              overrideCell.appendChild(select);
+              noteCell.appendChild(note);
+              row.appendChild(overrideCell);
+              row.appendChild(noteCell);
+            }
+            body.appendChild(row);
+          });
+          table.appendChild(body);
+          holder.appendChild(table);
+          section.appendChild(holder);
+          if (!advisory) {
+            const hint = document.createElement('p');
+            hint.className = 'small text-muted mt-1 mb-0';
+            hint.textContent = 'An override needs a reason. A change without one is not saved.';
+            section.appendChild(hint);
+          }
+          return section;
+        };
+
         function renderAdDomains(target, areaKey, modalId) {
           const adState = ensureAdState();
           const domains = adState.domains;
@@ -7183,7 +7385,12 @@
               const inactiveCountsGrid = document.createElement('div');
               inactiveCountsGrid.className = 'form-row';
               inactiveCountsGrid.appendChild(makeCountInput('Active Accounts', 'active', inactiveCounts));
-              inactiveCountsGrid.appendChild(makeCountInput('30+ days', '30_days', inactiveCounts));
+              // One of the two, by the rule the counts were collected under.
+              if (adInactiveDays(domain) === 30) {
+                inactiveCountsGrid.appendChild(makeCountInput('30+ days', '30_days', inactiveCounts));
+              } else {
+                inactiveCountsGrid.appendChild(makeCountInput('45+ days', '45_days', inactiveCounts));
+              }
               inactiveCountsGrid.appendChild(makeCountInput('90+ days', '90_days', inactiveCounts));
               inactiveCountsGrid.appendChild(makeCountInput('180+ days', '180_days', inactiveCounts));
               inactiveCountsGrid.appendChild(makeCountInput('1+ year', '1_year', inactiveCounts));
@@ -7192,6 +7399,11 @@
               inactiveCountsGrid.appendChild(makeCountInput('Never', 'never', inactiveCounts));
               inactiveCountsSection.appendChild(inactiveCountsGrid);
               wrapper.appendChild(inactiveCountsSection);
+
+              const hygieneBlock = buildAdHygieneBlock(domain, areaKey);
+              if (hygieneBlock) {
+                wrapper.appendChild(hygieneBlock);
+              }
 
               const removeButton = document.createElement('button');
               removeButton.type = 'button';
@@ -8596,6 +8808,11 @@
             && workbookState.external_internal_grades[categoryKey]
             && workbookState.external_internal_grades[categoryKey][optionKey]) || {};
           const metricScores = attackPathsGrades.metric_scores || {};
+          // Scored through the registry on a project scoped by profile, depth
+          // and size: a metric with no file is not assessed, and the total can
+          // be overridden with a reason, like any option scored in code.
+          const attackPathsScoring = optionScoring[categoryKey + '.' + optionKey];
+          const notAssessedMetrics = attackPathsGrades.not_assessed || [];
 
           ATTACK_PATHS_METRICS.forEach(function(metric) {
             const row = document.createElement('div');
@@ -8612,6 +8829,10 @@
             metricInput.tabIndex = -1;
             const metricScore = metricScores[metric.key];
             metricInput.value = typeof metricScore === 'number' ? metricScore : '';
+            if (attackPathsScoring && notAssessedMetrics.indexOf(metric.key) >= 0) {
+              metricInput.placeholder = 'n/a';
+              metricInput.title = 'Not assessed: no file was uploaded for this check.';
+            }
             valueWrapper.appendChild(metricInput);
             row.appendChild(label);
             row.appendChild(valueWrapper);
@@ -8648,6 +8869,19 @@
           riskRow.textContent = attackPathsGrades.risk ? ('Risk: ' + attackPathsGrades.risk) : '';
           wrapper.appendChild(riskRow);
 
+          if (attackPathsScoring) {
+            totalInput.readOnly = false;
+            totalInput.removeAttribute('tabindex');
+            totalInput.addEventListener('input', function() {
+              updateTotalsAndGrades();
+              updateWorkbookCardProgress('scoring');
+            });
+            const totalNote = buildComputedScoreNote(categoryKey, optionKey, totalInput);
+            if (totalNote) {
+              wrapper.appendChild(totalNote);
+            }
+          }
+
           return wrapper;
         };
 
@@ -8655,12 +8889,50 @@
         // with the computed score. A value the analyst types is sent as an
         // override; the page posts every box on every save, so only a box
         // marked edited may replace a computed score.
+        // Advisory: the computed score and its reason, beside the score the
+        // analyst types. The typed score is saved as any typed score is.
+        const buildAdvisoryScoreNote = function(info, entry, input) {
+          const note = document.createElement('div');
+          note.className = 'small text-muted mb-2 workbook-score-advisory-note';
+          const computed = typeof entry.computed_score === 'number' ? entry.computed_score : null;
+          const text = document.createElement('span');
+          text.textContent = 'Computed (advisory): ' + (computed === null ? 'not assessed' : computed) + '. ';
+          note.appendChild(text);
+          if (computed !== null) {
+            const use = document.createElement('button');
+            use.type = 'button';
+            use.className = 'btn btn-link btn-sm p-0 align-baseline';
+            use.textContent = 'Use computed';
+            use.addEventListener('click', function() {
+              input.value = computed;
+              updateTotalsAndGrades();
+              updateWorkbookCardProgress('scoring');
+            });
+            note.appendChild(use);
+          }
+          const reasons = entry.explanations || {};
+          const reasonKeys = Object.keys(reasons);
+          if (info.rules && reasonKeys.length && reasons[reasonKeys[0]]) {
+            const why = document.createElement('div');
+            why.className = 'workbook-score-advisory-reason';
+            why.textContent = reasons[reasonKeys[0]];
+            note.appendChild(why);
+          }
+          if (entry.rule_version) {
+            note.title = 'Scored by ' + entry.rule_version;
+          }
+          return note;
+        };
+
         const buildComputedScoreNote = function(categoryKey, optionKey, input) {
-          const schema = optionCardSchemas[categoryKey + '.' + optionKey];
-          if (!schema || !schema.scored) {
+          const info = optionScoring[categoryKey + '.' + optionKey];
+          if (!info) {
             return null;
           }
           const entry = ((workbookState.external_internal_grades || {})[categoryKey] || {})[optionKey] || {};
+          if (info.mode !== 'prefill') {
+            return buildAdvisoryScoreNote(info, entry, input);
+          }
           input.setAttribute('data-computed', '1');
           // An override needs a reason. The box appears when the score is
           // typed over, and for a stored override so its reason can be read
@@ -8716,6 +8988,25 @@
               missing.textContent = 'No reason is recorded for this override. Give one below.';
               note.appendChild(missing);
             }
+          } else if (entry.score_source === 'typed') {
+            // Typed while the computed score was advisory. It stands until
+            // the computed one is taken, or it is changed with a reason.
+            text.textContent = 'Typed before this option was scored from its evidence. Computed: '
+              + (computed === null ? 'not assessed' : computed) + '. ';
+            note.appendChild(text);
+            const takeComputed = document.createElement('button');
+            takeComputed.type = 'button';
+            takeComputed.className = 'btn btn-link btn-sm p-0 align-baseline';
+            takeComputed.textContent = 'Use computed';
+            takeComputed.addEventListener('click', function() {
+              input.value = computed === null ? '' : computed;
+              input.removeAttribute('data-edited');
+              input.setAttribute('data-reset', '1');
+              reason.value = '';
+              reason.style.display = 'none';
+              updateTotalsAndGrades();
+            });
+            note.appendChild(takeComputed);
           } else {
             text.textContent = computed === null
               ? 'Computed from the uploaded evidence. Nothing has been assessed yet.'
@@ -8759,6 +9050,21 @@
           return flagged;
         };
 
+        // Says so, under the option, when its score does not count toward
+        // the area's total as its own weight would have it.
+        const buildWeightGapNote = function(categoryKey, optionKey) {
+          const gap = (scopingWeightGaps[categoryKey] || {})[optionKey];
+          if (!gap) {
+            return null;
+          }
+          const note = document.createElement('small');
+          note.className = 'form-text text-warning mt-0 mb-2 workbook-score-weight-gap';
+          note.textContent = gap === 'zero'
+            ? 'Not counted in the area score: the weight of this option is set to 0.'
+            : 'No weight is set for this option. It is counted at the average of the other weights.';
+          return note;
+        };
+
         const renderScoringGroups = function() {
           const container = document.getElementById('workbook-scoring-groups');
           if (!container) {
@@ -8792,6 +9098,10 @@
             optionKeys.forEach(function(optionKey) {
               if (categoryKey === 'iam' && optionKey === 'ad_attack_paths') {
                 cardBody.appendChild(buildAttackPathsScoreBlock(categoryKey, optionKey));
+                const attackPathsGap = buildWeightGapNote(categoryKey, optionKey);
+                if (attackPathsGap) {
+                  cardBody.appendChild(attackPathsGap);
+                }
                 return;
               }
               const group = document.createElement('div');
@@ -8824,6 +9134,10 @@
               const computedNote = buildComputedScoreNote(categoryKey, optionKey, input);
               if (computedNote) {
                 cardBody.appendChild(computedNote);
+              }
+              const weightGapNote = buildWeightGapNote(categoryKey, optionKey);
+              if (weightGapNote) {
+                cardBody.appendChild(weightGapNote);
               }
             });
 

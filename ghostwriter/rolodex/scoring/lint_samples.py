@@ -102,6 +102,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         ],
     },
     "osint": {"breach_accounts": 42, "breach_with_password": 17, "usernames_enumerated": 310},
+    "iot_iomt_nexpose": {"devices_scanned": 24},
     "external_nexpose": {
         "validated_tested": 6,
         "validated_exploitable": 2,
@@ -110,6 +111,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         ],
     },
     "internal_nexpose": {
+        "hosts_scanned": 60,
         "sample": {
             "sites": [
                 {
@@ -166,9 +168,11 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         "sql_elevated": 1,
     },
     "snmp": {"write_tested": True, "write_result": "Confirmed"},
-    "password": {"admin_cracked_count": 1, "lanman_count": 0},
-    "firewall": {"rules_total": 420, "rules_no_reason": 37, "rules_any_any": 2},
+    "password": {"admin_cracked_count": 1, "lanman_count": 0, "hashes_tested": 245},
+    "firewall": {"rules_total": 420, "rules_no_reason": 37, "rules_any_any": 2, "os_known_exploited": 1},
     "wireless": {
+        "open_captive_guest_count": 1,
+        "segmentation_reach": "management",
         "rogue_validation": "performed",
         "rogue_confirmed": 1,
         "rogue_probable": 1,
@@ -234,7 +238,15 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
     },
     "db_benchmark": {
         "instances": [
-            {"engine": "PostgreSQL", "version": "15", "benchmark": "CIS PostgreSQL 15", "pass": 61, "fail": 12}
+            {
+                "engine": "PostgreSQL",
+                "version": "15",
+                "benchmark": "CIS PostgreSQL 15",
+                "pass": 61,
+                "fail": 12,
+                "manual": 5,
+                "not_assessed": 2,
+            }
         ],
         "instance_count": 1,
         "pass_total": 61,
@@ -383,28 +395,34 @@ def apply_option_lint_samples(project_sample: MutableMapping[str, Any]) -> None:
             area_scope.setdefault("selected", True)
             area_scope.setdefault(definition.option, True)
 
-        if definition.score is None:
+        if not definition.has_scorer:
             continue
+        # An option scored from the rule table has the one metric, "score".
+        metrics = definition.metric_keys or ("score",)
         area_grades = grades.setdefault(definition.area, {})
-        area_grades.setdefault(
-            definition.option,
-            {
+        grade = area_grades.setdefault(definition.option, {})
+        if isinstance(grade, dict):
+            # What the sample already holds for the option stays; the keys a
+            # computed score adds are filled in beside it.
+            for key, value in {
                 "risk": SAMPLE_RISK,
                 "risk_rt": SAMPLE_RISK,
                 "score": SAMPLE_SCORE,
                 "computed_score": SAMPLE_SCORE,
-                "score_source": "computed",
-                "metric_scores": {metric: 3 for metric in definition.metric_keys},
+                "score_source": "computed" if definition.default_mode == "prefill" else "typed",
+                "score_mode": definition.default_mode,
+                "rule_version": definition.version if definition.score is not None else "rules-1",
+                "metric_scores": {metric: 3 for metric in metrics},
                 "not_assessed": [],
                 "not_scored": [],
-                "explanations": {metric: "Sample explanation." for metric in definition.metric_keys},
+                "explanations": {metric: "Sample explanation." for metric in metrics},
                 "details": {},
-            },
-        )
+            }.items():
+                grade.setdefault(key, value)
         risks.setdefault(definition.option, SAMPLE_RISK)
         risks.setdefault(f"{definition.option}_rt", SAMPLE_RISK)
         section = responses.setdefault(definition.response_key or definition.workbook_key, {})
-        if isinstance(section, dict):
+        if isinstance(section, dict) and definition.score is not None and definition.risk_words:
             for metric in definition.metric_keys:
                 section.setdefault(f"{metric}_risk_string", SAMPLE_RISK)
                 section.setdefault(f"{metric}_risk_string_rt", SAMPLE_RISK)

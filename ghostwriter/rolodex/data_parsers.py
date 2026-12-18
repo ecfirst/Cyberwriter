@@ -174,6 +174,17 @@ DEFAULT_GENERAL_CAP_MAP: Dict[str, Tuple[str, int]] = {
         "Upgrade the domain functionality level to 2008 or greater.",
         5,
     ),
+    "Domain Functional Level": (
+        "Raise the domain functional level to Windows Server 2016 or later, once every domain controller runs "
+        "a version of Windows Server that supports it.",
+        4,
+    ),
+    "Accounts with Old Passwords": (
+        "Review the accounts whose password has not been changed for a long time. Change the password of each "
+        "account still in use, service accounts included, and disable or delete the accounts no longer "
+        "needed.\r(Account Management policy & procedures)",
+        5,
+    ),
     "Number of Disabled Accounts": (
         "Delete accounts that are no longer needed. Additionally, develop a policy and procedure to delete accounts "
         "that have remained disabled for 90 or more days.\r(Account Management policy & procedures)",
@@ -189,10 +200,12 @@ DEFAULT_GENERAL_CAP_MAP: Dict[str, Tuple[str, int]] = {
         "shared or generic accounts as appropriate.\r(Account Management policy & procedures)",
         5,
     ),
+    # ``{inactive_days}`` is replaced by the number of days the domain's
+    # counts were collected under (45, or 30 for an older log).
     "Potentially Inactive Accounts": (
-        "Review the potentially inactive accounts and disable or delete those no longer needed. Additionally, it should be "
-        "recorded why valid account users have not logged into the domain in a timely fashion.\r(Account Management policy "
-        "& procedures)",
+        "Review the potentially inactive accounts (no logon in more than {inactive_days} days) and disable or delete "
+        "those no longer needed, in line with CIS Controls 5.3. Additionally, it should be recorded why valid account "
+        "users have not logged into the domain in a timely fashion.\r(Account Management policy & procedures)",
         5,
     ),
     "Accounts with Passwords that Never Expire": (
@@ -615,13 +628,18 @@ def load_ad_threshold_map() -> Dict[str, Dict[str, Any]]:
         return _default_ad_threshold_map()
 
     try:
-        entries = model.objects.all().values(
-            "key", "label", "issue_text", "threshold_type", "value"
+        entries = list(
+            model.objects.all().values(
+                "key", "label", "issue_text", "threshold_type", "value", "weight", "bands"
+            )
         )
     except (OperationalError, ProgrammingError):  # pragma: no cover - defensive guard
         return _default_ad_threshold_map()
 
-    mapping: Dict[str, Dict[str, Any]] = {}
+    # What is stored, over the defaults, threshold by threshold: a
+    # threshold with no row keeps its default, so a metric is never left
+    # without a threshold, a weight or its bands.
+    mapping: Dict[str, Dict[str, Any]] = _default_ad_threshold_map()
     for entry in entries:
         key = entry.get("key")
         if not key:
@@ -639,9 +657,17 @@ def load_ad_threshold_map() -> Dict[str, Dict[str, Any]]:
                 else defaults.get("value"),
             }
         )
+        # A weight of 0 stored with no bands is a row from before either
+        # existed: both take their defaults.
+        if entry.get("bands"):
+            merged["bands"] = entry.get("bands")
+            if entry.get("weight") is not None:
+                merged["weight"] = entry.get("weight")
+        elif entry.get("weight"):
+            merged["weight"] = entry.get("weight")
         mapping[key] = merged
 
-    return mapping or _default_ad_threshold_map()
+    return mapping
 
 
 def _normalize_matrix_key(value: Any) -> Optional[str]:
@@ -7297,7 +7323,15 @@ def build_workbook_ad_response(workbook_data: Optional[Dict[str, Any]]) -> Dict[
     if not isinstance(domains, list):
         return {}
 
+    from ghostwriter.rolodex.ad_hygiene_scoring import (
+        functional_level_name,
+        inactive_days,
+        parse_functional_level,
+    )
+    from ghostwriter.rolodex.ad_thresholds import INACTIVE_DAYS_DEFAULT
+
     legacy_domains: List[str] = []
+    inactive_day_values: List[int] = []
     domain_metrics: List[Dict[str, Any]] = []
     disabled_counts: List[str] = []
     disabled_percentages: List[str] = []
@@ -7370,6 +7404,17 @@ def build_workbook_ad_response(workbook_data: Optional[Dict[str, Any]]) -> Dict[
         generic_account_counts.append(_format_integer_value(generic_accounts))
         generic_login_counts.append(_format_integer_value(generic_logins))
 
+        # The rule the inactive counts were collected under: 45 days, or 30
+        # for a log from before the change. The report prints the number
+        # from here and never holds it.
+        domain_inactive_days = inactive_days(entry if isinstance(entry, dict) else None)
+        inactive_day_values.append(domain_inactive_days)
+
+        functionality_text = ""
+        if functionality_value is not None:
+            functionality_text = str(functionality_value)
+        functional_level = parse_functional_level(functionality_text)
+
         domain_metrics.append(
             {
                 "domain_name": domain_text,
@@ -7377,20 +7422,28 @@ def build_workbook_ad_response(workbook_data: Optional[Dict[str, Any]]) -> Dict[
                 "disabled_pct": _calculate_percentage(disabled_count, total_accounts),
                 "old_pass_pct": _calculate_percentage(old_passwords, enabled_accounts),
                 "ia_pct": _calculate_percentage(inactive_accounts, enabled_accounts),
+                "inactive_days": domain_inactive_days,
+                "functional_level": functional_level_name(functional_level),
             }
         )
 
-        functionality_text = ""
-        if functionality_value is not None:
-            functionality_text = str(functionality_value)
-
-        if "2000" in functionality_text or "2003" in functionality_text:
+        # Read as a level where the text names one. Text that does not is
+        # still matched as it always was, so nothing drops out of the list.
+        if functional_level is not None:
+            is_legacy = functional_level <= 2003
+        else:
+            is_legacy = "2000" in functionality_text or "2003" in functionality_text
+        if is_legacy:
             if domain_text not in legacy_domains:
                 legacy_domains.append(domain_text)
 
     response: Dict[str, Any] = {
         "old_domains_count": len(legacy_domains),
         "old_domains_str": None,
+        # The domains' common value, or 45 if they differ.
+        "inactive_days": (
+            inactive_day_values[0] if len(set(inactive_day_values)) == 1 else INACTIVE_DAYS_DEFAULT
+        ),
     }
 
     if legacy_domains:

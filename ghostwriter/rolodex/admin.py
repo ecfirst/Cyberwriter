@@ -19,6 +19,8 @@ from ghostwriter.rolodex.models import (
     DNSRecommendationMapping,
     ADThresholdMapping,
     GeneralCapMapping,
+    OptionScoringMode,
+    ScoringRuleRevision,
     PasswordCapMapping,
     VulnerabilityMatrixEntry,
     WebIssueMatrixEntry,
@@ -90,8 +92,39 @@ class PasswordCapMappingAdmin(admin.ModelAdmin):
 
 @admin.register(ADThresholdMapping)
 class ADThresholdMappingAdmin(admin.ModelAdmin):
-    list_display = ("label", "key", "threshold_type", "value", "issue_text")
+    list_display = ("label", "key", "threshold_type", "value", "weight", "issue_text")
     search_fields = ("label", "issue_text", "key")
+
+
+@admin.register(OptionScoringMode)
+class OptionScoringModeAdmin(admin.ModelAdmin):
+    """Move an option between advisory and pre-fill (CA model spec, section 8.4).
+
+    A change takes effect on a project the next time its data is rebuilt.
+    """
+
+    list_display = ("area", "option", "mode")
+    list_editable = ("mode",)
+    list_filter = ("mode", "area")
+    search_fields = ("area", "option")
+
+
+@admin.register(ScoringRuleRevision)
+class ScoringRuleRevisionAdmin(admin.ModelAdmin):
+    """The rules of each option at each version. Read only."""
+
+    list_display = ("area", "option", "version", "changed_by", "changed_at")
+    list_filter = ("area", "option")
+    readonly_fields = ("area", "option", "version", "rules", "changed_by", "changed_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(VulnerabilityMatrixEntry)

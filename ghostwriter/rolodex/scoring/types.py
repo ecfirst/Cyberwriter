@@ -95,6 +95,11 @@ class UploadSpec:
 DeriveFunction = Callable[[Dict[str, Any], Mapping[str, Any], Mapping[str, Any]], Dict[str, Any]]
 # (workbook_area, artifacts, context) -> OptionScore
 ScoreFunction = Callable[[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], OptionScore]
+# (workbook_area, artifacts, context) -> the named values an option's rules may read,
+# or None when there is nothing to assess
+InputsFunction = Callable[
+    [Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], Optional[Dict[str, Any]]
+]
 # (workbook_area, option_score, artifacts, context) -> issue texts to raise, in order
 CapFunction = Callable[
     [Mapping[str, Any], Optional[OptionScore], Mapping[str, Any], Mapping[str, Any]], List[str]
@@ -114,6 +119,20 @@ class OptionDefinition:
     come from the general CAP mappings, with ``cap_defaults`` as the fallback
     (issue text -> ``{"recommendation", "score", "short_action"}``).
     ``card`` is the card's layout: see :mod:`ghostwriter.rolodex.option_cards`.
+
+    An option whose score comes from the rule table has ``inputs`` in place
+    of ``score``: a function that returns the named values its rules read
+    (``None`` when there is nothing to assess), with ``input_names`` giving
+    each name a rule may use and what it means. See
+    :mod:`ghostwriter.rolodex.scoring.rules`.
+
+    ``default_mode`` says what the computed score does until an
+    administrator decides otherwise: ``"prefill"`` makes it the option's
+    score, ``"advisory"`` shows it beside the score the analyst types.
+    ``version`` names the code a code-scored option was scored by; a
+    rule-scored option's version is its rule table's. ``risk_words`` is
+    cleared for an option that writes its own risk words, so the rebuild
+    does not write one per metric as well.
     """
 
     area: str
@@ -131,7 +150,22 @@ class OptionDefinition:
     cap_section: Optional[str] = None
     cap_defaults: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     response_key: Optional[str] = None
+    inputs: Optional[InputsFunction] = None
+    input_names: Mapping[str, str] = field(default_factory=dict)
+    default_mode: str = "prefill"
+    version: str = "code-1"
+    risk_words: bool = True
 
     @property
     def option_id(self) -> str:
         return f"{self.area}.{self.option}"
+
+    @property
+    def has_scorer(self) -> bool:
+        """Whether a score is worked out for this option, in code or from the rule table."""
+
+        return self.score is not None or self.inputs is not None
+
+    @property
+    def rule_scored(self) -> bool:
+        return self.score is None and self.inputs is not None

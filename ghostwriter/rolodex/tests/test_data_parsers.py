@@ -2208,6 +2208,8 @@ class NexposeDataParserTests(TestCase):
                     "disabled_pct": 25.0,
                     "old_pass_pct": 26.7,
                     "ia_pct": 23.3,
+                    "inactive_days": 45,
+                    "functional_level": "2003",
                 },
                 {
                     "domain_name": "modern.local",
@@ -2215,6 +2217,9 @@ class NexposeDataParserTests(TestCase):
                     "disabled_pct": 5.0,
                     "old_pass_pct": 5.3,
                     "ia_pct": 4.2,
+                    "inactive_days": 45,
+                    # The text names no functional level.
+                    "functional_level": "",
                 },
                 {
                     "domain_name": "ancient.local",
@@ -2222,9 +2227,12 @@ class NexposeDataParserTests(TestCase):
                     "disabled_pct": 25.0,
                     "old_pass_pct": 30.0,
                     "ia_pct": 20.0,
+                    "inactive_days": 45,
+                    "functional_level": "2000",
                 },
             ],
         )
+        self.assertEqual(ad_responses.get("inactive_days"), 45)
         self.assertEqual(ad_responses.get("disabled_account_string"), "50, 5 and 20")
         self.assertEqual(ad_responses.get("disabled_account_pct_string"), "25%, 5% and 25%")
         self.assertEqual(ad_responses.get("old_password_string"), "40, 5 and 18")
@@ -3172,13 +3180,12 @@ class NexposeDataParserTests(TestCase):
 
         def _expected(issue: str) -> Dict[str, Any]:
             recommendation, score = DEFAULT_GENERAL_CAP_MAP[issue]
-            return {"recommendation": recommendation, "score": score}
+            return {"recommendation": recommendation.replace("{inactive_days}", "45"), "score": score}
 
+        # 150 of 200 enabled is exactly the lowest acceptable ratio (0.75),
+        # so the disabled accounts are not past their threshold.
         expected_legacy = {
-            "Domain Functionality Level less than 2008": _expected(
-                "Domain Functionality Level less than 2008"
-            ),
-            "Number of Disabled Accounts": _expected("Number of Disabled Accounts"),
+            "Domain Functional Level": _expected("Domain Functional Level"),
             "Number of Systems with Logged in Generic Accounts": _expected(
                 "Number of Systems with Logged in Generic Accounts"
             ),
@@ -3197,14 +3204,17 @@ class NexposeDataParserTests(TestCase):
         }
         self.assertEqual(ad_cap_map.get("legacy.local"), expected_legacy)
 
+        # Two Domain Admins is at the threshold, not past it.
         expected_ancient = {
-            "Domain Functionality Level less than 2008": _expected(
-                "Domain Functionality Level less than 2008"
-            ),
-            "Number of Domain Admins": _expected("Number of Domain Admins"),
+            "Domain Functional Level": _expected("Domain Functional Level"),
         }
         self.assertEqual(ad_cap_map.get("ancient.local"), expected_ancient)
-        self.assertNotIn("modern.local", ad_cap_map)
+        # Four Domain Admins is past it. "Windows Server 2019" names no
+        # functional level, so that metric raises nothing.
+        self.assertEqual(
+            ad_cap_map.get("modern.local"),
+            {"Number of Domain Admins": _expected("Number of Domain Admins")},
+        )
 
     def test_rebuild_populates_ad_attack_paths_cap_map(self):
         workbook_payload = {

@@ -444,7 +444,10 @@
     var notAssessed = grade.not_assessed || [];
     var notScored = grade.not_scored || [];
     var keys = Array.isArray(section.metric_keys) ? section.metric_keys : (card.metric_keys || []);
-    var summary = 'Computed score: ' + display(grade.computed_score);
+    // Advisory: the computed score is shown beside the score the analyst
+    // types on the Scoring card. Nothing here can be overridden.
+    var advisory = card.score_mode === 'advisory';
+    var summary = (advisory ? 'Computed score (advisory): ' : 'Computed score: ') + display(grade.computed_score);
     if (grade.score_source === 'override') {
       summary += ' \u00b7 option score set by the assessor to ' + display(grade.score);
       if (grade.score_override_by) { summary += ' (' + grade.score_override_by + ')'; }
@@ -462,12 +465,17 @@
     wrapper.appendChild(el(
       'p',
       'small text-muted mb-2',
-      'An override needs a reason. A change without one is not saved.'
+      advisory
+        ? 'This score is advisory. The option\u2019s score is the one typed on the Scoring card.'
+        : 'An override needs a reason. A change without one is not saved.'
     ));
     var holder = el('div', 'table-responsive');
     var table = el('table', 'table table-sm mb-0');
     var head = el('tr');
-    ['Metric', 'Score', 'Why', 'Override', 'Reason for the override'].forEach(function (label) {
+    var headings = advisory
+      ? ['Metric', 'Score', 'Why']
+      : ['Metric', 'Score', 'Why', 'Override', 'Reason for the override'];
+    headings.forEach(function (label) {
       head.appendChild(el('th', null, label));
     });
     var thead = el('thead');
@@ -495,6 +503,10 @@
         why.appendChild(el('div', 'text-danger', 'No reason is recorded for this override.'));
       }
       row.appendChild(why);
+      if (advisory) {
+        body.appendChild(row);
+        return;
+      }
       var overrideCell = el('td');
       var override = buildInput(
         {type: 'select', choices: ['1', '2', '3', '4', '5', '6']},

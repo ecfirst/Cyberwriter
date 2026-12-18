@@ -241,10 +241,99 @@ def normalize_project_scoping(payload: Optional[Dict[str, Any]]) -> Dict[str, Di
     return normalized
 
 
+# Why an option in scope does not carry a weight of its own (see
+# ``scoping_weight_gaps``).
+WEIGHT_GAP_ZERO = "zero"
+WEIGHT_GAP_STAND_IN = "stand_in"
+
+
+def _selected_scoping_options(category_config: Mapping[str, Any], category_state: Mapping[str, Any]) -> List[str]:
+    """Return the options of one category that are selected, in the order they are shown."""
+
+    option_order = list(category_config.get("options", {}).keys())
+    selected = [option_key for option_key in option_order if bool(category_state.get(option_key))]
+    for option_key, option_value in category_state.items():
+        if option_key in {"selected", *option_order}:
+            continue
+        if bool(option_value):
+            selected.append(option_key)
+    return selected
+
+
+def _raw_option_weights(
+    selected_options: List[str], category_weights: Mapping[str, Any]
+) -> List[Tuple[str, Decimal, Optional[str]]]:
+    """Return ``(option, weight, gap)`` for each selected option, before the weights are scaled.
+
+    Every selected option counts. One with no weight anywhere is not given
+    0, which would take its score out of the area's total without a word:
+    it takes the average of the weights the others carry (1 when it is the
+    only one), and ``gap`` says so. A weight of 0 is an administrator's
+    choice and is kept, with ``gap`` saying that too.
+    """
+
+    known: List[Tuple[str, Optional[Decimal]]] = []
+    for option_key in selected_options:
+        weight_value = category_weights.get(option_key)
+        if weight_value is not None:
+            try:
+                weight_value = max(Decimal(str(weight_value)), Decimal("0"))
+            except Exception:  # pragma: no cover - a stored weight is a Decimal
+                weight_value = None
+        known.append((option_key, weight_value))
+    present = [weight for _, weight in known if weight is not None and weight > 0]
+    stand_in = sum(present, Decimal("0")) / Decimal(len(present)) if present else Decimal("1")
+    entries: List[Tuple[str, Decimal, Optional[str]]] = []
+    for option_key, weight_value in known:
+        if weight_value is None:
+            entries.append((option_key, stand_in, WEIGHT_GAP_STAND_IN))
+        elif weight_value == 0:
+            entries.append((option_key, weight_value, WEIGHT_GAP_ZERO))
+        else:
+            entries.append((option_key, weight_value, None))
+    return entries
+
+
+def scoping_weight_gaps(payload: Optional[Dict[str, Any]]) -> "OrderedDict[str, OrderedDict[str, str]]":
+    """Return the options in scope that do not count with a weight of their own.
+
+    By category and option: ``"zero"`` for an option whose weight is set to
+    0 while another option of its area carries weight (its score does not
+    move the area's total), and ``"stand_in"`` for one that has no weight
+    at all and is counted at the average of the others. Empty when every
+    option in scope has its own weight, which is how it should always be.
+    """
+
+    normalized = normalize_project_scoping(payload)
+    configured_weights = ScopingWeightCategory.get_weight_map()
+    gaps: "OrderedDict[str, OrderedDict[str, str]]" = OrderedDict()
+    for category_key, category_config in PROJECT_SCOPING_CONFIGURATION.items():
+        category_state = normalized.get(category_key, {})
+        if not category_state.get("selected"):
+            continue
+        selected_options = _selected_scoping_options(category_config, category_state)
+        entries = _raw_option_weights(selected_options, configured_weights.get(category_key, OrderedDict()))
+        any_weight = any(weight > 0 for _, weight, _gap in entries)
+        found = OrderedDict(
+            (option_key, gap)
+            for option_key, _weight, gap in entries
+            # With every weight at 0 the options share the total equally, so none is left out.
+            if gap == WEIGHT_GAP_STAND_IN or (gap == WEIGHT_GAP_ZERO and any_weight)
+        )
+        if found:
+            gaps[category_key] = found
+    return gaps
+
+
 def build_scoping_weight_distribution(
     payload: Optional[Dict[str, Any]]
 ) -> "OrderedDict[str, OrderedDict[str, Decimal]]":
-    """Return the configured scoping weights for the provided ``payload``."""
+    """Return the configured scoping weights for the provided ``payload``.
+
+    Every selected option is in the result, so the weighted mean of an
+    area never leaves a scored option out for want of a weight (see
+    ``_raw_option_weights``).
+    """
 
     normalized = normalize_project_scoping(payload)
     configured_weights = ScopingWeightCategory.get_weight_map()
@@ -255,24 +344,15 @@ def build_scoping_weight_distribution(
         if not category_state.get("selected"):
             continue
 
-        option_order = list(category_config.get("options", {}).keys())
-        selected_options: List[str] = [
-            option_key for option_key in option_order if bool(category_state.get(option_key))
-        ]
-        for option_key, option_value in category_state.items():
-            if option_key in {"selected", *option_order}:
-                continue
-            if bool(option_value):
-                selected_options.append(option_key)
-
+        selected_options = _selected_scoping_options(category_config, category_state)
         if not selected_options:
             continue
 
         category_weights = configured_weights.get(category_key, OrderedDict())
-        weighted_entries: List[Tuple[str, Decimal]] = []
-        for option_key in selected_options:
-            weight_value = category_weights.get(option_key, Decimal("0"))
-            weighted_entries.append((option_key, weight_value))
+        weighted_entries: List[Tuple[str, Decimal]] = [
+            (option_key, weight_value)
+            for option_key, weight_value, _gap in _raw_option_weights(selected_options, category_weights)
+        ]
 
         total_weight = sum(weight for _, weight in weighted_entries)
         if total_weight > 0:
@@ -699,7 +779,25 @@ class ADThresholdMapping(models.Model):
     value = models.FloatField(
         "Threshold value",
         default=0.0,
-        help_text="Threshold value applied according to the threshold type.",
+        help_text=(
+            "Where the metric stops scoring 1; past it a CAP entry is raised. "
+            "Read according to the threshold type."
+        ),
+    )
+    weight = models.FloatField(
+        "Weight",
+        default=0.0,
+        help_text="The metric's share of a domain's account hygiene score. The ten weights add up to 1.",
+    )
+    bands = models.JSONField(
+        "Bands",
+        default=list,
+        blank=True,
+        help_text=(
+            "The metric's scale: a list of [limit, score] pairs in order, the last with no limit "
+            "(null). The first limit must match the threshold value. "
+            "Example: [[1, 1], [2, 3], [3, 4], [5, 5], [null, 6]]."
+        ),
     )
 
     class Meta:
@@ -709,6 +807,145 @@ class ADThresholdMapping(models.Model):
 
     def __str__(self):
         return f"{self.label}"
+
+    def clean(self):
+        from ghostwriter.rolodex.ad_thresholds import check_bands
+
+        super().clean()
+        if self.weight is not None and self.weight < 0:
+            raise ValidationError({"weight": "A weight cannot be below 0."})
+        # No bands stored means the default bands are used.
+        if self.bands:
+            problems = check_bands(self.threshold_type, self.value, self.bands)
+            if problems:
+                raise ValidationError({"bands": problems})
+
+
+SCORING_MODE_CHOICES = (
+    ("advisory", "Advisory: shown beside the score the analyst types"),
+    ("prefill", "Pre-fill: the computed score is the option's score"),
+)
+
+
+class ScoringRule(models.Model):
+    """One rule of an assessment option's score (CA model spec, section 8.2).
+
+    The rules of an option and metric are read in ``position`` order and
+    the first active one whose ``condition`` holds gives the score. The
+    condition is text in the small language of
+    :mod:`ghostwriter.rolodex.scoring.rules`; it is checked when the rule is
+    saved and is never run as code.
+    """
+
+    area = models.CharField("Area", max_length=32, help_text="The area of the option, such as external.")
+    option = models.CharField("Option", max_length=64, help_text="The option the rule scores, such as osint.")
+    metric = models.CharField(
+        "Metric",
+        max_length=64,
+        default="score",
+        help_text="The metric the rule scores. An option with one list of rules uses score.",
+    )
+    position = models.PositiveIntegerField(
+        "Position", default=1, help_text="Rules are read in this order; the first that holds gives the score."
+    )
+    condition = models.TextField(
+        "Condition",
+        help_text="When the rule applies, such as unique_high > 0. Use true for a rule that always applies.",
+    )
+    score = models.PositiveSmallIntegerField("Score", help_text="The score the rule gives, from 1 to 6.")
+    explanation = models.TextField(
+        "Explanation",
+        blank=True,
+        default="",
+        help_text="Shown beside the score. A name in braces, such as {unique_high}, is replaced by its value.",
+    )
+    active = models.BooleanField("Active", default=True, help_text="A rule that is not active is passed over.")
+    version = models.PositiveIntegerField(
+        "Version",
+        default=1,
+        editable=False,
+        help_text="The version of the option's rules this rule was last saved in. Set by the server.",
+    )
+
+    class Meta:
+        ordering = ["area", "option", "metric", "position"]
+        verbose_name = "Scoring rule"
+        verbose_name_plural = "Scoring rules"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["area", "option", "metric", "position"], name="unique_scoring_rule_position"
+            ),
+            models.CheckConstraint(check=Q(score__gte=1) & Q(score__lte=6), name="scoring_rule_score_1_to_6"),
+        ]
+
+    def __str__(self):
+        return f"{self.area}.{self.option} {self.metric} #{self.position}"
+
+    @property
+    def option_id(self) -> str:
+        return f"{self.area}.{self.option}"
+
+
+class ScoringRuleRevision(models.Model):
+    """The rules of one option as they stood at one version.
+
+    Written whenever an option's rules change. A computed score is stored
+    with the version it was worked out by, so this is what explains a
+    stored score after the rules have moved on. Never edited.
+    """
+
+    area = models.CharField("Area", max_length=32)
+    option = models.CharField("Option", max_length=64)
+    version = models.PositiveIntegerField("Version")
+    rules = models.JSONField("Rules", default=list, help_text="The option's rules at this version.")
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    changed_at = models.DateTimeField("Changed", auto_now_add=True)
+
+    class Meta:
+        ordering = ["area", "option", "-version"]
+        verbose_name = "Scoring rule revision"
+        verbose_name_plural = "Scoring rule revisions"
+        constraints = [
+            models.UniqueConstraint(fields=["area", "option", "version"], name="unique_scoring_rule_revision"),
+        ]
+
+    def __str__(self):
+        return f"{self.area}.{self.option} rules-{self.version}"
+
+
+class OptionScoringMode(models.Model):
+    """Whether an option's computed score is its score, or is only shown beside the typed one.
+
+    An option with no row here keeps the default its definition names.
+    Every option the rule table scores starts as advisory and is moved to
+    pre-fill once its rules have been checked against completed projects
+    (CA model spec, section 8.4).
+    """
+
+    area = models.CharField("Area", max_length=32)
+    option = models.CharField("Option", max_length=64)
+    mode = models.CharField("Mode", max_length=16, choices=SCORING_MODE_CHOICES, default="advisory")
+
+    class Meta:
+        ordering = ["area", "option"]
+        verbose_name = "Option scoring mode"
+        verbose_name_plural = "Option scoring modes"
+        constraints = [
+            models.UniqueConstraint(fields=["area", "option"], name="unique_option_scoring_mode"),
+        ]
+
+    def __str__(self):
+        return f"{self.area}.{self.option}: {self.mode}"
+
+    def clean(self):
+        from ghostwriter.rolodex.scoring import registry
+
+        super().clean()
+        definition = registry.get_definition(self.area, self.option)
+        if definition is None or not definition.has_scorer:
+            raise ValidationError(f"{self.area}.{self.option} is not an option a score is worked out for.")
 
 
 class VulnerabilityMatrixEntry(models.Model):
@@ -1048,6 +1285,11 @@ class Project(models.Model):
         return build_scoping_weight_distribution(getattr(self, "scoping", None))
 
     scoping_weights = property(get_scoping_weights)
+
+    def scoping_weight_gaps(self):
+        """Return the options in scope that do not count with a weight of their own."""
+
+        return scoping_weight_gaps(getattr(self, "scoping", None))
 
     # ------------------------------------------------------------------
     # Profile, Depth and Size scope. Everything else reads these helpers,
@@ -1779,6 +2021,17 @@ class Project(models.Model):
         from ghostwriter.rolodex.scoring import registry as option_registry
         from ghostwriter.rolodex.scoring.apply import apply_option_scorers, derive_option_data
         from ghostwriter.rolodex.scoring.context import set_attack_path_cap_facts
+        from ghostwriter.rolodex.ad_hygiene_scoring import (
+            AD_HYGIENE_METRICS,
+            inactive_days as ad_inactive_days,
+            parse_functional_level,
+            prefill_risk_words as prefill_ad_risk_words,
+            threshold_entry as ad_threshold_entry,
+        )
+        from ghostwriter.rolodex.ad_thresholds import INACTIVE_DAYS_PLACEHOLDER
+        from ghostwriter.rolodex.scoring.attack_paths import (
+            CONTEXT_RESULT_KEY as ATTACK_PATHS_CONTEXT_RESULT_KEY,
+        )
 
         existing_artifacts = dict(self.data_artifacts or {})
         artifacts = build_project_artifacts(self, changed_file_ids=changed_file_ids)
@@ -2285,26 +2538,8 @@ class Project(models.Model):
         general_cap_map: Dict[str, Dict[str, Any]] = load_general_cap_map()
         ad_threshold_map: Dict[str, Dict[str, Any]] = load_ad_threshold_map()
 
-        def _resolve_threshold_value(key: str) -> float:
-            default_value = AD_THRESHOLD_DEFAULTS.get(key, {}).get("value", 0)
-            entry = ad_threshold_map.get(key) if isinstance(ad_threshold_map, dict) else None
-            value = entry.get("value") if isinstance(entry, dict) else None
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                try:
-                    return float(default_value)
-                except (TypeError, ValueError):
-                    return 0.0
-
-        min_enabled_ratio = _resolve_threshold_value("min_enabled_ratio")
-        generic_accounts_pct = _resolve_threshold_value("generic_accounts_pct")
-        generic_logins_pct = _resolve_threshold_value("generic_logins_pct")
-        inactive_accounts_pct = _resolve_threshold_value("inactive_accounts_pct")
-        passwords_never_exp_pct = _resolve_threshold_value("passwords_never_exp_pct")
-        exp_passwords_pct = _resolve_threshold_value("exp_passwords_pct")
-        domain_admin_pct = _resolve_threshold_value("domain_admin_pct")
-        ent_admin_abs = _resolve_threshold_value("ent_admin_absolute")
+        # Other options' scorers read the same thresholds (scoring/ad_hygiene.py).
+        option_context["ad_threshold_map"] = ad_threshold_map
 
         def _clone_cap_entry(issue: str) -> Dict[str, Any]:
             entry = (
@@ -2348,18 +2583,12 @@ class Project(models.Model):
 
         ad_cap_map: Dict[str, Dict[str, Any]] = {}
 
-        combined_ad_section = existing_responses.get("ad")
-        if isinstance(combined_ad_section, dict):
-            for domain in _extract_domains(
-                combined_ad_section.get("old_domains_str")
-            ):
-                entry = _clone_cap_entry("Domain Functionality Level less than 2008")
-                if entry:
-                    domain_entries = ad_cap_map.setdefault(domain, {})
-                    domain_entries[
-                        "Domain Functionality Level less than 2008"
-                    ] = entry
-
+        # One entry per metric past its threshold, for each domain. The
+        # thresholds are the ones the account hygiene score reads
+        # (ad_hygiene_scoring.py), compared by their type, so the action
+        # plan and the score cannot disagree. The functional level is read
+        # as a level: a domain below the lowest acceptable one gets "Domain
+        # Functional Level", which replaces the older "less than 2008" entry.
         workbook_ad_data = (
             workbook_payload.get("ad") if isinstance(workbook_payload, dict) else None
         )
@@ -2381,46 +2610,38 @@ class Project(models.Model):
                 def _record_ad_issue(issue: str) -> None:
                     entry = _clone_cap_entry(issue)
                     if entry:
+                        recommendation = entry.get("recommendation")
+                        if isinstance(recommendation, str) and INACTIVE_DAYS_PLACEHOLDER in recommendation:
+                            entry["recommendation"] = recommendation.replace(
+                                INACTIVE_DAYS_PLACEHOLDER, str(ad_inactive_days(domain_entry))
+                            )
                         domain_issues = ad_cap_map.setdefault(domain, {})
                         domain_issues[issue] = entry
 
                 total_accounts = _safe_int(domain_entry.get("total_accounts"))
                 enabled_accounts = _safe_int(domain_entry.get("enabled_accounts"))
-                if total_accounts > 0:
-                    enabled_ratio = enabled_accounts / float(total_accounts)
-                    if enabled_ratio < min_enabled_ratio:
-                        _record_ad_issue("Number of Disabled Accounts")
-
                 enabled_for_threshold = max(enabled_accounts, 0)
-                threshold_generic_accounts = enabled_for_threshold * generic_accounts_pct
-                threshold_generic_logins = enabled_for_threshold * generic_logins_pct
-                threshold_inactive = enabled_for_threshold * inactive_accounts_pct
-                threshold_passwords_never_exp = enabled_for_threshold * passwords_never_exp_pct
-                threshold_exp_passwords = enabled_for_threshold * exp_passwords_pct
-                domain_admin_threshold = enabled_for_threshold * domain_admin_pct
-
-                if _safe_int(domain_entry.get("generic_accounts")) > threshold_generic_accounts:
-                    _record_ad_issue("Number of 'Generic Accounts'")
-
-                if _safe_int(domain_entry.get("generic_logins")) > threshold_generic_logins:
-                    _record_ad_issue(
-                        "Number of Systems with Logged in Generic Accounts"
-                    )
-
-                if _safe_int(domain_entry.get("inactive_accounts")) > threshold_inactive:
-                    _record_ad_issue("Potentially Inactive Accounts")
-
-                if _safe_int(domain_entry.get("passwords_never_exp")) > threshold_passwords_never_exp:
-                    _record_ad_issue("Accounts with Passwords that Never Expire")
-
-                if _safe_int(domain_entry.get("exp_passwords")) > threshold_exp_passwords:
-                    _record_ad_issue("Accounts with Expired Passwords")
-
-                if _safe_int(domain_entry.get("domain_admins")) > domain_admin_threshold:
-                    _record_ad_issue("Number of Domain Admins")
-
-                if _safe_int(domain_entry.get("ent_admins")) > ent_admin_abs:
-                    _record_ad_issue("Number of Enterprise Admins")
+                for metric_key, threshold_key, _metric_label in AD_HYGIENE_METRICS:
+                    threshold = ad_threshold_entry(ad_threshold_map, threshold_key)
+                    threshold_type = threshold.get("threshold_type")
+                    issue = str(threshold.get("issue") or "")
+                    try:
+                        limit = float(threshold.get("value"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not issue:
+                        continue
+                    if threshold_type == "min_ratio":
+                        past = total_accounts > 0 and (enabled_accounts / float(total_accounts)) < limit
+                    elif threshold_type == "level":
+                        level = parse_functional_level(domain_entry.get("functionality_level"))
+                        past = level is not None and level < limit
+                    elif threshold_type == "percent_of_enabled":
+                        past = _safe_int(domain_entry.get(metric_key)) > enabled_for_threshold * limit
+                    else:
+                        past = _safe_int(domain_entry.get(metric_key)) > limit
+                    if past:
+                        _record_ad_issue(issue)
 
         if ad_cap_map:
             ad_cap_section["ad_cap_map"] = ad_cap_map
@@ -2513,12 +2734,23 @@ class Project(models.Model):
             if isinstance(workbook_payload.get("ad_attack_paths"), dict)
             else None
         )
+        # A project scoped by profile, depth and size has Attack Paths
+        # scored through the registry (scoring/attack_paths.py), where a
+        # metric with no file is not assessed. The domains are scored here
+        # once and the result handed on. A project scoped by tier keeps the
+        # score this block has always written, a missing file scoring 1.
+        attack_paths_in_registry = bool(
+            self.is_ca_model and option_registry.get_definition("iam", "ad_attack_paths") is not None
+        )
         attack_paths_score_result = score_attack_paths(
             attack_paths_data_artifacts,
             attack_paths_domains_for_scoring,
             ad_domains_for_scoring,
             context=option_context,
+            missing_file_is_not_assessed=attack_paths_in_registry,
         )
+        if attack_paths_in_registry:
+            option_context[ATTACK_PATHS_CONTEXT_RESULT_KEY] = attack_paths_score_result
 
         grades_section = workbook_payload.get("external_internal_grades")
         if not isinstance(grades_section, dict):
@@ -2527,12 +2759,13 @@ class Project(models.Model):
         if not isinstance(iam_grades, dict):
             iam_grades = {}
 
-        aap_score_decimal = _as_decimal(attack_paths_score_result.get("aggregate"))
-        iam_grades["ad_attack_paths"] = {
-            "score": None if aap_score_decimal is None else float(aap_score_decimal),
-            "risk": _score_to_risk(aap_score_decimal, risk_score_map),
-            "metric_scores": attack_paths_score_result.get("metric_scores", {}),
-        }
+        if not attack_paths_in_registry:
+            aap_score_decimal = _as_decimal(attack_paths_score_result.get("aggregate"))
+            iam_grades["ad_attack_paths"] = {
+                "score": None if aap_score_decimal is None else float(aap_score_decimal),
+                "risk": _score_to_risk(aap_score_decimal, risk_score_map),
+                "metric_scores": attack_paths_score_result.get("metric_scores", {}),
+            }
 
         attack_paths_domain_results = attack_paths_score_result.get("domains", {})
         if attack_paths_domain_results:
@@ -2585,6 +2818,23 @@ class Project(models.Model):
             option_context,
             general_cap_map,
         )
+
+        # While the account hygiene score is the option's score (pre-fill),
+        # each metric's risk word that the analyst has not chosen is filled
+        # from its score, so the words and the numbers agree. In advisory
+        # mode the words stay the analyst's alone.
+        iam_ad_grade = (workbook_payload.get("external_internal_grades") or {}).get("iam")
+        iam_ad_grade = iam_ad_grade.get("ad") if isinstance(iam_ad_grade, dict) else None
+        if isinstance(iam_ad_grade, dict) and iam_ad_grade.get("score_mode") == "prefill":
+            hygiene_domains = (iam_ad_grade.get("details") or {}).get("domains")
+            if isinstance(hygiene_domains, dict) and hygiene_domains:
+                filled_ad_section = prefill_ad_risk_words(
+                    existing_responses.get("ad"), hygiene_domains, risk_score_map
+                )
+                filled_ad_section["risk_contrib"] = build_ad_risk_contrib(
+                    workbook_payload, filled_ad_section.get("entries")
+                )
+                existing_responses["ad"] = filled_ad_section
 
         (
             workbook_password_response,

@@ -1327,6 +1327,7 @@ def score_attack_paths_domain(
     domain_entry: Mapping[str, Any],
     ad_domain_entry: Optional[Mapping[str, Any]],
     context: Optional[Mapping[str, Any]] = None,
+    missing_file_is_not_assessed: bool = False,
 ) -> Dict[str, Any]:
     """Score one domain's AD Attack Paths metrics, honoring any assessor overrides.
 
@@ -1353,9 +1354,12 @@ def score_attack_paths_domain(
         if override is not None:
             metric_scores[metric_key] = override
             continue
-        if metric_key in ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE and not _domain_has_file(
-            artifacts, domain_key, metric_key
-        ):
+        # With ``missing_file_is_not_assessed`` (a project scoped by profile,
+        # depth and size) that holds for every metric: a file nobody uploaded
+        # was not checked, and is never a 1. A file with no rows was checked.
+        if (
+            missing_file_is_not_assessed or metric_key in ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE
+        ) and not _domain_has_file(artifacts, domain_key, metric_key):
             metric_scores[metric_key] = None
             continue
         rows = _domain_rows(artifacts, domain_key, metric_key)
@@ -1377,6 +1381,7 @@ def score_attack_paths(
     attack_paths_domains: Optional[Sequence[Mapping[str, Any]]] = None,
     ad_domains: Optional[Sequence[Mapping[str, Any]]] = None,
     context: Optional[Mapping[str, Any]] = None,
+    missing_file_is_not_assessed: bool = False,
 ) -> Dict[str, Any]:
     """Score every AD Attack Paths domain and roll up a project-wide summary.
 
@@ -1415,9 +1420,16 @@ def score_attack_paths(
                 continue
             ad_domain_entry = ad_domains_by_key.get(_domain_key(domain_entry))
             domains_result[domain_name] = score_attack_paths_domain(
-                artifacts, domain_entry, ad_domain_entry, context
+                artifacts, domain_entry, ad_domain_entry, context, missing_file_is_not_assessed
             )
 
+    if not domains_result and missing_file_is_not_assessed:
+        # Nothing was uploaded for any domain: nothing was assessed.
+        return {
+            "domains": {},
+            "metric_scores": {metric_key: None for metric_key in ATTACK_PATHS_METRIC_KEYS},
+            "aggregate": None,
+        }
     if not domains_result:
         # No domains configured at all: fall back to the same "everything
         # clean" baseline every individual check already returns for 0 rows.

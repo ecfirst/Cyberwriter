@@ -1073,7 +1073,7 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         from ghostwriter.rolodex.scoring import registry as option_registry
 
         for definition in option_registry.all_definitions():
-            if definition.score is None:
+            if definition.score is None or not definition.risk_words:
                 continue
             section = definition.response_key or definition.workbook_key
             risk_fields_by_section[section] = tuple(risk_fields_by_section.get(section, ())) + tuple(
@@ -1490,9 +1490,7 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
                 "ga_risk_string": "generic_accounts",
                 "gl_risk_string": "generic_logins",
                 # Named in full, as the Profile, Depth and Size report
-                # template reads them (spec 5.8). The functionality level
-                # has no risk question yet, so its word stays empty until
-                # the automated hygiene scores fill it.
+                # template reads them (spec 5.8).
                 "old_passwords_risk_string": "old_passwords",
                 "disabled_accounts_risk_string": "disabled_accounts",
                 "functionality_level_risk_string": "functionality_level",

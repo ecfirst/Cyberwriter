@@ -12,3 +12,4 @@ class RolodexConfig(AppConfig):
             import ghostwriter.rolodex.signals  # noqa F401 isort:skip
         except ImportError:
             pass
+        import ghostwriter.rolodex.checks  # noqa F401 isort:skip

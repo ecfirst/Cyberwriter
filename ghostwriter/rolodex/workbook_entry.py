@@ -24,7 +24,7 @@ from ghostwriter.rolodex.scoring.overrides import (
     history_entry,
     user_label,
 )
-from ghostwriter.rolodex.scoring.registry import OPTION_SCORERS
+from ghostwriter.rolodex.scoring.rules import prefill_options
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
 
 
@@ -125,6 +125,7 @@ AD_OLD_PASSWORD_COUNT_FIELDS = {
 AD_INACTIVE_ACCOUNT_COUNT_FIELDS = {
     "active",
     "30_days",
+    "45_days",
     "90_days",
     "180_days",
     "1_year",
@@ -1097,6 +1098,80 @@ OPTION_SCORE_MIN = Decimal("1")
 OPTION_SCORE_MAX = Decimal("6")
 
 
+def _carry_ad_domain_extras(
+    normalized_area: Dict[str, Any], payload: Any, existing_area: Any, user: Any
+) -> Dict[str, Any]:
+    """Give each saved AD domain what the page does not post back in full.
+
+    The page posts every domain's counts, and the list replaces what is
+    stored. Two things would be lost that way:
+
+    * ``inactive_days``, the rule the inactive counts were collected under
+      (45, or 30 for a log from before the change). It is taken from the
+      post when it names one of the two, and otherwise kept as stored.
+    * The assessor's override of a hygiene metric's score, with its reason,
+      who made it and when. An override in the post is checked like any
+      other (a new or changed one needs a reason, or
+      :class:`OverrideError` is raised and nothing is saved); one the post
+      does not mention is kept as stored.
+    """
+
+    from ghostwriter.rolodex.ad_hygiene_scoring import AD_HYGIENE_METRIC_KEYS, AD_HYGIENE_METRIC_LABELS
+    from ghostwriter.rolodex.ad_thresholds import INACTIVE_DAYS_ALLOWED
+    from ghostwriter.rolodex.scoring.overrides import (
+        OVERRIDE_AT_SUFFIX,
+        OVERRIDE_BY_SUFFIX,
+        OVERRIDE_NOTE_SUFFIX,
+        OVERRIDE_SUFFIX,
+        read_override_payload,
+    )
+
+    domains = normalized_area.get("domains")
+    if not isinstance(domains, list):
+        return normalized_area
+    posted_by_name: Dict[str, Mapping[str, Any]] = {}
+    for entry in (payload.get("domains") if isinstance(payload, Mapping) else None) or []:
+        if isinstance(entry, Mapping):
+            name = str(entry.get("domain") or entry.get("name") or "").strip().lower()
+            if name:
+                posted_by_name.setdefault(name, entry)
+    stored_by_name: Dict[str, Mapping[str, Any]] = {}
+    for entry in (existing_area.get("domains") if isinstance(existing_area, Mapping) else None) or []:
+        if isinstance(entry, Mapping):
+            name = str(entry.get("domain") or entry.get("name") or "").strip().lower()
+            if name:
+                stored_by_name.setdefault(name, entry)
+
+    suffixes = (OVERRIDE_SUFFIX, OVERRIDE_NOTE_SUFFIX, OVERRIDE_BY_SUFFIX, OVERRIDE_AT_SUFFIX)
+    for domain_entry in domains:
+        name = str(domain_entry.get("domain") or "").strip().lower()
+        posted = posted_by_name.get(name, {})
+        stored = stored_by_name.get(name, {})
+
+        days = posted.get("inactive_days")
+        if isinstance(days, bool) or days not in INACTIVE_DAYS_ALLOWED:
+            days = stored.get("inactive_days")
+        if not isinstance(days, bool) and days in INACTIVE_DAYS_ALLOWED:
+            domain_entry["inactive_days"] = int(days)
+
+        for metric in AD_HYGIENE_METRIC_KEYS:
+            for suffix in suffixes:
+                if stored.get(f"{metric}{suffix}") is not None:
+                    domain_entry[f"{metric}{suffix}"] = stored.get(f"{metric}{suffix}")
+        if stored.get(OVERRIDE_HISTORY_KEY):
+            domain_entry[OVERRIDE_HISTORY_KEY] = stored.get(OVERRIDE_HISTORY_KEY)
+        labels = {
+            metric: f"{label} ({domain_entry.get('domain')})" for metric, label in AD_HYGIENE_METRIC_LABELS.items()
+        }
+        changes = read_override_payload(AD_HYGIENE_METRIC_KEYS, posted, stored, user, labels)
+        for key, value in changes.items():
+            if value is None:
+                domain_entry.pop(key, None)
+            else:
+                domain_entry[key] = value
+    return normalized_area
+
+
 def _apply_computed_option_score(
     category_entry: MutableMapping[str, Any],
     option_key: str,
@@ -1125,6 +1200,9 @@ def _apply_computed_option_score(
     field = f"score_override_notes.{category}.{option_key}"
     label = f"the {option_key.replace('_', ' ')} score"
     was_override = entry.get("score_source") == "override"
+    # Typed while the option's computed score was advisory (scoring/apply.py):
+    # it stands as typed until it is changed, which is an override, or reset.
+    typed_before = entry.get("score_source") == "typed"
     previous = _as_decimal(entry.get("score")) if was_override else None
     previous_note = str(entry.get("score_override_note") or "").strip()
     now = timezone.now().isoformat(timespec="seconds")
@@ -1151,6 +1229,9 @@ def _apply_computed_option_score(
         if was_override and previous == posted and note_unchanged:
             # Nothing new was decided: the stored override stands as it is.
             score = previous
+        elif typed_before and posted is not None and posted == _as_decimal(entry.get("score")):
+            # The typed score was posted back unchanged: it is still only typed.
+            score = posted
         else:
             reason = clean_reason(None if note is _NO_NOTE else note, field, label)
             score = posted
@@ -1350,6 +1431,11 @@ def build_workbook_entry_payload(
                 normalized_workbook["password"] = updated_password
                 continue
 
+            if area_key == "ad":
+                normalized_area = _carry_ad_domain_extras(
+                    normalized_area, area_payload, normalized_workbook.get("ad"), user
+                )
+
             if area_key == "endpoint":
                 normalized_workbook["endpoint"] = dict(normalized_area)
                 continue
@@ -1442,7 +1528,9 @@ def build_workbook_entry_payload(
 
     score_updates: MutableMapping[str, MutableMapping[str, Any]] = {}
     category_scores: Dict[str, Optional[Decimal]] = {}
-    computed_options = bool(getattr(project, "is_ca_model", False))
+    # The options whose computed score is their score. An advisory option's
+    # score is typed, like that of an option with no scorer at all.
+    computed_options = prefill_options() if getattr(project, "is_ca_model", False) else set()
     if isinstance(scores, Mapping):
         score_updates = deepcopy(normalized_workbook.get("external_internal_grades", {}))
         scoping_weights = getattr(project, "scoping_weights", {}) or {}
@@ -1455,7 +1543,7 @@ def build_workbook_entry_payload(
             reset_options = _option_names(score_resets, category)
             for option_key, value in option_payload.items():
                 score_value = _as_decimal(value)
-                if computed_options and (category, option_key) in OPTION_SCORERS:
+                if (category, option_key) in computed_options:
                     # An option outside the project's scope has no score to
                     # set: whatever was posted for it is left out.
                     in_scope = scoping_option_selected(scoping_state, category, option_key)

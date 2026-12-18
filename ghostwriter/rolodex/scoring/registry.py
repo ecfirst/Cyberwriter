@@ -25,6 +25,10 @@ _DEFINITION_MODULES: Tuple[str, ...] = (
     "virt_backup",
     "shares",
     "entra_identity",
+    "attack_paths",
+    "ad_hygiene",
+    # Last: it gives the options above their rule inputs.
+    "rule_inputs",
 )
 
 OPTION_DEFINITIONS: "OrderedDict[Tuple[str, str], OptionDefinition]" = OrderedDict()

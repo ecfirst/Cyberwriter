@@ -90,6 +90,8 @@ def refresh_cross_option_facts(context: Dict[str, Any], workbook: Any, artifacts
     facts: Dict[str, Any] = dict(_mapping(context.get("facts")))
 
     ad_domains = _mapping(workbook.get("ad")).get("domains")
+    # Attack Paths reads each domain's privileged accounts from here.
+    context["ad_domains"] = ad_domains if isinstance(ad_domains, list) else []
     facts["has_ad"] = scoping_option_selected(scoping, "iam", "ad") or bool(
         isinstance(ad_domains, list) and ad_domains
     )

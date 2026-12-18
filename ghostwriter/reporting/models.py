@@ -1250,29 +1250,37 @@ class ScopingWeightCategory(models.Model):
 
     @classmethod
     def get_weight_map(cls):
-        """Return configured scoping weights, falling back to defaults when needed."""
+        """Return the scoping weights: the configured ones, over the defaults.
 
-        try:
-            categories = cls.objects.prefetch_related("options").order_by("position", "pk")
-        except (ProgrammingError, OperationalError):  # pragma: no cover - table not ready
-            return OrderedDict(
-                (key, OrderedDict(value)) for key, value in cls.DEFAULT_SCOPING_WEIGHTS.items()
-            )
+        A weight an administrator set is used as set, a weight of 0
+        included. Whatever the table does not hold takes its default: a
+        category with no row, or an option with none. The table is never
+        used with a gap in it, because an option with no weight would not
+        count toward its area's score and nothing would say so.
+        """
 
         mapping: "OrderedDict[str, OrderedDict[str, Decimal]]" = OrderedDict()
-        for category in categories:
-            option_map: "OrderedDict[str, Decimal]" = OrderedDict(
-                (option.key, option.weight)
-                for option in category.options.all().order_by("position", "pk")
-            )
-            if option_map:
-                mapping[category.key] = option_map
+        try:
+            categories = list(cls.objects.prefetch_related("options").order_by("position", "pk"))
+            for category in categories:
+                mapping[category.key] = OrderedDict(
+                    (option.key, option.weight)
+                    for option in category.options.all().order_by("position", "pk")
+                )
+        except (ProgrammingError, OperationalError):  # pragma: no cover - table not ready
+            mapping = OrderedDict()
 
-        if not mapping:
-            return OrderedDict(
-                (key, OrderedDict(value)) for key, value in cls.DEFAULT_SCOPING_WEIGHTS.items()
-            )
+        for category_key, default_options in cls.DEFAULT_SCOPING_WEIGHTS.items():
+            configured = mapping.setdefault(category_key, OrderedDict())
+            for option_key, weight in default_options.items():
+                configured.setdefault(option_key, weight)
         return mapping
+
+    @classmethod
+    def default_weight(cls, category_key, option_key):
+        """Return the default weight of one option, or ``None`` when it has none."""
+
+        return cls.DEFAULT_SCOPING_WEIGHTS.get(category_key, {}).get(option_key)
 
 
 class ScopingWeightOption(models.Model):

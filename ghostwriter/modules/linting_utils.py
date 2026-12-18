@@ -316,9 +316,11 @@ LINTER_CONTEXT = {
                             "3_year": 5,
                             "compliant": 145,
                         },
+                        "inactive_days": 45,
                         "inactive_account_counts": {
                             "never": 3,
                             "30_days": 15,
+                            "45_days": 15,
                             "90_days": 10,
                             "180_days": 5,
                             "1_year": 5,
@@ -779,6 +781,7 @@ LINTER_CONTEXT = {
                 "old_domains_string": "'legacy.local' and 'ancient.local'",
                 "old_domains_str": "'legacy.local'/'ancient.local'",
                 "old_domains_count": 2,
+                "inactive_days": 45,
                 "risk_contrib": [
                     "the number of Domain Admin accounts",
                     "the number of potentially generic accounts",
@@ -791,6 +794,8 @@ LINTER_CONTEXT = {
                         "disabled_pct": 10.2,
                         "old_pass_pct": 8.2,
                         "ia_pct": 4.1,
+                        "inactive_days": 45,
+                        "functional_level": "2016",
                     },
                     {
                         "domain_name": "lab.example.com",

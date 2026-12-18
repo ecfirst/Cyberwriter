@@ -110,6 +110,7 @@ AD_DOMAIN_METRICS = (
     ("generic_logins", "Generic Logins"),
     ("old_passwords", "Old Passwords"),
     ("disabled_accounts", "Disabled Accounts"),
+    ("functionality_level", "Domain Functional Level"),
 )
 
 

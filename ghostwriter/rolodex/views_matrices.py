@@ -10,6 +10,7 @@ from typing import Sequence, Tuple
 from django.contrib import messages
 from django.contrib.messages.views import SuccessMessageMixin
 from django.core.exceptions import ImproperlyConfigured
+from django.db import transaction
 from django.db.models import Q
 from django.http import HttpResponse
 from django.shortcuts import redirect
@@ -25,13 +26,26 @@ from ghostwriter.api.utils import RoleBasedAccessControlMixin, verify_user_is_pr
 from ghostwriter.modules.shared import add_content_disposition_header
 from ghostwriter.rolodex.forms_matrix import (
     MatrixUploadForm,
+    ScoringRuleForm,
     VulnerabilityMatrixEntryForm,
     WebIssueMatrixEntryForm,
+    rule_scored_definitions,
 )
-from ghostwriter.rolodex.models import VulnerabilityMatrixEntry, WebIssueMatrixEntry
+from ghostwriter.rolodex.matrix_text import neutralize_csv_cell, strip_csv_neutralization
+from ghostwriter.rolodex.models import ScoringRule, VulnerabilityMatrixEntry, WebIssueMatrixEntry
 from ghostwriter.rolodex.resources import (
+    ScoringRuleResource,
     VulnerabilityMatrixEntryResource,
     WebIssueMatrixEntryResource,
+)
+from ghostwriter.rolodex.scoring import registry as option_registry
+from ghostwriter.rolodex.scoring.rules import (
+    load_scoring_modes,
+    load_scoring_rules,
+    option_mode,
+    option_version,
+    record_rules_change,
+    validate_rule,
 )
 
 logger = logging.getLogger(__name__)
@@ -142,6 +156,12 @@ class MatrixImportView(MatrixContextMixin, View):
 
         return dataset
 
+    def run_import(self, dataset: Dataset, resource) -> None:
+        """Store the validated dataset. A dry run first, so a bad row stops the whole file."""
+
+        resource.import_data(dataset, dry_run=True, raise_errors=True)
+        resource.import_data(dataset, dry_run=False, raise_errors=True)
+
     def post(self, request, *args, **kwargs):
         form = self.form_class(request.POST, request.FILES)
         if not form.is_valid():
@@ -182,8 +202,7 @@ class MatrixImportView(MatrixContextMixin, View):
             messages.error(self.request, str(exc))
             return redirect(self.get_success_url())
         try:
-            resource.import_data(dataset, dry_run=True, raise_errors=True)
-            resource.import_data(dataset, dry_run=False, raise_errors=True)
+            self.run_import(dataset, resource)
         except Exception as exc:  # pragma: no cover - exercised in integration
             logger.exception("Matrix import failed")
             messages.error(self.request, f"Could not import the CSV file: {exc}")
@@ -404,3 +423,265 @@ class WebIssueMatrixExportView(MatrixExportView):
     matrix_title = "Web issue matrix"
     list_url_name = "rolodex:web_issue_matrix"
     resource_class = WebIssueMatrixEntryResource
+
+
+# ---------------------------------------------------------------------------
+# Scoring rules (CA model spec, sections 8.2 and 9)
+# ---------------------------------------------------------------------------
+
+SCORING_RULE_COLUMNS = ("area", "option", "metric", "position", "condition", "score", "explanation", "active")
+_TRUE_WORDS = {"1", "true", "yes", "y"}
+_FALSE_WORDS = {"0", "false", "no", "n"}
+
+
+def scoring_rule_options():
+    """Return what the rule screens show about each option the rule table scores."""
+
+    ruleset = load_scoring_rules()
+    modes = load_scoring_modes()
+    stored = set(ScoringRule.objects.values_list("area", "option").distinct())
+    options = []
+    for definition in rule_scored_definitions():
+        key = (definition.area, definition.option)
+        options.append(
+            {
+                "option_id": definition.option_id,
+                "label": definition.label,
+                "mode": option_mode(definition, modes),
+                "version": option_version(definition, ruleset),
+                "rule_count": len((ruleset.get("rules") or {}).get(key, [])),
+                # No rule of its own in the table: it is scored by the rules that ship with the code.
+                "uses_defaults": key not in stored and option_version(definition, ruleset) == "rules-default",
+                "inputs": sorted(definition.input_names.items()),
+            }
+        )
+    return options
+
+
+class ScoringRuleMixin:
+    matrix_slug = "scoring-rules"
+    matrix_title = "Scoring rules"
+    list_url_name = "rolodex:scoring_rules"
+    create_url_name = "rolodex:scoring_rule_add"
+    export_url_name = "rolodex:scoring_rule_export"
+    import_url_name = "rolodex:scoring_rule_import"
+    edit_url_name = "rolodex:scoring_rule_edit"
+    resource_class = ScoringRuleResource
+
+
+class ScoringRuleListView(ScoringRuleMixin, BaseMatrixListView):
+    model = ScoringRule
+    template_name = "rolodex/scoring_rule_list.html"
+    table_columns = (
+        ("option_id", "Option"),
+        ("metric", "Metric"),
+        ("position", "Position"),
+        ("condition", "Condition"),
+        ("score", "Score"),
+        ("explanation", "Explanation"),
+        ("active", "Active"),
+    )
+    ordering = ["area", "option", "metric", "position"]
+    search_fields = ("area", "option", "metric", "condition", "explanation")
+
+    def get_option_filter(self) -> str:
+        return (self.request.GET.get("option") or "").strip()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        area, _, option = self.get_option_filter().partition(".")
+        if area and option:
+            queryset = queryset.filter(area=area, option=option)
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["rule_options"] = scoring_rule_options()
+        context["option_filter"] = self.get_option_filter()
+        context["delete_url_name"] = "rolodex:scoring_rule_delete"
+        return context
+
+
+class ScoringRuleFormMixin(ScoringRuleMixin):
+    """Save a rule, then give its option's rules their next version."""
+
+    template_name = "rolodex/scoring_rule_form.html"
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["rule_options"] = scoring_rule_options()
+        return context
+
+    def form_valid(self, form):
+        with transaction.atomic():
+            response = super().form_valid(form)
+            record_rules_change(self.object.area, self.object.option, self.request.user)
+        return response
+
+
+class ScoringRuleCreateView(ScoringRuleFormMixin, BaseMatrixEntryFormView, CreateView):
+    model = ScoringRule
+    form_class = ScoringRuleForm
+    form_heading = "Add scoring rule"
+    success_message = "Scoring rule added."
+
+    def get_initial(self):
+        initial = super().get_initial()
+        option_id = (self.request.GET.get("option") or "").strip()
+        definition = option_registry.definition_by_id(option_id)
+        if definition is not None and definition.rule_scored:
+            initial["option_id"] = option_id
+            last = (
+                ScoringRule.objects.filter(area=definition.area, option=definition.option, metric="score")
+                .order_by("-position")
+                .values_list("position", flat=True)
+                .first()
+            )
+            initial["position"] = (last or 0) + 1
+        return initial
+
+
+class ScoringRuleUpdateView(ScoringRuleFormMixin, BaseMatrixEntryFormView, UpdateView):
+    model = ScoringRule
+    form_class = ScoringRuleForm
+    form_heading = "Edit scoring rule"
+    success_message = "Scoring rule updated."
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["delete_url"] = reverse("rolodex:scoring_rule_delete", args=[self.object.pk])
+        return context
+
+
+class ScoringRuleDeleteView(ScoringRuleMixin, MatrixContextMixin, View):
+    """Remove one rule. The option's rules get their next version, so the removal is on record."""
+
+    def post(self, request, *args, **kwargs):
+        rule = ScoringRule.objects.filter(pk=kwargs.get("pk")).first()
+        if rule is None:
+            messages.error(request, "That scoring rule no longer exists.")
+            return redirect(self.get_success_url())
+        with transaction.atomic():
+            area, option = rule.area, rule.option
+            rule.delete()
+            record_rules_change(area, option, request.user)
+        messages.success(request, "Scoring rule removed.")
+        return redirect(self.get_success_url())
+
+
+class ScoringRuleImportView(ScoringRuleMixin, MatrixImportView):
+    """Replace the rules of every option a CSV file names. All of the file is taken, or none of it."""
+
+    def validate_dataset(self, dataset: Dataset, resource):
+        headers = [str(header or "").strip().lower() for header in (dataset.headers or [])]
+        missing = [column for column in SCORING_RULE_COLUMNS if column not in headers and column != "active"]
+        if missing:
+            raise ValueError(f"Missing required columns: {', '.join(missing)}.")
+
+        problems = []
+        cleaned = Dataset(headers=list(SCORING_RULE_COLUMNS))
+        seen = set()
+        for row_number, raw in enumerate(dataset.dict, start=2):
+            row = {
+                str(key or "").strip().lower(): strip_csv_neutralization(
+                    str(value if value is not None else "")
+                ).strip()
+                for key, value in raw.items()
+            }
+            if not any(row.values()):
+                continue
+
+            def problem(text, row_number=row_number):
+                problems.append(f"Row {row_number}: {text}")
+
+            definition = option_registry.get_definition(row.get("area", ""), row.get("option", ""))
+            if definition is None or not definition.rule_scored:
+                problem(f"{row.get('area')}.{row.get('option')} is not an option the rule table scores.")
+                continue
+            metric = (row.get("metric") or "score").lower()
+            if not metric.replace("_", "").isalnum() or not metric[0].isalpha():
+                problem("the metric must be a short name of letters, numbers and underscores.")
+            try:
+                position = int(row.get("position") or "")
+                if position < 1:
+                    raise ValueError
+            except ValueError:
+                problem("the position must be a whole number, 1 or more.")
+                position = None
+            try:
+                score = int(row.get("score") or "")
+                if not 1 <= score <= 6:
+                    raise ValueError
+            except ValueError:
+                problem("the score must be a whole number from 1 to 6.")
+                score = None
+            active_word = (row.get("active") or "true").lower()
+            if active_word not in _TRUE_WORDS | _FALSE_WORDS:
+                problem("active must be true or false.")
+            for text in validate_rule(definition.input_names, row.get("condition"), row.get("explanation")):
+                problem(text)
+            key = (definition.area, definition.option, metric, position)
+            if position is not None and key in seen:
+                problem("another row has the same option, metric and position.")
+            seen.add(key)
+            cleaned.append(
+                [
+                    definition.area,
+                    definition.option,
+                    metric,
+                    position,
+                    row.get("condition"),
+                    score,
+                    row.get("explanation") or "",
+                    active_word in _TRUE_WORDS,
+                ]
+            )
+        if problems:
+            shown = problems[:12]
+            more = len(problems) - len(shown)
+            raise ValueError(
+                "Nothing was imported. " + " ".join(shown) + (f" And {more} more." if more > 0 else "")
+            )
+        if not cleaned.height:
+            raise ValueError("Nothing was imported. The file has no rules in it.")
+        return cleaned
+
+    def run_import(self, dataset: Dataset, resource) -> None:
+        by_option = {}
+        for row in dataset.dict:
+            by_option.setdefault((row["area"], row["option"]), []).append(row)
+        with transaction.atomic():
+            for (area, option), rows in by_option.items():
+                ScoringRule.objects.filter(area=area, option=option).delete()
+                ScoringRule.objects.bulk_create(
+                    [
+                        ScoringRule(
+                            area=area,
+                            option=option,
+                            metric=row["metric"],
+                            position=row["position"],
+                            condition=row["condition"],
+                            score=row["score"],
+                            explanation=row["explanation"],
+                            active=row["active"],
+                        )
+                        for row in rows
+                    ]
+                )
+                record_rules_change(area, option, self.request.user)
+
+
+class ScoringRuleExportView(ScoringRuleMixin, MatrixExportView):
+    """Download the rules in the table, or the ones that ship with the code for an option with none."""
+
+    def get(self, request, *args, **kwargs):
+        ruleset = load_scoring_rules()
+        dataset = Dataset(headers=list(SCORING_RULE_COLUMNS))
+        for definition in rule_scored_definitions():
+            for rule in (ruleset.get("rules") or {}).get((definition.area, definition.option), []):
+                values = dict(rule, area=definition.area, option=definition.option)
+                # A cell a spreadsheet would run as a formula is made plain text.
+                dataset.append([neutralize_csv_cell(values.get(column)) for column in SCORING_RULE_COLUMNS])
+        response = HttpResponse(dataset.csv, content_type="text/csv; charset=utf-8")
+        add_content_disposition_header(response, filename="scoring-rules.csv")
+        return response

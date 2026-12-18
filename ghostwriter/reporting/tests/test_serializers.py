@@ -679,6 +679,8 @@ class ProjectSerializerDataResponsesTests(TestCase):
                     "disabled_pct": 25.0,
                     "old_pass_pct": 26.7,
                     "ia_pct": 23.3,
+                    "inactive_days": 45,
+                    "functional_level": "2000",
                 },
                 {
                     "domain_name": "modern.local",
@@ -686,6 +688,8 @@ class ProjectSerializerDataResponsesTests(TestCase):
                     "disabled_pct": 5.0,
                     "old_pass_pct": 5.3,
                     "ia_pct": 8.4,
+                    "inactive_days": 45,
+                    "functional_level": "2016",
                 },
                 {
                     "domain_name": "ancient.local",
@@ -693,9 +697,12 @@ class ProjectSerializerDataResponsesTests(TestCase):
                     "disabled_pct": 25.0,
                     "old_pass_pct": 30.0,
                     "ia_pct": 20.0,
+                    "inactive_days": 45,
+                    "functional_level": "2003",
                 },
             ],
         )
+        self.assertEqual(ad_summary.get("inactive_days"), 45)
         self.assertEqual(ad_summary.get("disabled_account_string"), "50, 5 and 20")
         self.assertEqual(ad_summary.get("disabled_account_pct_string"), "25%, 5% and 25%")
         self.assertEqual(ad_summary.get("old_password_string"), "40, 5 and 18")

@@ -14,6 +14,15 @@ from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Set
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex import report_card_grades
 from ghostwriter.rolodex.scoring.context import build_scoring_context, refresh_cross_option_facts
+from ghostwriter.rolodex.scoring.rules import (
+    MODE_ADVISORY,
+    MODE_PREFILL,
+    load_scoring_modes,
+    load_scoring_rules,
+    option_mode,
+    option_version,
+    run_scorer,
+)
 from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore
 
 SCORE_SOURCE_COMPUTED = "computed"
@@ -92,10 +101,29 @@ def _grade_entry(
     existing: Any,
     result: OptionScore,
     risk_score_map: Mapping[str, Any],
+    *,
+    mode: str = MODE_PREFILL,
+    default_mode: str = MODE_PREFILL,
+    version: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Return an option's grade entry with what was just computed for it.
+
+    In **pre-fill** mode the computed score is the option's score, unless
+    the assessor overrode it. In **advisory** mode the score stays whatever
+    the analyst typed (nothing, if nothing was typed) and the computed
+    score, its reasons and its version are kept beside it.
+
+    Moving an option to pre-fill never invents an override and never
+    discards what an analyst typed: a score typed while the option was
+    advisory stays, marked ``typed``, until the analyst takes the computed
+    one or changes it (which is then an override, with a reason). An
+    option with nothing typed takes the computed score.
+    """
+
     from ghostwriter.rolodex.workbook_entry import _as_decimal, _score_to_risk
 
     entry: Dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
+    stored_source = entry.get("score_source")
     # An override made before the option left the scope comes back with it.
     held = entry.pop(OUT_OF_SCOPE_KEY, None)
     if isinstance(held, Mapping) and _as_decimal(held.get("score")) is not None:
@@ -110,10 +138,26 @@ def _grade_entry(
     entry["not_scored"] = list(result.not_scored)
     entry["explanations"] = dict(result.explanations)
     entry["details"] = dict(result.extra)
+    entry["score_mode"] = mode
+    entry["rule_version"] = version or result.extra.get("rule_version")
+
+    if mode == MODE_ADVISORY:
+        score = _as_decimal(entry.get("score"))
+        entry["score_source"] = SCORE_SOURCE_TYPED
+        entry["score"] = None if score is None else float(score)
+        entry["risk"] = _score_to_risk(score, risk_score_map)
+        return entry
 
     overridden = entry.get("score_source") == SCORE_SOURCE_OVERRIDE and _as_decimal(entry.get("score")) is not None
+    # Typed while the option was advisory, or before the option had a scorer at all.
+    typed_before = _as_decimal(entry.get("score")) is not None and (
+        stored_source == SCORE_SOURCE_TYPED or (stored_source is None and default_mode == MODE_ADVISORY)
+    )
     if overridden:
         score = _as_decimal(entry.get("score"))
+    elif typed_before:
+        score = _as_decimal(entry.get("score"))
+        entry["score_source"] = SCORE_SOURCE_TYPED
     else:
         score = computed
         entry["score_source"] = SCORE_SOURCE_COMPUTED
@@ -156,6 +200,26 @@ def _retired_grade_entry(existing: Any) -> Optional[Dict[str, Any]]:
     return entry
 
 
+def _retired_advisory_entry(existing: Any) -> Optional[Dict[str, Any]]:
+    """Return the grade entry of an advisory option that is no longer in the project's scope.
+
+    The score the analyst typed is theirs and stays (an option outside the
+    scope does not count toward anything). What was computed for it is not
+    a current result and is taken out.
+    """
+
+    if not isinstance(existing, Mapping):
+        return None
+    entry: Dict[str, Any] = dict(existing)
+    entry["computed_score"] = None
+    entry["metric_scores"] = {}
+    entry["not_assessed"] = []
+    entry["not_scored"] = []
+    entry["explanations"] = {}
+    entry["details"] = {}
+    return entry
+
+
 def drop_imported_overrides(workbook: Any) -> Any:
     """Return an imported workbook without the score overrides it claims for options scored in code.
 
@@ -179,6 +243,7 @@ def drop_imported_overrides(workbook: Any) -> Any:
     if not isinstance(workbook, dict):
         return workbook
     grades = workbook.get("external_internal_grades")
+    modes = load_scoring_modes()
     for definition in registry.all_definitions():
         area = workbook.get(definition.workbook_key)
         if isinstance(area, dict):
@@ -186,11 +251,20 @@ def drop_imported_overrides(workbook: Any) -> Any:
                 for suffix in (OVERRIDE_SUFFIX, OVERRIDE_NOTE_SUFFIX, OVERRIDE_BY_SUFFIX, OVERRIDE_AT_SUFFIX):
                     area.pop(f"{metric_key}{suffix}", None)
             area.pop(OVERRIDE_HISTORY_KEY, None)
-        if definition.score is None or not isinstance(grades, dict):
+        if not definition.has_scorer or not isinstance(grades, dict):
             continue
         entry = grades.get(definition.area)
         entry = entry.get(definition.option) if isinstance(entry, dict) else None
-        if isinstance(entry, dict):
+        if isinstance(entry, dict) and option_mode(definition, modes) == MODE_ADVISORY:
+            # The typed score is the file's to carry. What was computed is
+            # worked out again, and the override history is the server's.
+            if entry.get("score_source") == SCORE_SOURCE_OVERRIDE:
+                entry["score_source"] = SCORE_SOURCE_TYPED
+            for key in ("score_override_note", "score_override_by", "score_override_at"):
+                entry.pop(key, None)
+            entry.pop(OVERRIDE_HISTORY_KEY, None)
+            entry.pop(OUT_OF_SCOPE_KEY, None)
+        elif isinstance(entry, dict):
             if entry.get("score_source") == SCORE_SOURCE_OVERRIDE:
                 entry["score_source"] = SCORE_SOURCE_COMPUTED
                 entry["score"] = None
@@ -199,6 +273,20 @@ def drop_imported_overrides(workbook: Any) -> Any:
                 entry.pop(key, None)
             entry.pop(OVERRIDE_HISTORY_KEY, None)
             entry.pop(OUT_OF_SCOPE_KEY, None)
+    # The account hygiene overrides are kept per domain, with the domain's
+    # counts. They are the server's to record in the same way.
+    ad_area = workbook.get("ad")
+    ad_domains = ad_area.get("domains") if isinstance(ad_area, dict) else None
+    if isinstance(ad_domains, list) and registry.get_definition("iam", "ad") is not None:
+        from ghostwriter.rolodex.ad_hygiene_scoring import AD_HYGIENE_METRIC_KEYS
+
+        for domain_entry in ad_domains:
+            if not isinstance(domain_entry, dict):
+                continue
+            for metric_key in AD_HYGIENE_METRIC_KEYS:
+                for suffix in (OVERRIDE_SUFFIX, OVERRIDE_NOTE_SUFFIX, OVERRIDE_BY_SUFFIX, OVERRIDE_AT_SUFFIX):
+                    domain_entry.pop(f"{metric_key}{suffix}", None)
+            domain_entry.pop(OVERRIDE_HISTORY_KEY, None)
     # Which report card grades were set by hand is likewise decided here,
     # not taken from the file: each grade the file holds is compared with
     # what the file's own scores give (see ``manual_report_card_grades``).
@@ -393,6 +481,12 @@ def apply_option_scorers(
 
     scoping = context.get("scoping") or {}
     in_scope = {definition.option_id: definition for definition in definitions_in_scope(project, scoping)}
+    ruleset = context.get("scoring_rules")
+    modes = context.get("scoring_modes")
+    if any(definition.has_scorer for definition in registry.all_definitions()):
+        # Read once for the whole rebuild.
+        ruleset = load_scoring_rules() if ruleset is None else ruleset
+        modes = load_scoring_modes() if modes is None else modes
     is_ca_model = bool(getattr(project, "is_ca_model", False))
     grades = workbook.get("external_internal_grades")
     if not isinstance(grades, dict):
@@ -414,35 +508,54 @@ def apply_option_scorers(
         area_values = workbook.get(definition.workbook_key)
         area_values = area_values if isinstance(area_values, Mapping) else {}
 
-        if selected and definition.score is not None:
-            result = definition.score(area_values, artifacts, context)
+        mode = option_mode(definition, modes)
+        # The risk word of each metric is the report's, so it is written
+        # only while the computed score is the option's score.
+        writes_risk_words = definition.score is not None and definition.risk_words
+        if selected and definition.has_scorer:
+            result = run_scorer(definition, area_values, artifacts, context, ruleset)
             area_grades = grades.get(definition.area)
             if not isinstance(area_grades, dict):
                 area_grades = {}
                 grades[definition.area] = area_grades
             area_grades[definition.option] = _grade_entry(
-                area_grades.get(definition.option), result, risk_score_map
+                area_grades.get(definition.option),
+                result,
+                risk_score_map,
+                mode=mode,
+                default_mode=definition.default_mode,
+                version=option_version(definition, ruleset),
             )
             touched.add(definition.area)
 
-            response_key = definition.response_key or definition.workbook_key
-            section = responses.get(response_key)
-            section = dict(section) if isinstance(section, Mapping) else {}
-            for metric_key in definition.metric_keys:
-                section[f"{metric_key}_risk_string"] = _score_to_risk(
-                    _as_decimal(result.metric_scores.get(metric_key)), risk_score_map
-                )
-            responses[response_key] = section
-        elif is_ca_model and definition.score is not None:
-            # Scored in code but out of scope: nothing of it stays current.
+            if writes_risk_words:
+                response_key = definition.response_key or definition.workbook_key
+                section = responses.get(response_key)
+                section = dict(section) if isinstance(section, Mapping) else {}
+                for metric_key in definition.metric_keys:
+                    if mode == MODE_PREFILL:
+                        section[f"{metric_key}_risk_string"] = _score_to_risk(
+                            _as_decimal(result.metric_scores.get(metric_key)), risk_score_map
+                        )
+                    else:
+                        section.pop(f"{metric_key}_risk_string", None)
+                if section:
+                    responses[response_key] = section
+                else:
+                    responses.pop(response_key, None)
+        elif is_ca_model and definition.has_scorer:
+            # Out of scope: nothing computed for it stays current.
             area_grades = grades.get(definition.area)
             if isinstance(area_grades, dict):
-                retired = _retired_grade_entry(area_grades.get(definition.option))
+                if mode == MODE_PREFILL:
+                    retired = _retired_grade_entry(area_grades.get(definition.option))
+                else:
+                    retired = _retired_advisory_entry(area_grades.get(definition.option))
                 if retired is not None:
                     area_grades[definition.option] = retired
             response_key = definition.response_key or definition.workbook_key
             section = responses.get(response_key)
-            if isinstance(section, Mapping):
+            if writes_risk_words and isinstance(section, Mapping):
                 section = dict(section)
                 for metric_key in definition.metric_keys:
                     section.pop(f"{metric_key}_risk_string", None)

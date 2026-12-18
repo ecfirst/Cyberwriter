@@ -7,7 +7,7 @@ from ghostwriter.rolodex.matrix_text import (
     normalize_matrix_text,
     strip_csv_neutralization,
 )
-from ghostwriter.rolodex.models import VulnerabilityMatrixEntry, WebIssueMatrixEntry
+from ghostwriter.rolodex.models import ScoringRule, VulnerabilityMatrixEntry, WebIssueMatrixEntry
 
 
 class SpreadsheetSafeTextMixin:
@@ -74,3 +74,17 @@ class WebIssueMatrixEntryResource(SpreadsheetSafeTextMixin, resources.ModelResou
         for field_name in ("title", "impact", "fix"):
             if field_name in row:
                 row[field_name] = normalize_matrix_text(row[field_name])
+
+
+class ScoringRuleResource(SpreadsheetSafeTextMixin, resources.ModelResource):
+    """Export configuration for :model:`rolodex.ScoringRule`.
+
+    Used for the download only. An upload replaces the rules of each option
+    the file names, all or nothing, and is read by the view
+    (``ScoringRuleImportView``), which checks every condition first.
+    """
+
+    class Meta:
+        model = ScoringRule
+        fields = ("area", "option", "metric", "position", "condition", "score", "explanation", "active")
+        export_order = fields

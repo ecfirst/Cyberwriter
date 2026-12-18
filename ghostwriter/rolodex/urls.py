@@ -69,6 +69,31 @@ urlpatterns += [
     ),
 ]
 
+urlpatterns += [
+    path("matrices/scoring-rules/", views_matrices.ScoringRuleListView.as_view(), name="scoring_rules"),
+    path("matrices/scoring-rules/add/", views_matrices.ScoringRuleCreateView.as_view(), name="scoring_rule_add"),
+    path(
+        "matrices/scoring-rules/<int:pk>/edit/",
+        views_matrices.ScoringRuleUpdateView.as_view(),
+        name="scoring_rule_edit",
+    ),
+    path(
+        "matrices/scoring-rules/<int:pk>/delete/",
+        views_matrices.ScoringRuleDeleteView.as_view(),
+        name="scoring_rule_delete",
+    ),
+    path(
+        "matrices/scoring-rules/upload/",
+        views_matrices.ScoringRuleImportView.as_view(),
+        name="scoring_rule_import",
+    ),
+    path(
+        "matrices/scoring-rules/download/",
+        views_matrices.ScoringRuleExportView.as_view(),
+        name="scoring_rule_export",
+    ),
+]
+
 # URLs for AJAX requests – deletion and toggle views
 urlpatterns += [
     path(

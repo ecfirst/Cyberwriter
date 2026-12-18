@@ -64,6 +64,7 @@ from ghostwriter.rolodex.scoring.overrides import (
     read_override_payload,
     user_label,
 )
+from ghostwriter.rolodex.scoring.rules import MODE_PREFILL, load_scoring_modes, option_mode
 from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
 
 # Documents a card can ask for, by action name: the URL name of the view that
@@ -146,13 +147,18 @@ def build_option_cards(project: Any) -> Dict[str, Any]:
         return {}
     context = build_scoring_context(project, getattr(project, "workbook_data", None), {})
     cards: Dict[str, Any] = {}
+    modes = load_scoring_modes()
     for definition in definitions_in_scope(project, context.get("scoping")):
+        if not definition.card and not definition.uploads:
+            # Scored only: its values are typed on a card the page already has.
+            continue
         cards[definition.option_id] = {
             "area": definition.area,
             "option": definition.option,
             "workbook_key": definition.workbook_key,
             "label": definition.label,
-            "scored": definition.score is not None,
+            "scored": option_mode(definition, modes) == MODE_PREFILL,
+            "score_mode": option_mode(definition, modes),
             "metric_keys": list(definition.metric_keys),
             "metric_labels": dict(definition.metric_labels),
             "intro": (definition.card or {}).get("intro", ""),
@@ -165,6 +171,30 @@ def build_option_cards(project: Any) -> Dict[str, Any]:
             "actions": _card_actions(project, definition),
         }
     return cards
+
+
+def build_option_scoring(project: Any) -> Dict[str, Any]:
+    """Return how each in-scope option with a scorer is scored, keyed by ``"area.option"``.
+
+    ``mode`` is ``"prefill"`` (the computed score is the option's score) or
+    ``"advisory"`` (it is shown beside the score the analyst types). Empty
+    for a project scoped by tier.
+    """
+
+    if not getattr(project, "is_ca_model", False):
+        return {}
+    modes = load_scoring_modes()
+    scoring: Dict[str, Any] = {}
+    for definition in definitions_in_scope(project):
+        mode = option_mode(definition, modes)
+        if mode is None:
+            continue
+        scoring[definition.option_id] = {
+            "mode": mode,
+            "rules": definition.rule_scored,
+            "label": definition.label,
+        }
+    return scoring
 
 
 def missing_required_uploads(project: Any) -> List[str]:
