@@ -4711,6 +4711,8 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
     # Identifiers past the per-title bound: counted, with their worst severity.
     omitted_ids: Dict[str, Set[str]] = {}
     omitted_severity: Dict[str, int] = {}
+    # Titles with a finding that carried no identifier at all.
+    unnamed_titles: Set[str] = set()
 
     for entry in findings or []:
         ip_address = (entry.get("Asset IP Address") or "").strip()
@@ -4797,6 +4799,8 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
             else:
                 omitted_ids.setdefault(cap_key, set()).add(vulnerability_id)
                 omitted_severity[cap_key] = max(omitted_severity.get(cap_key, 0), severity)
+        else:
+            unnamed_titles.add(cap_key)
 
         bucket = host_counters.setdefault(host_identifier, {"high": 0, "med": 0, "low": 0})
         if severity >= 8:
@@ -4813,8 +4817,10 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
             impact_counter[impact] += 1
 
     for cap_key, cap_entry in cap_systems.items():
-        if len(cap_entry.get("ids") or {}) < 2:
-            # One identifier: the title's own entries already describe it.
+        if len(cap_entry.get("ids") or {}) < 2 and cap_key not in unnamed_titles:
+            # One identifier and nothing else: the title's own entries
+            # already describe it. Kept when a finding without an identifier
+            # shares the title, whose details those entries may hold instead.
             cap_entry.pop("id_details", None)
         if cap_key in omitted_ids:
             cap_entry["ids_omitted"] = {

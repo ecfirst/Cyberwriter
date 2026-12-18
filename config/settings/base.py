@@ -440,6 +440,30 @@ Q_CLUSTER = {
 #     Compose, e.g. ``4g``). This is the only bound on the resident memory of the
 #     whole queue container; a job that exceeds it is killed by the kernel and
 #     reported on the page as not finished.
+#
+# TO VERIFY ON EACH DEPLOYMENT (not established by the test suite, which runs on a
+# developer machine and cannot observe a container's memory). Until both memory
+# limits are set from that host's own measurements, a large enough upload can use
+# all of the queue container's memory, and this page should not be relied on to stay
+# within a known amount. Before treating the limits as in force on a host:
+#   1. Size it: process the largest export the host is meant to accept and note the
+#      worker's peak memory. Set QUEUE_MEM_LIMIT above that, times the job count,
+#      and below what the host can spare; set SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES
+#      so one job cannot take the whole container.
+#   2. Check ``docker inspect ghostwriter_queue`` (or the service's name on that
+#      host) shows the memory limit, and that the value reached the worker:
+#      ``manage.py shell -c "from django.conf import settings;
+#      print(settings.SCAN_PROCESSING_JOB_MEMORY_LIMIT_BYTES)"`` in the queue container.
+#   3. Upload an export that needs more than the limit. The page must say the upload
+#      needs more memory than a job is allowed (per-job limit) or that the job did
+#      not finish (container limit), other jobs and the web container must carry on,
+#      and the next upload must be accepted. Nothing of the failed job may be left:
+#      "Scan Processing Housekeeping" removes its parked file and any stored data.
+#   4. Redis: stored results are bounded by SCAN_PROCESSING_MAX_RETAINED_BYTES_GLOBAL
+#      below, so give Redis more memory than that plus its other use. If Redis has a
+#      ``maxmemory`` with an eviction policy, a record that makes a result reachable
+#      can be evicted before the result; clearing and removing find and delete such
+#      results anyway, and report an error rather than success if they cannot.
 SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES = env.int(
     "SCAN_PROCESSING_NEXPOSE_MAX_UPLOAD_BYTES", default=200 * 1024 * 1024
 )

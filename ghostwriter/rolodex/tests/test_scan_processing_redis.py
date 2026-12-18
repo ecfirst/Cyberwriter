@@ -46,6 +46,7 @@ from ghostwriter.rolodex.tests.test_scan_processing_lifecycle import (
     ParkedHarness,
     ParkedReservationMixin,
 )
+from ghostwriter.rolodex.tests.test_scan_processing_residue import ResidueMixin
 
 REDIS_URL = os.environ.get("SCAN_PROCESSING_TEST_REDIS_URL", "")
 KEY_PREFIX = f"cw-test-{uuid.uuid4().hex[:12]}"
@@ -309,6 +310,201 @@ class RedisJobLifecycleTests(JobLifecycleMixin, SimpleTestCase):
         self.assertEqual(store.remove_slot(token, SLOT), store.REMOVED)
         self.assert_no_job_data(token, job)
         self.assertFalse(store.slot_is_locked(token, SLOT))
+
+
+@requires_redis
+@override_settings(CACHES=redis_caches())
+class RedisResidueTests(ResidueMixin, SimpleTestCase):
+    """CW-13 (round 4): data neither index names, on the production backend."""
+
+    READ_SEAM = "_redis_read"
+
+    def tearDown(self):
+        cache.clear()
+        super().tearDown()
+
+    def _command_calls(self, name):
+        stats = _raw_connection().info("commandstats")
+        return int(stats.get(f"cmdstat_{name}", {}).get("calls", 0))
+
+    def test_keys_are_found_with_scan_and_never_with_keys(self):
+        token, job = self.published()
+        other, _other_job = self.published(user_id=2)
+        self.lose_both(token)
+        keys_before, scans_before = self._command_calls("keys"), self._command_calls("scan")
+
+        self.assertEqual(store.delete_workspace(token), store.CLEARED)
+        self.assertEqual(store.remove_slot(other, SLOT), store.REMOVED)
+        store.run_housekeeping()
+
+        self.assertEqual(self._command_calls("keys"), keys_before)
+        self.assertGreater(self._command_calls("scan"), scans_before)
+        self.assert_no_job_data(token, job)
+
+    def test_only_this_deployments_prefix_and_version_are_listed_and_deleted(self):
+        token, job = self.published()
+        self.lose_both(token)
+        raw = _raw_connection()
+        result_key = store._result_key(token, SLOT, job)
+        # The same workspace and job under another deployment's prefix, and under
+        # another cache version of this one, sharing the database.
+        foreign = "another-prefix:1:" + result_key
+        other_version = cache.make_key(result_key, version=2)
+        raw.set(foreign, "x", ex=60)
+        raw.set(other_version, "x", ex=60)
+        self.addCleanup(raw.delete, foreign, other_version)
+
+        stored = store._stored_generations(token, store.SLOTS)
+        self.assertEqual(list(stored), [(SLOT, job)])
+        self.assertEqual(
+            sorted(stored[(SLOT, job)]), sorted([result_key, store._xlsx_key(token, SLOT, job)])
+        )
+        self.assertEqual(store.delete_workspace(token), store.CLEARED)
+
+        self.assertEqual(raw.exists(cache.make_key(result_key)), 0)
+        self.assertEqual(raw.exists(foreign), 1)
+        self.assertEqual(raw.exists(other_version), 1)
+
+    def test_listing_a_large_keyspace_is_complete(self):
+        """More keys than one SCAN batch, most of them not this workspace's."""
+        token, job = self.published()
+        self.lose_both(token)
+        pipeline = _raw_connection().pipeline(transaction=False)
+        for index in range(3 * atomic._SCAN_BATCH):
+            pipeline.set(cache.make_key(f"unrelated:{index}"), "x", ex=120)
+        pipeline.execute()
+
+        self.assertEqual(len(store._stored_generations(token, store.SLOTS)[(SLOT, job)]), 2)
+        self.assertEqual(store.delete_workspace(token), store.CLEARED)
+        self.assertEqual(store._stored_generations(token, store.SLOTS), {})
+        self.assertEqual(_raw_connection().exists(cache.make_key("unrelated:0")), 1)
+
+    def test_clear_whose_leftover_delete_lost_its_reply_is_pending(self):
+        """The second script ran, the client cannot know: not "cleared"."""
+        token, job = self.published()
+        self.lose_both(token)
+        connection_class = type(_raw_connection())
+        real_register = connection_class.register_script
+        state = {"runs": 0}
+
+        def register(self_, script):
+            real = real_register(self_, script)
+
+            def run(*args, **kwargs):
+                result = real(*args, **kwargs)
+                state["runs"] += 1
+                if state["runs"] == 2:
+                    raise TimeoutError("reply lost")
+                return result
+
+            return run
+
+        with mock.patch.object(connection_class, "register_script", register):
+            self.assertEqual(store.delete_workspace(token), store.CLEAR_PENDING)
+
+        self.assertEqual(state["runs"], 2)
+        self.assert_no_job_data(token, job)
+
+    def test_remove_racing_new_uploads_never_deletes_a_current_result(self):
+        """Threads on real connections: removes against uploads that publish.
+
+        Whatever the interleaving, once everything has stopped the cache holds job
+        data only for the slot's current job, and the ledger names exactly that.
+        """
+        # Standard Libraries
+        import threading
+
+        token = self.workspace()
+        published = []
+        errors = []
+        done = threading.Event()
+        deadline = time.time() + 20
+
+        def uploader():
+            try:
+                while len(published) < 20 and time.time() < deadline:
+                    job = store.new_job_id()
+                    if not store.acquire_slot(token, SLOT, job, filename="scan.xml"):
+                        continue
+                    if not store.begin_job(token, SLOT, job, filename="scan.xml"):
+                        continue
+                    if store.publish_result(token, SLOT, job, {"job": job}, b"workbook") == store.PUBLISHED:
+                        published.append(job)
+                    store.release_slot(token, SLOT, job)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        def remover(lose_indexes):
+            try:
+                while not done.is_set():
+                    if lose_indexes:
+                        # Both indexes of whatever is stored are lost on their own.
+                        cache.delete(store._pointer_key(token, SLOT))
+                        cache.delete(store._LEDGER_KEY)
+                    store.remove_slot(token, SLOT)
+                    time.sleep(0.002)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        uploaders = [threading.Thread(target=uploader) for _ in range(2)]
+        removers = [threading.Thread(target=remover, args=(flag,)) for flag in (True, False)]
+        for thread in uploaders + removers:
+            thread.start()
+        for thread in uploaders:
+            thread.join(timeout=60)
+        done.set()
+        for thread in removers:
+            thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertTrue(published)
+
+        # The removers deleted pointers by hand, so settle once more, then compare
+        # what is stored with what the indexes say.
+        current = store._current_job_id(token, SLOT)
+        self.assertTrue(store._purge_residue(token, [SLOT]))
+        stored = store._stored_generations(token, store.SLOTS)
+        expected = {(SLOT, current)} if current and (SLOT, current) in stored else set()
+        self.assertEqual(set(stored), expected)
+        self.assertEqual(
+            {entry_id for entry_id in self.ledger() if entry_id.startswith(f"{token}:")},
+            {store._ledger_entry_id(token, slot, job) for slot, job in expected},
+        )
+        if expected:
+            self.assertEqual(store.read_slot(token, SLOT), ({"job": current}, b"workbook"))
+
+    def test_clear_racing_a_publishing_worker_leaves_nothing_stored(self):
+        """A worker publishing while its workspace is cleared: stale, or deleted with it."""
+        # Standard Libraries
+        import threading
+
+        for _round in range(20):
+            token = self.workspace()
+            job = self.start_job(token)
+            self.lose_ledger()
+            outcome = {}
+            barrier = threading.Barrier(2)
+
+            def publish():
+                barrier.wait()
+                outcome["publish"] = self.publish(token, job)
+
+            def clear():
+                barrier.wait()
+                outcome["clear"] = store.delete_workspace(token)
+
+            threads = [threading.Thread(target=publish), threading.Thread(target=clear)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+
+            self.assertEqual(outcome["clear"], store.CLEARED, outcome)
+            self.assertIn(outcome["publish"], (store.PUBLISHED, store.PUBLISH_STALE), outcome)
+            self.assertEqual(store._stored_generations(token, store.SLOTS), {}, outcome)
+            self.assertEqual(
+                [entry_id for entry_id in self.ledger() if entry_id.startswith(f"{token}:")], []
+            )
+            self.assertEqual(store.publish_result(token, SLOT, job, {"late": 1}, None), store.PUBLISH_STALE)
 
 
 @requires_redis

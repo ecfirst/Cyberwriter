@@ -301,10 +301,16 @@ def _transact_redis(backend, guard_keys: List[str], plan: PlanFn, ttl: int) -> O
     return last
 
 
+# Keys the server looks at per ``SCAN`` call. The server's own default of 10 would
+# take a round trip for every ten keys in the database.
+_SCAN_BATCH = 1000
+
+
 def list_keys(pattern: str) -> Optional[List[str]]:
     """Return the cache keys matching the glob ``pattern``, or ``None`` if unknown.
 
-    Used by housekeeping to find Scan Processing data that no index names any more.
+    Used to find Scan Processing data that no index names any more: by housekeeping
+    for the whole store, and by a clear or a remove for one workspace's own prefix.
     On django-redis this is an incremental ``SCAN`` (never ``KEYS``), with the
     backend's own prefix and version applied and stripped again. ``None`` means the
     keys could not be enumerated (backend error, or a backend without enumeration);
@@ -313,7 +319,7 @@ def list_keys(pattern: str) -> Optional[List[str]]:
     backend = _backend()
     try:
         if is_redis(backend):
-            return [str(key) for key in backend.iter_keys(pattern)]
+            return [str(key) for key in backend.iter_keys(pattern, itersize=_SCAN_BATCH)]
         if type(backend).__name__ == "LocMemCache":
             # Standard Libraries
             import fnmatch

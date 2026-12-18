@@ -65,6 +65,7 @@ import datetime
 import logging
 import os
 import pickle
+import re
 import secrets
 import shutil
 import sys
@@ -862,6 +863,90 @@ def _purge_generations(
     return deletes, ({_LEDGER_KEY: kept} if changed else {})
 
 
+# A workspace token as ``new_token`` makes it: no key separator, and nothing a key
+# pattern would read as a wildcard.
+_PLAIN_TOKEN = re.compile(r"[A-Za-z0-9_-]+")
+# Passes :func:`_purge_residue` makes: list, delete, list again to confirm.
+_RESIDUE_PASSES = 3
+
+
+def _stored_generations(token: str, slots) -> Optional[Dict[Tuple[str, str], List[str]]]:
+    """Return the job data the cache holds for ``slots``: ``{(slot, job id): keys}``.
+
+    Read from the cache itself, by listing this workspace's own job keys (an
+    incremental scan limited to its prefix), not from the pointers or the ledger: it
+    is what still finds a result after both of those are gone. Each key is parsed and
+    has to carry exactly this token, so another workspace's data is never returned.
+
+    ``None`` means the cache could not say. That is never "nothing is stored".
+    """
+    token = str(token)
+    if not _PLAIN_TOKEN.fullmatch(token):
+        return None
+    keys = atomic.list_keys(f"{CACHE_PREFIX}:{token}:*:job:*")
+    if keys is None:
+        return None
+    found: Dict[Tuple[str, str], List[str]] = {}
+    for key in keys:
+        parts = _parse_job_key(key)
+        if parts is not None and parts[0] == token and parts[1] in slots:
+            found.setdefault((parts[1], parts[2]), []).append(key)
+    return found
+
+
+def _purge_residue(token: str, slots) -> bool:
+    """Delete the job data of ``slots`` that no index led to. Returns whether none is left.
+
+    :func:`_purge_generations` finds jobs through the slot's pointer and the ledger.
+    When both have been lost for a job (each evicted on its own, or cache state
+    partly lost) its result and workbook are still stored and nothing names them.
+    This looks at what is actually stored instead, and is what lets a clear or a
+    remove say that the data is gone rather than that the indexes are.
+
+    The delete is a transaction guarded on the workspace record, the pointers, and
+    the ledger. The one generation left alone is a slot's current job in a workspace
+    that still exists: a result published since. Everything else stored for the
+    slots goes, together with any ledger entry it still has, so the account never
+    drops below what is stored. Publishing is guarded on the same keys, so a result
+    cannot appear between the decision and the delete.
+
+    ``True`` only after a listing that shows nothing left to delete. ``False`` when
+    the keys could not be listed or the delete could not be confirmed: the data may
+    still be there, and :func:`sweep_unindexed_job_data` removes it later.
+    """
+    slots = tuple(slots)
+    meta_key = _meta_key(token)
+    pointer_keys = {slot: _pointer_key(token, slot) for slot in slots}
+    guards = [meta_key] + list(pointer_keys.values()) + [_LEDGER_KEY]
+    for _attempt in range(_RESIDUE_PASSES):
+        stored = _stored_generations(token, slots)
+        if stored is None:
+            return False
+
+        def plan(values, stored=stored):
+            exists = isinstance(values[meta_key], dict)
+            stale = sorted(
+                (slot, job_id)
+                for slot, job_id in stored
+                if not (exists and _marker_job_id(values[pointer_keys[slot]]) == job_id)
+            )
+            if not stale:
+                return atomic.Abort("clean")
+            deletes: List[str] = []
+            for slot, job_id in stale:
+                deletes.extend(_job_data_keys(token, slot, job_id))
+            dropped = {_ledger_entry_id(token, slot, job_id) for slot, job_id in stale}
+            kept, changed = _ledger_update(values[_LEDGER_KEY], lambda entry_id: entry_id in dropped)
+            return atomic.Plan(sets={_LEDGER_KEY: kept} if changed else {}, deletes=deletes)
+
+        outcome = atomic.transact(guards, plan, SCAN_PROCESSING_TTL)
+        if outcome.reason == "clean" and not outcome.failed:
+            return True
+        if not outcome.applied:
+            return False
+    return False
+
+
 def acquire_slot(token: str, slot: str, job_id: str, *, filename: str) -> bool:
     """Atomically take the slot's processing lock for ``job_id``.
 
@@ -946,6 +1031,11 @@ def begin_job(token: str, slot: str, job_id: str, *, filename: str) -> bool:
     if not outcome.applied:
         release_slot(token, slot, job_id)
         return False
+    # An earlier generation that neither the pointer nor the ledger named any more
+    # is replaced too. Not confirmed is not a reason to refuse the upload:
+    # housekeeping removes what is left.
+    if not _purge_residue(token, [slot]):
+        logger.info("Earlier Scan Processing data for a replaced upload is left to housekeeping")
     return True
 
 
@@ -1246,9 +1336,11 @@ def delete_result(token: str, slot: str) -> bool:
     jobs come from the pointer and from the ledger, so data whose pointer is already
     gone is deleted as well.
 
-    Returns whether the delete is confirmed. On ``False`` (the cache did not complete
-    the transaction) nothing may be assumed deleted; nothing is deleted piecemeal
-    either, so whatever survives is still accounted for and still reachable.
+    Returns whether the delete is confirmed: the transaction was applied, and a
+    listing of the slot's stored keys then shows no job data left
+    (:func:`_purge_residue`). On ``False`` nothing may be assumed deleted. When the
+    transaction itself was not completed nothing is deleted piecemeal either, so
+    whatever survives is still accounted for and still reachable.
     """
     pointer_key = _pointer_key(token, slot)
     lock_key = _lock_key(token, slot)
@@ -1257,7 +1349,9 @@ def delete_result(token: str, slot: str) -> bool:
         deletes, sets = _purge_generations(token, [slot], values)
         return atomic.Plan(sets=sets, deletes=[pointer_key, lock_key] + deletes)
 
-    return atomic.transact([pointer_key, _LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied
+    if not atomic.transact([pointer_key, _LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied:
+        return False
+    return _purge_residue(token, [slot])
 
 
 REMOVED = "removed"
@@ -1272,9 +1366,15 @@ def remove_slot(token: str, slot: str) -> str:
     entries, and its own lock in one transaction that verifies it still holds that
     lock, so it cannot interleave with an upload being admitted for the same slot.
 
+    :data:`REMOVED` is returned only once a listing of the slot's stored keys shows no
+    job data left: the transaction deletes what the pointer and the ledger name, and
+    :func:`_purge_residue` deletes a result that neither of them named any more.
+
     :data:`REMOVE_BUSY` means an upload is being processed and nothing was touched.
     :data:`REMOVE_FAILED` means the cache did not confirm the delete: the result may
-    or may not still be there, and the caller must not report it as removed.
+    or may not still be there, and the caller must not report it as removed. That
+    includes a slot whose pointer and ledger entries are gone but whose stored keys
+    could not be listed afterwards; removing it again, or housekeeping, finishes it.
     """
     owner = new_job_id()
     lock_key = _lock_key(token, slot)
@@ -1291,7 +1391,12 @@ def remove_slot(token: str, slot: str) -> str:
 
     outcome = atomic.transact([lock_key, pointer_key, _LEDGER_KEY], plan, SCAN_PROCESSING_TTL)
     if outcome.applied:
-        return REMOVED
+        if _purge_residue(token, [slot]):
+            return REMOVED
+        logger.warning(
+            "A Scan Processing result could not be confirmed removed; housekeeping will retry"
+        )
+        return REMOVE_FAILED
     release_slot(token, slot, owner)
     return REMOVE_FAILED if outcome.failed else REMOVE_BUSY
 
@@ -1321,13 +1426,21 @@ def delete_workspace(token: str) -> str:
     still running for the workspace stale (their writes are guarded on it). The jobs
     are taken from the ledger as well as from the pointers.
 
-    Returns :data:`CLEARED` only when that transaction is confirmed. Otherwise the
-    workspace record alone is deleted in a second, smaller transaction: that still
-    closes the workspace and stops every running job, and it is what makes
-    :func:`reconcile_retention` delete the rest on its next run (the data left until
-    then is still in the ledger, and no longer reachable). :data:`CLEAR_PENDING` says
-    that this worked; :data:`CLEAR_FAILED` says that not even that is confirmed, so
-    the workspace may be untouched. Neither is ever reported as cleared.
+    The pointers and the ledger are indexes, and a job that both have lost is not in
+    that transaction. So once it is applied the workspace's stored keys are listed
+    and whatever job data is left is deleted (:func:`_purge_residue`). Returns
+    :data:`CLEARED` only when that listing shows nothing left: the claim is about the
+    data, not about the indexes.
+
+    :data:`CLEAR_PENDING` means the workspace is closed (nothing can read it or write
+    to it, and every running job is stale) but the deletion of its data is not
+    confirmed: either the transaction was not completed and only the workspace record
+    was deleted, in a second, smaller transaction, or the stored keys could not be
+    listed or deleted afterwards. Housekeeping deletes the rest:
+    :func:`reconcile_retention` what the ledger still names,
+    :func:`sweep_unindexed_job_data` what it does not. :data:`CLEAR_FAILED` says that
+    not even closing it is confirmed, so the workspace may be untouched. Neither is
+    ever reported as cleared.
     """
     meta_key = _meta_key(token)
     pointer_keys = [_pointer_key(token, slot) for slot in SLOTS]
@@ -1338,7 +1451,12 @@ def delete_workspace(token: str) -> str:
         return atomic.Plan(sets=sets, deletes=[meta_key] + pointer_keys + lock_keys + deletes)
 
     if atomic.transact([meta_key] + pointer_keys + [_LEDGER_KEY], plan, SCAN_PROCESSING_TTL).applied:
-        return CLEARED
+        if _purge_residue(token, SLOTS):
+            return CLEARED
+        logger.warning(
+            "A cleared Scan Processing workspace may still have stored data; housekeeping will retry"
+        )
+        return CLEAR_PENDING
     logger.warning(
         "A Scan Processing workspace could not be confirmed cleared; housekeeping will retry"
     )

@@ -814,7 +814,15 @@ class ProjectQuerySet(models.QuerySet):
 
     ``Project.save()`` keeps the project type and the scope record in step.
     ``update()``, ``bulk_update()`` and ``bulk_create()`` do not call it, so
-    here they refuse to write either field, or check each row first.
+    here they refuse to write either field, or check each row first. This is
+    the model's base manager as well as its default one, so the writes Django
+    makes on a related object's behalf are refused in the same way.
+
+    ``bulk_create()`` checks each object as the new row it would be. With
+    ``update_conflicts`` it can also write to a row that is already there, and
+    then only the fields it is told to: a candidate that is valid as a whole
+    row says nothing about the row that results. So an upsert that would
+    write either field is refused, like the other bulk writes.
     """
 
     @staticmethod
@@ -834,11 +842,28 @@ class ProjectQuerySet(models.QuerySet):
         self._refuse(fields, "bulk_update()")
         return super().bulk_update(objs, fields, *args, **kwargs)
 
-    def bulk_create(self, objs, *args, **kwargs):
+    def bulk_create(
+        self,
+        objs,
+        batch_size=None,
+        ignore_conflicts=False,
+        update_conflicts=False,
+        update_fields=None,
+        unique_fields=None,
+    ):
+        if update_conflicts:
+            self._refuse(update_fields or (), "bulk_create(update_conflicts=True)")
         objs = list(objs)
         for obj in objs:
             obj.enforce_ca_scope_invariant(stored=None)
-        return super().bulk_create(objs, *args, **kwargs)
+        return super().bulk_create(
+            objs,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
 
 
 class Project(models.Model):
@@ -1131,14 +1156,18 @@ class Project(models.Model):
         self._ca_scope_validated = self._ca_scope_snapshot(scope)
 
     def _stored_ca_state(self, *, lock: bool = False, using=None):
-        """Return ``(project_type_id, ca_scope)`` as saved, or ``None`` for a new project.
+        """Return ``(project_type_id, ca_scope)`` as saved, or ``None`` when no row has this key.
+
+        Asked of the database by primary key, never taken from whether this
+        object was loaded from it: an object built with the key of a project
+        that exists writes to that project's row when it is saved.
 
         With ``lock`` the row is locked until the surrounding transaction
         ends, so what is read here is still what is stored when the save
         that follows is written.
         """
 
-        if not self.pk:
+        if self.pk is None:
             return None
         rows = type(self)._base_manager.using(using).filter(pk=self.pk).order_by()
         if lock:
@@ -1193,7 +1222,7 @@ class Project(models.Model):
         )
 
         if stored is self._STORED_UNKNOWN:
-            stored = None if self._state.adding else self._stored_ca_state()
+            stored = self._stored_ca_state()
         type_written, scope_written = written
         if not stored:
             # Nothing is stored yet: the save writes the whole row.
@@ -1323,11 +1352,17 @@ class Project(models.Model):
         else:
             artifacts[FIREWALL_POLICY_CHANGED_KEY] = {"previous_audits": previous, "audits": now}
         type(self)._base_manager.using(using).filter(pk=self.pk).update(data_artifacts=artifacts)
-        if isinstance(self.data_artifacts, dict):
+        mine = self.data_artifacts if isinstance(self.data_artifacts, dict) else None
+        # The object's own copy follows only when it holds the results the note
+        # is about. One that does not (built fresh for this key, not loaded) is
+        # about to replace the stored results with whatever it carries.
+        if mine is not None and ("firewall_findings" in mine or "firewall_metrics" in mine):
             if FIREWALL_POLICY_CHANGED_KEY in artifacts:
                 self.data_artifacts[FIREWALL_POLICY_CHANGED_KEY] = artifacts[FIREWALL_POLICY_CHANGED_KEY]
             else:
                 self.data_artifacts.pop(FIREWALL_POLICY_CHANGED_KEY, None)
+        elif mine is not None:
+            mine.pop(FIREWALL_POLICY_CHANGED_KEY, None)
 
     @property
     def firewall_artifacts_stale(self) -> bool:
@@ -1340,6 +1375,11 @@ class Project(models.Model):
         that file at that version. A report replaced under the same record,
         one that can no longer be found, and results that do not say where
         they came from all count as out of date, and have to be read again.
+
+        Whether an upload is there to read them from does not come into it. A
+        project with no firewall upload is not out of date for that alone, and
+        results marked as out of date do not stop being so because the upload
+        they would be read from is gone.
         """
 
         from ghostwriter.rolodex.data_parsers import data_file_matches_version
@@ -1349,8 +1389,18 @@ class Project(models.Model):
         source = artifacts.get(FIREWALL_SOURCE_KEY)
         files = {data_file.pk: data_file for data_file in self.firewall_data_files()}
         if not files:
-            # No report to read. Results that say they came from one are left over.
-            return isinstance(recorded, list) or bool(artifacts.get(FIREWALL_PARSE_ERROR_KEY))
+            # No report to read. That makes nothing current: results that say
+            # they came from one are left over, a report that could not be
+            # read is still unread, and results noted as read under a type
+            # the project no longer has are still that. Only results that say
+            # nothing at all, on a project nothing has changed about, are
+            # left as they are.
+            return (
+                isinstance(recorded, list)
+                or isinstance(source, dict)
+                or bool(artifacts.get(FIREWALL_PARSE_ERROR_KEY))
+                or bool(artifacts.get(FIREWALL_POLICY_CHANGED_KEY))
+            )
         if artifacts.get(FIREWALL_PARSE_ERROR_KEY):
             # The report could not be read last time. Whatever is stored is not its results.
             return True
@@ -1400,6 +1450,18 @@ class Project(models.Model):
             return str(error.get("message") or "The firewall report could not be read.")
         return ""
 
+    def _firewall_results_have_no_source(self) -> bool:
+        """Whether there are firewall results that no upload, present or recorded, stands behind."""
+
+        artifacts = self.data_artifacts if isinstance(self.data_artifacts, dict) else {}
+        if "firewall_findings" not in artifacts and "firewall_metrics" not in artifacts:
+            return False
+        if isinstance(artifacts.get(FIREWALL_AUDITS_KEY), list) or isinstance(
+            artifacts.get(FIREWALL_SOURCE_KEY), dict
+        ):
+            return False
+        return not self.firewall_data_files()
+
     def refresh_stale_firewall_artifacts(self) -> bool:
         """Read the firewall report again when its results are out of date. Returns whether it did.
 
@@ -1412,6 +1474,15 @@ class Project(models.Model):
         of date afterwards, which is when the report cannot be read. Nothing
         is saved in that case: what was stored stays as it was, still out of
         date, and is never marked current.
+
+        With no uploaded report left there is nothing to read again. Results
+        that name the upload they came from are then left over from it and
+        are cleared with everything derived from them, as when the upload is
+        removed in the project. Results that never named one (stored before
+        that was recorded) are not: rebuilding from nothing would delete the
+        only copy and leave the project looking current. They stay as they
+        are, out of date, and this raises, until a firewall report is
+        uploaded or the project goes back to the type they were read under.
         """
 
         if not self.pk or not self.firewall_artifacts_stale:
@@ -1421,6 +1492,11 @@ class Project(models.Model):
             locked = type(self).objects.select_for_update().get(pk=self.pk)
             rebuilt = locked.firewall_artifacts_stale
             if rebuilt:
+                if locked._firewall_results_have_no_source():
+                    raise FirewallArtifactsError(
+                        "The firewall results were read under a different project type and there is no "
+                        "uploaded firewall report to read them from again."
+                    )
                 locked.rebuild_data_artifacts(changed_file_ids=locked.firewall_data_file_ids())
                 if locked.firewall_artifacts_stale:
                     reason = locked.firewall_parse_error or "The firewall results could not be rebuilt."
@@ -1434,6 +1510,12 @@ class Project(models.Model):
         ordering = ["-start_date", "end_date", "client", "project_type"]
         verbose_name = "Project"
         verbose_name_plural = "Projects"
+        # Django writes through the base manager when a project is added to
+        # another object's set (``project_type.project_set.add(project)`` is
+        # an ``update()`` of ``project_type``). With the plain base manager
+        # that went round ``ProjectQuerySet``. It filters nothing, so it is
+        # safe as the base manager.
+        base_manager_name = "objects"
         # constraints = [
         #     models.CheckConstraint(
         #         check=models.Q(
@@ -1505,8 +1587,15 @@ class Project(models.Model):
         self.risks = summary
         return summary
 
-    def save(self, *args, **kwargs):  # type: ignore[override]
-        update_fields = kwargs.get("update_fields")
+    def save(self, force_insert=False, force_update=False, using=None, update_fields=None):
+        # Django's own arguments, by name: a save is checked for the fields
+        # it writes, however the caller passed them.
+        options = {
+            "force_insert": force_insert,
+            "force_update": force_update,
+            "using": using,
+            "update_fields": update_fields,
+        }
         # The type and the scope are checked whenever either is written:
         # Django does not call clean() on save, so this is the one place
         # every write through the model passes. The stored row is locked
@@ -1514,17 +1603,23 @@ class Project(models.Model):
         # the same stored values and leave a pair that neither was shown.
         written = self._ca_fields_written(update_fields)
         if any(written):
-            using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+            using = using or router.db_for_write(type(self), instance=self)
+            options["using"] = using
             with transaction.atomic(using=using):
-                stored = None if self._state.adding else self._stored_ca_state(lock=True, using=using)
+                # Whether this writes to a row that is already there is asked
+                # of the database, by key. An object that was never loaded
+                # but carries an existing project's key updates that project,
+                # and with ``update_fields`` only the fields named. Only a
+                # forced insert cannot touch a stored row: it adds one or fails.
+                stored = None if force_insert else self._stored_ca_state(lock=True, using=using)
                 self.enforce_ca_scope_invariant(stored=stored, written=written)
                 if stored and written[0] and stored[0] != self.project_type_id:
                     self._note_firewall_policy_change(stored, using)
-                self._save_refreshing_risks(*args, **kwargs)
+                self._save_refreshing_risks(**options)
             return
-        self._save_refreshing_risks(*args, **kwargs)
+        self._save_refreshing_risks(**options)
 
-    def _save_refreshing_risks(self, *args, **kwargs):
+    def _save_refreshing_risks(self, **kwargs):
         update_fields = kwargs.get("update_fields")
         update_field_set = set(update_fields) if update_fields is not None else None
         should_refresh = update_fields is None or (
@@ -1538,7 +1633,7 @@ class Project(models.Model):
                 updated.add("risks")
                 kwargs["update_fields"] = list(updated)
 
-        super().save(*args, **kwargs)
+        super().save(**kwargs)
 
     def rebuild_data_artifacts(self, *, changed_file_ids: Optional[Set[int]] = None) -> None:
         """Rebuild supporting data artifacts derived from uploaded files.
