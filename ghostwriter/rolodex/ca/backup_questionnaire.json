@@ -1,0 +1,1210 @@
+{
+  "name": "CA Backup Questionnaire",
+  "version": "2026-12-10.3",
+  "about": "Machine-readable definition of the questions in Docs/CA_Backup_Questionnaire.md. Seed for section 4.9 of the Tracer Data Collection Form. Option values are stable; labels may be reworded.",
+  "intro": [
+    "These questions are about whether your backups would survive an attack on your network and whether you could restore from them. Answer for the backups that protect your most important systems. It takes about 15 minutes.",
+    "Answer \"Not sure\" only when you cannot find out. A \"Not sure\" is scored as a gap and raises the risk rating in your report, because a safeguard nobody can confirm cannot be relied on. If someone else runs your backups, ask them or have them complete this section.",
+    "Do not send us backup encryption passwords or any stored credentials."
+  ],
+  "not_sure_notice": "This answer counts against your backup score. If someone else can confirm it, ask them before you submit.",
+  "choices": {
+    "ynu": [
+      [
+        "yes",
+        "Yes"
+      ],
+      [
+        "no",
+        "No"
+      ],
+      [
+        "not_sure",
+        "Not sure"
+      ]
+    ]
+  },
+  "lists": {
+    "server_products": [
+      [
+        "acronis",
+        "Acronis Cyber Protect"
+      ],
+      [
+        "arcserve",
+        "Arcserve (UDP or ShadowProtect)"
+      ],
+      [
+        "aws_backup",
+        "AWS Backup"
+      ],
+      [
+        "axcient",
+        "Axcient x360Recover"
+      ],
+      [
+        "azure_backup",
+        "Microsoft Azure Backup (including MABS and DPM)"
+      ],
+      [
+        "backup_exec",
+        "Backup Exec"
+      ],
+      [
+        "barracuda",
+        "Barracuda Backup"
+      ],
+      [
+        "cohesity",
+        "Cohesity DataProtect"
+      ],
+      [
+        "commvault",
+        "Commvault"
+      ],
+      [
+        "cove",
+        "N-able Cove Data Protection"
+      ],
+      [
+        "datto",
+        "Datto (SIRIS, ALTO or Datto Backup)"
+      ],
+      [
+        "dell",
+        "Dell (Avamar, NetWorker or PowerProtect)"
+      ],
+      [
+        "druva",
+        "Druva"
+      ],
+      [
+        "nakivo",
+        "NAKIVO Backup & Replication"
+      ],
+      [
+        "netbackup",
+        "NetBackup"
+      ],
+      [
+        "rubrik",
+        "Rubrik"
+      ],
+      [
+        "synology",
+        "Synology Active Backup for Business"
+      ],
+      [
+        "unitrends",
+        "Unitrends"
+      ],
+      [
+        "veeam",
+        "Veeam Backup & Replication"
+      ],
+      [
+        "windows_server_backup",
+        "Windows Server Backup"
+      ]
+    ],
+    "m365_products": [
+      [
+        "acronis",
+        "Acronis Cyber Protect Cloud"
+      ],
+      [
+        "afi",
+        "Afi"
+      ],
+      [
+        "avepoint",
+        "AvePoint Cloud Backup"
+      ],
+      [
+        "barracuda",
+        "Barracuda Cloud-to-Cloud Backup"
+      ],
+      [
+        "cohesity",
+        "Cohesity"
+      ],
+      [
+        "commvault",
+        "Commvault Cloud"
+      ],
+      [
+        "cove",
+        "N-able Cove Data Protection"
+      ],
+      [
+        "datto",
+        "Datto SaaS Protection"
+      ],
+      [
+        "dropsuite",
+        "Dropsuite"
+      ],
+      [
+        "druva",
+        "Druva"
+      ],
+      [
+        "keepit",
+        "Keepit"
+      ],
+      [
+        "rubrik",
+        "Rubrik"
+      ],
+      [
+        "spanning",
+        "Spanning Backup"
+      ],
+      [
+        "synology",
+        "Synology Active Backup for Microsoft 365"
+      ],
+      [
+        "veeam",
+        "Veeam (Backup for Microsoft 365 or Veeam Data Cloud)"
+      ]
+    ]
+  },
+  "questions": [
+    {
+      "id": "BKQ-01",
+      "text": "Which product backs up your servers?",
+      "requires": "always",
+      "control": "BK-01",
+      "parts": [
+        {
+          "key": "product",
+          "type": "select",
+          "list": "server_products",
+          "required": true,
+          "extra_options": [
+            [
+              "provider_unknown",
+              "Our IT provider runs our backups and I do not know the product"
+            ],
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "product_other",
+          "label": "Product name",
+          "type": "text",
+          "required": true,
+          "show_when": "product = other"
+        },
+        {
+          "key": "version",
+          "label": "Which version is it?",
+          "type": "text",
+          "show_when": "product != provider_unknown",
+          "help": "Usually under Help, then About, in the backup console."
+        },
+        {
+          "key": "version_unknown",
+          "label": "I do not know the version",
+          "type": "checkbox",
+          "show_when": "product != provider_unknown"
+        },
+        {
+          "key": "operated_by",
+          "label": "Who runs your backups day to day?",
+          "type": "choice",
+          "required": true,
+          "options": [
+            [
+              "staff",
+              "Our own staff"
+            ],
+            [
+              "provider",
+              "An IT or managed service provider"
+            ],
+            [
+              "both",
+              "Both"
+            ]
+          ]
+        },
+        {
+          "key": "more_products",
+          "label": "Any other product that backs up servers",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "BKQ-02",
+      "text": "Does the product in question 1 also back up these?",
+      "requires": "always",
+      "control": "BK-16",
+      "parts": [
+        {
+          "key": "covered",
+          "type": "grid",
+          "required": true,
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ],
+            [
+              "none",
+              "We do not have these"
+            ]
+          ],
+          "rows": [
+            {
+              "key": "computers",
+              "label": "Staff computers (laptops and desktops)"
+            },
+            {
+              "key": "m365",
+              "label": "Microsoft 365 (email, SharePoint, OneDrive, Teams)",
+              "requires": "q8"
+            },
+            {
+              "key": "cloud",
+              "label": "Other cloud services that hold your data (for example Google Workspace, Salesforce, a hosted records system)"
+            },
+            {
+              "key": "databases",
+              "label": "Databases"
+            }
+          ]
+        },
+        {
+          "key": "computers_how",
+          "label": "Staff computers: what protects them?",
+          "type": "choice",
+          "required": true,
+          "show_when": "covered.computers = no",
+          "options": [
+            [
+              "other_product",
+              "A different backup product"
+            ],
+            [
+              "nothing_local",
+              "Nothing is kept on them: files live in OneDrive, SharePoint or on a file server"
+            ],
+            [
+              "not_backed_up",
+              "They are not backed up"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        },
+        {
+          "key": "computers_product",
+          "label": "Which product?",
+          "type": "text",
+          "required": true,
+          "show_when": "computers_how = other_product"
+        },
+        {
+          "key": "m365_how",
+          "label": "Microsoft 365: what protects it?",
+          "type": "choice",
+          "required": true,
+          "show_when": "covered.m365 = no",
+          "help": "Microsoft keeps deleted items for a limited time (recycle bins, version history, retention policies). That is not a backup: it lives in the same tenant and the same administrators control it.",
+          "options": [
+            [
+              "third_party",
+              "A separate backup product that keeps a copy outside Microsoft 365"
+            ],
+            [
+              "m365_backup",
+              "Microsoft 365 Backup (Microsoft's own paid backup service)"
+            ],
+            [
+              "native_only",
+              "Only what Microsoft 365 keeps by itself: recycle bins, version history, retention policies"
+            ],
+            [
+              "not_backed_up",
+              "It is not backed up"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        },
+        {
+          "key": "m365_product",
+          "label": "Which product?",
+          "type": "select",
+          "list": "m365_products",
+          "required": true,
+          "show_when": "m365_how = third_party",
+          "extra_options": [
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "m365_product_other",
+          "label": "Product name",
+          "type": "text",
+          "required": true,
+          "show_when": "m365_product = other"
+        },
+        {
+          "key": "cloud_how",
+          "label": "Other cloud services: what protects them?",
+          "type": "choice",
+          "required": true,
+          "show_when": "covered.cloud = no",
+          "options": [
+            [
+              "provider",
+              "The service provider backs it up for us"
+            ],
+            [
+              "other_product",
+              "A separate backup product"
+            ],
+            [
+              "not_backed_up",
+              "They are not backed up"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        },
+        {
+          "key": "cloud_detail",
+          "label": "Which services, and which product if there is one?",
+          "type": "text",
+          "show_when": "covered.cloud = no"
+        },
+        {
+          "key": "databases_how",
+          "label": "Databases: what protects them?",
+          "type": "choice",
+          "required": true,
+          "show_when": "covered.databases = no",
+          "options": [
+            [
+              "native",
+              "The database's own backup jobs (for example SQL Server backup jobs or maintenance plans)"
+            ],
+            [
+              "other_product",
+              "A different backup product"
+            ],
+            [
+              "not_backed_up",
+              "They are not backed up"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        },
+        {
+          "key": "databases_product",
+          "label": "Which product?",
+          "type": "text",
+          "required": true,
+          "show_when": "databases_how = other_product"
+        }
+      ],
+      "control_note": "Scored from the Microsoft 365 row (covered.m365, m365_how). The other rows are context."
+    },
+    {
+      "id": "BKQ-03",
+      "text": "Is your backup software supported and up to date?",
+      "requires": "always",
+      "control": "BK-01",
+      "parts": [
+        {
+          "key": "supported",
+          "label": "Is the version you run still supported by its maker?",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true,
+          "help": "The maker's website lists which versions it still supports."
+        },
+        {
+          "key": "updated",
+          "label": "When was the backup software last updated?",
+          "type": "choice",
+          "required": true,
+          "options": [
+            [
+              "within_12m",
+              "In the last 12 months"
+            ],
+            [
+              "over_12m",
+              "More than 12 months ago"
+            ],
+            [
+              "vendor_managed",
+              "The maker updates it for us (it is a cloud service)"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        },
+        {
+          "key": "blocker",
+          "label": "What is holding the update back?",
+          "type": "multi",
+          "show_when": "supported = no or updated = over_12m",
+          "options": [
+            [
+              "contract",
+              "Our support or licence contract has lapsed"
+            ],
+            [
+              "platform",
+              "The server or operating system it runs on is too old"
+            ],
+            [
+              "time",
+              "No time or maintenance window"
+            ],
+            [
+              "provider",
+              "Our IT provider handles updates"
+            ],
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "blocker_other",
+          "label": "What else?",
+          "type": "text",
+          "show_when": "blocker includes other"
+        }
+      ]
+    },
+    {
+      "id": "BKQ-04",
+      "text": "Is at least one copy of every critical backup immutable or kept offline?",
+      "help": "Immutable means nobody, administrators included, can change or delete the backup until a set time has passed. Offline means it is physically disconnected, such as tape or an unplugged disk.",
+      "requires": "always",
+      "control": "BK-02",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "how",
+          "label": "How is it protected?",
+          "type": "multi",
+          "required": true,
+          "show_when": "has = yes",
+          "options": [
+            [
+              "immutable",
+              "Immutable storage (object lock, a hardened or locked repository, or the vendor's immutable cloud)"
+            ],
+            [
+              "offline",
+              "Offline or air-gapped copies (tape, or disks that are disconnected and rotated)"
+            ],
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "how_other",
+          "label": "How?",
+          "type": "text",
+          "required": true,
+          "show_when": "how includes other"
+        },
+        {
+          "key": "period",
+          "label": "For how long is that copy protected?",
+          "type": "choice",
+          "required": true,
+          "show_when": "has = yes",
+          "options": [
+            [
+              "under_7d",
+              "Less than 7 days"
+            ],
+            [
+              "7_29d",
+              "7 to 29 days"
+            ],
+            [
+              "30_89d",
+              "30 to 89 days"
+            ],
+            [
+              "90d_plus",
+              "90 days or longer"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-05",
+      "text": "Is there a copy of your backups somewhere other than your main site?",
+      "requires": "always",
+      "control": "BK-03",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "where",
+          "label": "Where is it?",
+          "type": "multi",
+          "required": true,
+          "show_when": "has = yes",
+          "options": [
+            [
+              "vendor_cloud",
+              "The backup vendor's cloud"
+            ],
+            [
+              "own_cloud",
+              "Our own cloud storage (for example Azure, AWS, Wasabi, Backblaze)"
+            ],
+            [
+              "other_site",
+              "Another of our sites or a data center"
+            ],
+            [
+              "media",
+              "Tapes or disks taken off site"
+            ],
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "where_other",
+          "label": "Where?",
+          "type": "text",
+          "required": true,
+          "show_when": "where includes other"
+        },
+        {
+          "key": "deletable",
+          "label": "Could someone signed in as an administrator on your main network delete that copy?",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true,
+          "show_when": "has = yes",
+          "help": "Answer Yes if the copy is managed from the same backup console with the same accounts and nothing locks it against deletion."
+        }
+      ]
+    },
+    {
+      "id": "BKQ-06",
+      "text": "Are your backups encrypted?",
+      "requires": "always",
+      "control": "BK-04",
+      "parts": [
+        {
+          "key": "encrypted",
+          "type": "grid",
+          "required": true,
+          "choices": "ynu",
+          "rows": [
+            {
+              "key": "stored",
+              "label": "Where they are stored"
+            },
+            {
+              "key": "transit",
+              "label": "While they are copied to another site or to the cloud",
+              "show_when": "BKQ-05.has != no"
+            }
+          ]
+        },
+        {
+          "key": "keys",
+          "label": "Where is the encryption password or key kept? Tell us the place, never the key.",
+          "type": "multi",
+          "required": true,
+          "show_when": "encrypted.stored = yes or encrypted.transit = yes",
+          "options": [
+            [
+              "vault",
+              "In a password manager or vault"
+            ],
+            [
+              "kms",
+              "In a key management system or hardware module"
+            ],
+            [
+              "paper",
+              "Written down and locked away"
+            ],
+            [
+              "provider",
+              "With our IT provider"
+            ],
+            [
+              "backup_server",
+              "Only on the backup server itself"
+            ],
+            [
+              "other",
+              "Other"
+            ],
+            [
+              "not_sure",
+              "Not sure",
+              "exclusive"
+            ]
+          ]
+        },
+        {
+          "key": "keys_other",
+          "label": "Where?",
+          "type": "text",
+          "required": true,
+          "show_when": "keys includes other"
+        }
+      ]
+    },
+    {
+      "id": "BKQ-07",
+      "text": "Is the backup system's own configuration backed up?",
+      "help": "This is the copy of the backup software's settings and catalog that you would need to rebuild the backup server itself.",
+      "requires": "always",
+      "control": "BK-05",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "required": true,
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ],
+            [
+              "na",
+              "Does not apply: the product is a cloud service and its maker holds the configuration"
+            ]
+          ]
+        },
+        {
+          "key": "where",
+          "label": "Where is that copy kept?",
+          "type": "choice",
+          "required": true,
+          "show_when": "has = yes",
+          "options": [
+            [
+              "backup_server",
+              "On the backup server only"
+            ],
+            [
+              "other_server",
+              "On another server or storage device"
+            ],
+            [
+              "offsite",
+              "Off site or in the cloud"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-08",
+      "text": "How do people sign in to the backup console?",
+      "requires": "always",
+      "control": "BK-06",
+      "parts": [
+        {
+          "key": "mfa",
+          "label": "Does signing in require multi-factor authentication?",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "accounts",
+          "label": "Which accounts do backup administrators sign in with?",
+          "type": "choice",
+          "required": true,
+          "options": [
+            [
+              "ad",
+              "Their normal network (Active Directory) accounts"
+            ],
+            [
+              "separate",
+              "Separate accounts used only for backups"
+            ],
+            [
+              "mixed",
+              "A mix of both"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-09",
+      "text": "Does the backup product use any account that is a domain administrator, or has similar rights, to reach the systems it protects?",
+      "help": "Look at the accounts the backup product has stored and the accounts its services run as. \"Similar rights\" means membership of Domain Admins, Enterprise Admins, or Administrators on the domain controllers.",
+      "requires": "q2",
+      "control": "BK-07",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "accounts",
+          "label": "Which accounts? Names only, never passwords.",
+          "type": "text",
+          "required": true,
+          "show_when": "has = yes"
+        },
+        {
+          "key": "why",
+          "label": "Why do they have those rights?",
+          "type": "multi",
+          "show_when": "has = yes",
+          "options": [
+            [
+              "vendor_guide",
+              "The product's setup guide called for it"
+            ],
+            [
+              "domain_controllers",
+              "It is needed to back up domain controllers"
+            ],
+            [
+              "convenience",
+              "It was the quickest way to get it working"
+            ],
+            [
+              "other",
+              "Other"
+            ],
+            [
+              "not_sure",
+              "Not sure",
+              "exclusive"
+            ]
+          ]
+        },
+        {
+          "key": "why_other",
+          "label": "Why?",
+          "type": "text",
+          "show_when": "why includes other"
+        }
+      ]
+    },
+    {
+      "id": "BKQ-10",
+      "text": "Are these joined to the same Active Directory domain as the rest of your network?",
+      "requires": "q2",
+      "control": "BK-08",
+      "parts": [
+        {
+          "key": "joined",
+          "type": "grid",
+          "required": true,
+          "choices": "ynu",
+          "rows": [
+            {
+              "key": "servers",
+              "label": "Backup servers"
+            },
+            {
+              "key": "storage",
+              "label": "Backup storage (repositories, storage appliances, NAS)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-11",
+      "text": "Has every critical system had a successful backup in the last 30 days?",
+      "requires": "always",
+      "control": "BK-09",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "how",
+          "label": "How do you know?",
+          "type": "multi",
+          "required": true,
+          "options": [
+            [
+              "report",
+              "I read a daily or weekly backup report"
+            ],
+            [
+              "dashboard",
+              "I check the backup console's dashboard"
+            ],
+            [
+              "alert",
+              "We get an alert when a job fails"
+            ],
+            [
+              "provider",
+              "Our IT provider tells us"
+            ],
+            [
+              "other",
+              "Other"
+            ],
+            [
+              "dont_check",
+              "We do not check",
+              "exclusive"
+            ]
+          ]
+        },
+        {
+          "key": "how_other",
+          "label": "How?",
+          "type": "text",
+          "required": true,
+          "show_when": "how includes other"
+        }
+      ]
+    },
+    {
+      "id": "BKQ-12",
+      "text": "When did you last test restoring from backup?",
+      "requires": "always",
+      "control": "BK-10",
+      "parts": [
+        {
+          "key": "when",
+          "type": "choice",
+          "required": true,
+          "options": [
+            [
+              "within_3m",
+              "In the last 3 months"
+            ],
+            [
+              "3_12m",
+              "3 to 12 months ago"
+            ],
+            [
+              "over_12m",
+              "More than 12 months ago"
+            ],
+            [
+              "never",
+              "Never"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        },
+        {
+          "key": "what",
+          "label": "What was restored?",
+          "type": "multi",
+          "required": true,
+          "show_when": "when = within_3m or when = 3_12m or when = over_12m",
+          "options": [
+            [
+              "files",
+              "Individual files or folders"
+            ],
+            [
+              "server",
+              "A whole server or virtual machine"
+            ],
+            [
+              "database",
+              "A database or application"
+            ],
+            [
+              "ad",
+              "Active Directory (a domain controller)"
+            ],
+            [
+              "dr_exercise",
+              "A full disaster recovery exercise"
+            ],
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "what_other",
+          "label": "What?",
+          "type": "text",
+          "required": true,
+          "show_when": "what includes other"
+        },
+        {
+          "key": "duration",
+          "label": "How long did the restore take?",
+          "type": "choice",
+          "required": true,
+          "show_when": "when = within_3m or when = 3_12m or when = over_12m",
+          "options": [
+            [
+              "under_1h",
+              "Under 1 hour"
+            ],
+            [
+              "1_4h",
+              "1 to 4 hours"
+            ],
+            [
+              "4_24h",
+              "4 to 24 hours"
+            ],
+            [
+              "over_1d",
+              "More than a day"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-13",
+      "text": "Have you set targets for how quickly systems must be restored and how much data you can afford to lose?",
+      "help": "These are often called the recovery time objective (how soon a system must be back) and the recovery point objective (how much recent data you could lose).",
+      "requires": "always",
+      "control": "BK-11",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "met",
+          "label": "Did your last restore test meet them?",
+          "type": "choice",
+          "required": true,
+          "show_when": "has = yes",
+          "options": [
+            [
+              "yes",
+              "Yes"
+            ],
+            [
+              "no",
+              "No"
+            ],
+            [
+              "not_tested",
+              "We have not tested against them"
+            ],
+            [
+              "not_sure",
+              "Not sure"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-14",
+      "text": "Could you rebuild Active Directory from backup?",
+      "requires": "q2",
+      "control": "BK-12",
+      "parts": [
+        {
+          "key": "ad",
+          "type": "grid",
+          "required": true,
+          "choices": "ynu",
+          "rows": [
+            {
+              "key": "backed_up",
+              "label": "Active Directory is backed up (a domain controller or its system state)"
+            },
+            {
+              "key": "procedure",
+              "label": "There is a written procedure for rebuilding Active Directory from nothing"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "BKQ-15",
+      "text": "If Active Directory were unavailable, could you still get the administrator credentials for your backup system and your virtualization hosts?",
+      "requires": "q2",
+      "control": "BK-13",
+      "parts": [
+        {
+          "key": "has",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        },
+        {
+          "key": "where",
+          "label": "Where are they kept? Tell us the place, never the credentials.",
+          "type": "multi",
+          "required": true,
+          "show_when": "has = yes",
+          "options": [
+            [
+              "vault_independent",
+              "A password manager that does not need Active Directory to sign in"
+            ],
+            [
+              "paper",
+              "Printed or written, in a safe or sealed envelope"
+            ],
+            [
+              "provider",
+              "With our IT provider"
+            ],
+            [
+              "vault_ad",
+              "A password manager that signs in with Active Directory accounts"
+            ],
+            [
+              "network_file",
+              "A document or spreadsheet on the network"
+            ],
+            [
+              "other",
+              "Other"
+            ]
+          ]
+        },
+        {
+          "key": "where_other",
+          "label": "Where?",
+          "type": "text",
+          "required": true,
+          "show_when": "where includes other"
+        }
+      ]
+    },
+    {
+      "id": "BKQ-16",
+      "text": "Who finds out when something goes wrong with a backup?",
+      "requires": "always",
+      "control": "BK-14",
+      "parts": [
+        {
+          "key": "failure",
+          "label": "Who is alerted when a backup job fails?",
+          "type": "multi",
+          "required": true,
+          "options": [
+            [
+              "person",
+              "A named person"
+            ],
+            [
+              "queue",
+              "A shared mailbox or ticket queue that is watched"
+            ],
+            [
+              "provider",
+              "Our IT provider"
+            ],
+            [
+              "nobody",
+              "Nobody",
+              "exclusive"
+            ],
+            [
+              "not_sure",
+              "Not sure",
+              "exclusive"
+            ]
+          ]
+        },
+        {
+          "key": "deletion",
+          "label": "Is anyone alerted when a backup is deleted or backup settings are changed?",
+          "type": "choice",
+          "choices": "ynu",
+          "required": true
+        }
+      ]
+    }
+  ]
+}

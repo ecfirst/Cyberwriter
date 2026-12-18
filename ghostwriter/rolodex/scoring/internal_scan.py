@@ -1,0 +1,512 @@
+"""Sample selection, credentialed access and validation fields for Internal Nexpose.
+
+Master spec sections 7.2 and 7.3, and the ``validated_*`` fields of 5.8.
+Nothing here is scored: the option's score stays typed by the analyst.
+
+The files come from ``nexpose_sampler.py`` (``nexpose_sampler_Spec.md``,
+section 9) and ``nexpose_accessreport.py`` (``ScanAccess_Kit_Spec.md``,
+section 8.3). Each is uploaded once per Nexpose site.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from typing import Any, Dict, List, Mapping, Optional
+
+from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
+from ghostwriter.rolodex.scoring.common import norm
+from ghostwriter.rolodex.scoring.context import option_flag
+from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
+
+OPTION_ID = "internal.nexpose"
+WORKBOOK_KEY = "internal_nexpose"
+
+BUCKET_REQUIRED = "required"
+BUCKET_RISK_FLAGGED = "risk_flagged"
+BUCKET_RANDOM = "random"
+BUCKETS = (BUCKET_REQUIRED, BUCKET_RISK_FLAGGED, BUCKET_RANDOM)
+# The sampler's ``Bucket`` column, with case and spaces taken out.
+_BUCKET_WORDS = {"required": BUCKET_REQUIRED, "risk-flagged": BUCKET_RISK_FLAGGED, "random": BUCKET_RANDOM}
+
+# The share of scanned hosts with full access below which the card warns (decided 2026-12-10).
+ACCESS_WARNING_PERCENT = 50
+# The access report's ``AccessStatus`` column, with case and spaces taken out.
+_ACCESS_KEYS = {
+    "full": "access_full",
+    "limited": "access_limited",
+    "failed": "access_failed",
+    "notassessed": "access_not_assessed",
+}
+
+# Typed on the card while validation by hand is in scope (5.8). No tool writes them yet.
+VALIDATED_COUNT_KEYS = ("validated_tested", "validated_exploitable")
+VALIDATED_ROWS_KEY = "validated_exploitable_rows"
+
+HOST_MAX = 120
+REASON_MAX = 300
+TYPE_MAX = 40
+SEED_MAX = 120
+
+SAMPLE_SELECTION = UploadSpec(
+    key="sample_selection",
+    label="Sample selection",
+    artifact_key="internal_sample_selection",
+    artifact_subkey="selection",
+    required_headers=("IP", "Bucket"),
+    file_hint="<site>_Sample-Selection.csv",
+    scope="site",
+    help_text="From nexpose_sampler.py. Needed when the internal scan covers a sample of hosts.",
+)
+SAMPLE_SUMMARY = UploadSpec(
+    key="sample_summary",
+    label="Sample summary",
+    artifact_key="internal_sample_selection",
+    artifact_subkey="summary",
+    file_hint="<site>_Sample-Summary.txt",
+    fmt="text",
+    scope="site",
+    help_text="The selection log. Gives the hosts discovered, the hosts eligible and the engagement ID.",
+)
+SAMPLE_EXCLUSIONS = UploadSpec(
+    key="sample_exclusions",
+    label="Sample exclusions",
+    artifact_key="internal_sample_selection",
+    artifact_subkey="exclusions",
+    required_headers=("Host", "Reason"),
+    optional_headers=("Type",),
+    file_hint="<site>_Sample-Exclusions.csv",
+    scope="site",
+    help_text="Only written when hosts were excluded from the draw.",
+)
+ACCESS_REPORT = UploadSpec(
+    key="access_report",
+    label="Credentialed access report",
+    artifact_key="internal_access_report",
+    required_headers=("IP", "AccessStatus"),
+    optional_headers=("Hostname", "AuthMethod"),
+    file_hint="<site>_Access-Report.csv",
+    scope="site",
+    help_text="From nexpose_accessreport.py, run after the credentialed scan.",
+)
+
+# The labelled lines of the summary, lower-cased. The sampler writes the first of each.
+_DISCOVERED_LABELS = ("hosts in the pool", "hosts discovered")
+_ELIGIBLE_LABELS = ("eligible hosts", "hosts eligible")
+_SEED_LABELS = ("engagement id", "seed")
+_LEADING_NUMBER_RE = re.compile(r"^(\d[\d,]*)")
+_SENTENCE_RE = re.compile(
+    r"Discovery identified ([\d,]+) hosts?, of which ([\d,]+) (?:was|were) eligible", re.IGNORECASE
+)
+
+
+def _whole_number(text: Any) -> Optional[int]:
+    match = _LEADING_NUMBER_RE.match(str(text or "").strip())
+    if not match:
+        return None
+    return int(match.group(1).replace(",", ""))
+
+
+def _typed_number(value: Any) -> Optional[int]:
+    """Return a number the analyst typed, or ``None`` when the box is empty."""
+
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def parse_sample_summary(text: Any) -> Dict[str, Any]:
+    """Read the hosts discovered, the hosts eligible and the seed from a summary file.
+
+    A value whose line is not found is ``None``.
+    """
+
+    found: Dict[str, Any] = {"hosts_discovered": None, "hosts_eligible": None, "seed": None}
+    if not isinstance(text, str):
+        return found
+    for line in text.splitlines():
+        label, separator, value = line.partition(":")
+        if not separator:
+            continue
+        label = " ".join(label.split()).lower()
+        value = value.strip()
+        if label in _DISCOVERED_LABELS and found["hosts_discovered"] is None:
+            found["hosts_discovered"] = _whole_number(value)
+        elif label in _ELIGIBLE_LABELS and found["hosts_eligible"] is None:
+            found["hosts_eligible"] = _whole_number(value)
+        elif label in _SEED_LABELS and found["seed"] is None and value:
+            found["seed"] = value[:SEED_MAX]
+    if found["hosts_discovered"] is None or found["hosts_eligible"] is None:
+        # The report sentence at the end of the file carries the same two figures.
+        sentence = _SENTENCE_RE.search(" ".join(text.split()))
+        if sentence:
+            if found["hosts_discovered"] is None:
+                found["hosts_discovered"] = _whole_number(sentence.group(1))
+            if found["hosts_eligible"] is None:
+                found["hosts_eligible"] = _whole_number(sentence.group(2))
+    return found
+
+
+def _address(value: Any) -> str:
+    """Return the address part of a host label, in one spelling.
+
+    The Nexpose rows name a host as ``address (names)``, as the address
+    alone, or as a name when the scanner gave no address.
+    """
+
+    text = str(value or "").strip().split(" (", 1)[0].strip()
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text.lower()
+
+
+def bucket_of(value: Any) -> Optional[str]:
+    """Return the bucket a sampler ``Bucket`` value names, or ``None``."""
+
+    return _BUCKET_WORDS.get(norm(value))
+
+
+def sample_buckets(artifacts: Any) -> Dict[str, str]:
+    """Return address -> bucket for every host in the uploaded selection files.
+
+    A host listed more than once keeps the first of Required, Risk-flagged, Random.
+    """
+
+    buckets: Dict[str, str] = {}
+    for row in upload_rows(artifacts, SAMPLE_SELECTION):
+        address = _address(row.get("IP"))
+        bucket = bucket_of(row.get("Bucket"))
+        if not address or bucket is None:
+            continue
+        known = buckets.get(address)
+        if known is None or BUCKETS.index(bucket) < BUCKETS.index(known):
+            buckets[address] = bucket
+    return buckets
+
+
+def host_bucket(host: Any, buckets: Mapping[str, str]) -> Optional[str]:
+    """Return the bucket of a Nexpose host label, matched on its address."""
+
+    return buckets.get(_address(host))
+
+
+def _scoped(artifacts: Any, spec: UploadSpec) -> Dict[str, Any]:
+    stored = stored_upload(artifacts, spec)
+    return {str(site): value for site, value in stored.items()} if isinstance(stored, Mapping) else {}
+
+
+def _total(values: List[Optional[int]]) -> Optional[int]:
+    """Add up a figure across the sites. ``None`` when any site does not have it."""
+
+    if not values or any(value is None for value in values):
+        return None
+    return sum(value for value in values if value is not None)
+
+
+def _clip(value: Any, limit: int) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _exclusion_rows(rows: Any) -> List[Dict[str, str]]:
+    exclusions: List[Dict[str, str]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        host = _clip(row.get("Host"), HOST_MAX)
+        if not host:
+            continue
+        exclusions.append(
+            {
+                "host": host,
+                "reason": _clip(row.get("Reason"), REASON_MAX),
+                "type": _clip(row.get("Type"), TYPE_MAX),
+            }
+        )
+    return exclusions
+
+
+def _site_entry(site: str, selection: Any, summary: Any, exclusions: Any) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "site": site,
+        "hosts_discovered": None,
+        "hosts_eligible": None,
+        "hosts_selected": None,
+        BUCKET_REQUIRED: None,
+        BUCKET_RISK_FLAGGED: None,
+        BUCKET_RANDOM: None,
+        "exclusions": _exclusion_rows(exclusions),
+        "seed": None,
+    }
+    if isinstance(selection, list):
+        rows = [row for row in selection if isinstance(row, Mapping)]
+        entry["hosts_selected"] = len(rows)
+        for bucket in BUCKETS:
+            entry[bucket] = sum(1 for row in rows if bucket_of(row.get("Bucket")) == bucket)
+    entry.update(parse_sample_summary(summary))
+    return entry
+
+
+def build_sample(area: Mapping[str, Any], artifacts: Any) -> Dict[str, Any]:
+    """Return the ``sample`` block: one entry per site, the totals and the typed figures."""
+
+    selections = _scoped(artifacts, SAMPLE_SELECTION)
+    summaries = _scoped(artifacts, SAMPLE_SUMMARY)
+    exclusions = _scoped(artifacts, SAMPLE_EXCLUSIONS)
+    names = sorted(set(selections) | set(summaries) | set(exclusions), key=lambda name: (name.lower(), name))
+    sites = [
+        _site_entry(name, selections.get(name), summaries.get(name), exclusions.get(name)) for name in names
+    ]
+
+    existing = area.get("sample") if isinstance(area, Mapping) else None
+    existing = existing if isinstance(existing, Mapping) else {}
+    discovered_typed = _typed_number(existing.get("hosts_discovered_typed"))
+    eligible_typed = _typed_number(existing.get("hosts_eligible_typed"))
+
+    discovered = _total([site["hosts_discovered"] for site in sites])
+    eligible = _total([site["hosts_eligible"] for site in sites])
+    sample: Dict[str, Any] = {
+        "sites": sites,
+        # A figure the summaries do not give for every site falls back to what the analyst typed.
+        "hosts_discovered": discovered if discovered is not None else discovered_typed,
+        "hosts_eligible": eligible if eligible is not None else eligible_typed,
+        "hosts_selected": _total([site["hosts_selected"] for site in sites]),
+        "exclusions": [
+            {"site": site["site"], **exclusion} for site in sites for exclusion in site["exclusions"]
+        ],
+        "hosts_discovered_typed": discovered_typed,
+        "hosts_eligible_typed": eligible_typed,
+    }
+    for bucket in BUCKETS:
+        sample[bucket] = _total([site[bucket] for site in sites])
+    return sample
+
+
+def access_counts(artifacts: Any) -> Dict[str, Optional[int]]:
+    """Return the four access counts. Each is ``None`` when no access report is uploaded."""
+
+    if not upload_present(artifacts, ACCESS_REPORT):
+        return {key: None for key in _ACCESS_KEYS.values()}
+    counts: Dict[str, Optional[int]] = {key: 0 for key in _ACCESS_KEYS.values()}
+    for row in upload_rows(artifacts, ACCESS_REPORT):
+        key = _ACCESS_KEYS.get(norm(row.get("AccessStatus")))
+        if key:
+            counts[key] = (counts[key] or 0) + 1
+    return counts
+
+
+def access_warning(counts: Mapping[str, Optional[int]]) -> Optional[str]:
+    """Return the 7.3 warning when full access is below half of the scanned hosts.
+
+    Scanned hosts are those with a status of Full, Limited or Failed. A host
+    with discovery data only (Not Assessed) was not scanned.
+    """
+
+    full = counts.get("access_full")
+    if full is None:
+        return None
+    scanned = full + (counts.get("access_limited") or 0) + (counts.get("access_failed") or 0)
+    if scanned <= 0 or full * 100 >= scanned * ACCESS_WARNING_PERCENT:
+        return None
+    return (
+        f"Full credentialed access was confirmed on {full} of {scanned} scanned hosts "
+        f"({full * 100 // scanned}%), below {ACCESS_WARNING_PERCENT}%. "
+        "The vulnerability counts understate the estate."
+    )
+
+
+def _sample_warnings(sample: Mapping[str, Any], context: Mapping[str, Any]) -> List[str]:
+    warnings: List[str] = []
+    sites = sample.get("sites") or []
+    with_selection = [site for site in sites if site.get("hosts_selected") is not None]
+    if not with_selection:
+        if option_flag(context, OPTION_ID, "selection") == "sample":
+            warnings.append(
+                "The internal scan covers a sample of hosts, but no sample selection file has been uploaded."
+            )
+        return warnings
+    missing = [str(site.get("site")) for site in sites if site.get("hosts_selected") is None]
+    if missing:
+        warnings.append(
+            "No sample selection file has been uploaded for: " + ", ".join(missing) + ". "
+            "The sample totals are left empty until every site has one."
+        )
+    return warnings
+
+
+def typed_validation(area: Any) -> Dict[str, Any]:
+    """Return the typed validation fields as they are, so each key exists before anything is typed."""
+
+    area = area if isinstance(area, Mapping) else {}
+    values: Dict[str, Any] = {key: area.get(key) for key in VALIDATED_COUNT_KEYS}
+    rows = area.get(VALIDATED_ROWS_KEY)
+    values[VALIDATED_ROWS_KEY] = (
+        [dict(row) for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
+    )
+    return values
+
+
+def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
+    """Work the sampler and access files into ``sample``, the access counts and ``warnings``.
+
+    The typed validation fields are handed back unchanged.
+    """
+
+    sample = build_sample(area, artifacts)
+    counts = access_counts(artifacts)
+    warnings = _sample_warnings(sample, context)
+    warning = access_warning(counts)
+    if warning:
+        warnings.append(warning)
+    values: Dict[str, Any] = {"sample": sample, "warnings": warnings}
+    values.update(counts)
+    values.update(typed_validation(area))
+    return values
+
+
+def _tagged(rows: Any, buckets: Mapping[str, str]) -> List[Any]:
+    tagged: List[Any] = []
+    for row in rows:
+        if isinstance(row, Mapping):
+            row = dict(row)
+            row["bucket"] = host_bucket(row.get("host"), buckets)
+        tagged.append(row)
+    return tagged
+
+
+def late_derive(
+    area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Tag each Nexpose host row with its sample bucket, matched on address.
+
+    Runs once the internal Nexpose export has filled ``top_hosts`` and
+    ``host_counts``. With no selection file the rows are left as they are.
+    """
+
+    if not upload_present(artifacts, SAMPLE_SELECTION):
+        return {}
+    buckets = sample_buckets(artifacts)
+    values: Dict[str, Any] = {}
+    for key in ("top_hosts", "host_counts"):
+        rows = area.get(key)
+        if isinstance(rows, list):
+            values[key] = _tagged(rows, buckets)
+    return values
+
+
+CARD: Dict[str, Any] = {
+    "intro": (
+        "Sample selection and credentialed access for the internal scan. "
+        "Upload each file once per Nexpose site, under the same site name."
+    ),
+    "sections": [
+        {"type": "warnings", "title": "Warnings", "path": "warnings"},
+        {
+            "type": "uploads",
+            "title": "Sample selection",
+            "keys": ["sample_selection", "sample_summary", "sample_exclusions"],
+        },
+        {
+            "type": "metrics",
+            "title": "Sample, all sites",
+            "items": [
+                {"path": "sample.hosts_discovered", "label": "Hosts discovered"},
+                {"path": "sample.hosts_eligible", "label": "Hosts eligible"},
+                {"path": "sample.hosts_selected", "label": "Hosts selected"},
+                {"path": "sample.required", "label": "Required"},
+                {"path": "sample.risk_flagged", "label": "Risk-flagged"},
+                {"path": "sample.random", "label": "Random"},
+            ],
+        },
+        {
+            "type": "table",
+            "title": "Sample by site",
+            "path": "sample.sites",
+            "empty": "No sample files uploaded yet.",
+            "columns": [
+                {"key": "site", "label": "Site"},
+                {"key": "hosts_discovered", "label": "Discovered"},
+                {"key": "hosts_eligible", "label": "Eligible"},
+                {"key": "hosts_selected", "label": "Selected"},
+                {"key": "required", "label": "Required"},
+                {"key": "risk_flagged", "label": "Risk-flagged"},
+                {"key": "random", "label": "Random"},
+                {"key": "seed", "label": "Engagement ID (seed)"},
+            ],
+        },
+        {
+            "type": "table",
+            "title": "Hosts excluded from the draw",
+            "path": "sample.exclusions",
+            "empty": "No exclusions.",
+            "columns": [
+                {"key": "site", "label": "Site"},
+                {"key": "host", "label": "Host"},
+                {"key": "type", "label": "Type"},
+                {"key": "reason", "label": "Reason"},
+            ],
+        },
+        {
+            "type": "fields",
+            "title": "Figures a summary file does not give",
+            "help": (
+                "Totals for the whole project. They are used only when the summary files do not give "
+                "the figure for every site."
+            ),
+            "fields": [
+                {"path": "sample.hosts_discovered_typed", "label": "Hosts discovered", "type": "number"},
+                {"path": "sample.hosts_eligible_typed", "label": "Hosts eligible", "type": "number"},
+            ],
+        },
+        {"type": "uploads", "title": "Credentialed access", "keys": ["access_report"]},
+        {
+            "type": "metrics",
+            "title": "Credentialed access, hosts",
+            "items": [
+                {"path": "access_full", "label": "Full"},
+                {"path": "access_limited", "label": "Limited"},
+                {"path": "access_failed", "label": "Failed"},
+                {"path": "access_not_assessed", "label": "Not assessed"},
+            ],
+        },
+        {
+            "type": "fields",
+            "title": "Validation by hand",
+            "flag": "validation",
+            "fields": [
+                {"path": "validated_tested", "label": "Vulnerabilities tested by hand", "type": "number"},
+                {"path": "validated_exploitable", "label": "Confirmed exploitable", "type": "number"},
+            ],
+        },
+        {
+            "type": "list",
+            "title": "Confirmed exploitable vulnerabilities",
+            "flag": "validation",
+            "path": VALIDATED_ROWS_KEY,
+            "add_label": "Add a confirmed vulnerability",
+            "help": "One row for each vulnerability confirmed. Say how it was confirmed; no passwords or keys.",
+            "fields": [
+                {"path": "host", "label": "Host", "type": "text", "max_length": HOST_MAX},
+                {"path": "vulnerability", "label": "Vulnerability", "type": "text"},
+                {"path": "how_confirmed", "label": "How it was confirmed", "type": "text"},
+            ],
+        },
+    ],
+}
+
+DEFINITIONS = (
+    OptionDefinition(
+        area="internal",
+        option="nexpose",
+        workbook_key=WORKBOOK_KEY,
+        label="Internal Nexpose",
+        uploads=(SAMPLE_SELECTION, SAMPLE_SUMMARY, SAMPLE_EXCLUSIONS, ACCESS_REPORT),
+        card=CARD,
+        derive=derive,
+        late_derive=late_derive,
+    ),
+)

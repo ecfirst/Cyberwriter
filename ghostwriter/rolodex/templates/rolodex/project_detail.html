@@ -300,7 +300,7 @@
               </div>
               <div class="modal-body">
                 <p class="small text-muted">
-                  Each of the 12 AD Attack Paths metrics is auto-scored 1-6 from the uploaded CSV data using the
+                  Each of the AD Attack Paths metrics is auto-scored 1-6 from the uploaded CSV data using the
                   rubric below. The "Total" is the aggregate of the individual check scores: the maximum score
                   across all checks, plus 0.5 (capped at 6) when two or more checks score 5 or higher, since an
                   attacker exploits the single easiest path rather than the average of all paths.
@@ -404,6 +404,12 @@
                         <td>Any ESC5, ESC6, ESC7, or ESC8</td>
                         <td>Multiple ESC5/6/7/8; or ESC5 on <code>NTAuthCertificates</code> alone; or ESC10 across all DCs with no ESC5/6/7/8 already present</td>
                       </tr>
+                      {% for rubric_row in attack_paths_new_rubric %}
+                      <tr>
+                        <td>{{ rubric_row.label }}</td>
+                        {% for cell in rubric_row.cells %}<td>{% if cell %}{{ cell }}{% else %}&mdash;{% endif %}</td>{% endfor %}
+                      </tr>
+                      {% endfor %}
                     </tbody>
                   </table>
                 </div>
@@ -514,6 +520,8 @@
         {{ project_scoping_weights_json|json_script:"project-scoping-weights" }}
         {{ project_scoping_config_json|json_script:"project-scoping-config" }}
         {{ ca_scope_json|json_script:"project-ca-scope" }}
+        {{ option_cards_json|json_script:"project-option-cards" }}
+        {{ attack_paths_extra_json|json_script:"project-attack-paths-extra" }}
         {{ risk_score_map_json|json_script:"project-risk-score-map" }}
         {{ scoring_config_json|json_script:"project-scoring-config" }}
         {{ ad_threshold_map_json|json_script:"project-ad-thresholds" }}
@@ -1119,6 +1127,7 @@
 {% block morescripts %}
   {{ block.super }}
   {% get_solo "commandcenter.ReportConfiguration" as report_config %}
+  <script src="{% static 'js/ca_option_cards.js' %}"></script>
   <script>
     const PROJECT_SCROLL_STORAGE_PREFIX = 'project-detail-scroll:';
 
@@ -1614,6 +1623,16 @@
           return (caScope.item_ids || []).indexOf(itemId) >= 0;
         };
         const CA_CLOUD_PLATFORM_OPTIONS = ['m365', 'azure', 'aws', 'oci', 'gcp'];
+        // Cards for the options described in rolodex/scoring, keyed by
+        // 'area.option'. Drawn by static/js/ca_option_cards.js. Empty on a
+        // project scoped by tier.
+        const optionCardSchemas = parseJsonScript('project-option-cards') || {};
+        const getOptionCardSchema = function(areaKey, subkey) {
+          return window.caOptionCards ? (optionCardSchemas[areaKey + '.' + subkey] || null) : null;
+        };
+        const buildOptionCardHolderId = function(areaKey, subkey) {
+          return 'option-card-' + areaKey + '-' + subkey;
+        };
         const riskScoreMap = parseJsonScript('project-risk-score-map') || {};
         const scoringConfig = parseJsonScript('project-scoring-config') || {};
         const toPositiveNumber = function(value, fallback) {
@@ -2089,6 +2108,22 @@
           {key: 'adcs_vulnerable_templates', label: 'ADCS Vulnerable Templates'},
           {key: 'adcs_ca_config', label: 'ADCS CA Config'},
         ];
+        // The ACL, identity and virtualization and backup metrics, and the
+        // context file, are listed by the server (ad_attack_paths_scoring.py).
+        const attackPathsExtra = (function() {
+          const node = document.getElementById('project-attack-paths-extra');
+          try {
+            return (node && JSON.parse(node.textContent)) || {};
+          } catch (error) {
+            return {};
+          }
+        })();
+        (attackPathsExtra.metrics || []).forEach(function(metric) {
+          ATTACK_PATHS_METRICS.push({
+            key: metric.key, label: metric.label, hint: metric.hint, unknown: !!metric.unknown,
+          });
+        });
+        const ATTACK_PATHS_CONTEXT_FILES = attackPathsExtra.context || [];
 
         function ensureAttackPathsState() {
           const attackPathsState = (workbookState && typeof workbookState.ad_attack_paths === 'object')
@@ -4688,15 +4723,16 @@
             return optionKey !== 'selected' && optionIsSelected(areaKey, optionKey);
           });
           if (areaKey === 'cloud') {
-            // A new-model project has one Cloud option per platform. Until each
-            // platform has a card of its own, the platforms in scope share the
-            // Cloud Management and IAM Management cards.
+            // A new-model project has one Cloud option per platform. A platform
+            // with a card of its own (its benchmark results) keeps it; the
+            // platforms in scope also share the Cloud Management and IAM
+            // Management cards, which hold the evidence files.
             const platforms = subkeys.filter(function(optionKey) {
               return CA_CLOUD_PLATFORM_OPTIONS.indexOf(optionKey) >= 0;
             });
             if (platforms.length) {
               subkeys = subkeys.filter(function(optionKey) {
-                return platforms.indexOf(optionKey) < 0;
+                return platforms.indexOf(optionKey) < 0 || !!getOptionCardSchema('cloud', optionKey);
               });
               ['cloud_management', 'iam_management'].forEach(function(optionKey) {
                 if (subkeys.indexOf(optionKey) < 0) {
@@ -4788,6 +4824,7 @@
               payload.areas[workbookKey] = fieldPayload;
             }
           });
+          collectOptionCardValues(areaKey, subkeys, payload.areas);
           if (subkeys.length) {
             payload.area_updates = {};
             payload.area_updates[areaKey] = collectAreaUpdatePayload(areaKey, subkeys);
@@ -4807,6 +4844,131 @@
             Object.assign(dataArtifactsState, artifacts);
           }
           syncUploadProcessingState();
+        };
+
+        // Option cards (rolodex/option_cards.py). One upload request and one
+        // removal request serve every file of every card.
+        const optionCardRenderOptions = function(areaKey, modalId) {
+          return {
+            reopenModalId: modalId,
+            forceCloseModalId: modalId,
+            afterRender: function() { updateWorkbookCardProgress(areaKey); },
+          };
+        };
+
+        const uploadOptionFile = function(optionId, uploadKey, file, scope, areaKey, modalId) {
+          if (!workbookUpdateUrl || !file) {
+            return Promise.resolve();
+          }
+          const formData = new FormData();
+          formData.append('option_upload', file);
+          formData.append('option', optionId);
+          formData.append('upload_key', uploadKey);
+          if (scope) {
+            formData.append('scope', scope);
+          }
+          return fetch(workbookUpdateUrl, {
+            method: 'POST',
+            headers: {'X-CSRFToken': getCsrfToken() || ''},
+            body: formData,
+          }).then(function(response) {
+            return parseWorkbookJsonResponse(response, 'Unable to upload the file');
+          }).then(function(data) {
+            handleWorkbookUpdateResponse(data, optionCardRenderOptions(areaKey, modalId));
+          }).catch(function(error) {
+            console.error(error);
+            alert(error.message || 'Unable to upload the file.');
+          });
+        };
+
+        const removeOptionFile = function(optionId, uploadKey, scope, areaKey, modalId) {
+          if (!workbookUpdateUrl) {
+            return Promise.resolve();
+          }
+          return fetch(workbookUpdateUrl, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() || ''},
+            body: JSON.stringify({remove_option_upload: {option: optionId, upload_key: uploadKey, scope: scope || null}}),
+          }).then(function(response) {
+            return parseWorkbookJsonResponse(response, 'Unable to remove the file');
+          }).then(function(data) {
+            handleWorkbookUpdateResponse(data, optionCardRenderOptions(areaKey, modalId));
+          }).catch(function(error) {
+            console.error(error);
+            alert(error.message || 'Unable to remove the file.');
+          });
+        };
+
+        // A document a card asks for is made on request and fetched with a
+        // POST, so it is never linked to or cached.
+        const downloadOptionDocument = function(url) {
+          return fetch(url, {
+            method: 'POST',
+            headers: {'X-CSRFToken': getCsrfToken() || ''},
+          }).then(function(response) {
+            if (!response.ok) {
+              return response.json().catch(function() { return {}; }).then(function(body) {
+                throw new Error(body.error || body.message || 'Unable to produce the document.');
+              });
+            }
+            const disposition = response.headers.get('Content-Disposition') || '';
+            const match = /filename="?([^";]+)"?/.exec(disposition);
+            return response.blob().then(function(blob) {
+              const link = document.createElement('a');
+              link.href = URL.createObjectURL(blob);
+              link.download = match ? match[1] : 'export.xlsx';
+              document.body.appendChild(link);
+              link.click();
+              document.body.removeChild(link);
+              setTimeout(function() { URL.revokeObjectURL(link.href); }, 1000);
+            });
+          }).catch(function(error) {
+            console.error(error);
+            alert(error.message || 'Unable to produce the document.');
+          });
+        };
+
+        const renderOptionCard = function(container, areaKey, subkey, modalId) {
+          const schema = getOptionCardSchema(areaKey, subkey);
+          // Nothing to draw when the project's depth leaves the card empty.
+          if (!schema || !(schema.sections || []).length) {
+            return;
+          }
+          const optionId = areaKey + '.' + subkey;
+          const holder = document.createElement('div');
+          holder.id = buildOptionCardHolderId(areaKey, subkey);
+          if (container.childNodes.length) {
+            holder.className = 'mt-3 pt-3 border-top';
+          }
+          const grades = workbookState.external_internal_grades || {};
+          const files = dataArtifactsState.option_upload_files || {};
+          window.caOptionCards.render(holder, schema, {
+            area: workbookState[schema.workbook_key] || {},
+            grade: (grades[areaKey] || {})[subkey] || {},
+            files: files[optionId] || {},
+            upload: function(uploadKey, file, scope) {
+              return uploadOptionFile(optionId, uploadKey, file, scope, areaKey, modalId);
+            },
+            remove: function(uploadKey, scope) {
+              return removeOptionFile(optionId, uploadKey, scope, areaKey, modalId);
+            },
+            download: downloadOptionDocument,
+          });
+          container.appendChild(holder);
+        };
+
+        const collectOptionCardValues = function(areaKey, subkeys, areasPayload) {
+          subkeys.forEach(function(subkey) {
+            const schema = getOptionCardSchema(areaKey, subkey);
+            const holder = document.getElementById(buildOptionCardHolderId(areaKey, subkey));
+            if (!schema || !holder) {
+              return;
+            }
+            const values = window.caOptionCards.serialize(holder.querySelector('.ca-option-card'));
+            areasPayload[schema.workbook_key] = window.caOptionCards.merge(
+              areasPayload[schema.workbook_key] || {}, values
+            );
+          });
         };
 
         const uploadAdCsv = function(file, domain, metric, areaKey, modalId) {
@@ -6577,9 +6739,13 @@
               wrapper.appendChild(
                 makeNumberGroup('Systems with out-of-date protection', domain.systems_ood, function(value) { domain.systems_ood = value; }),
               );
-              wrapper.appendChild(
-                makeNumberGroup('Connected to Open WiFi networks', domain.open_wifi, function(value) { domain.open_wifi = value; }),
-              );
+              // Open wireless network history is not collected from
+              // cloud-managed devices, so the field is left out in that mode.
+              if (((workbookState.endpoint || {}).endpoint_mode || '') !== 'cloud') {
+                wrapper.appendChild(
+                  makeNumberGroup('Connected to Open WiFi networks', domain.open_wifi, function(value) { domain.open_wifi = value; }),
+                );
+              }
 
               const usbGroup = document.createElement('div');
               usbGroup.className = 'form-group';
@@ -7243,9 +7409,83 @@
               };
 
               ATTACK_PATHS_METRICS.forEach(function(metric) {
-                metricsRow.appendChild(makeMetricGroup(metric.label, metric.key, metric.color));
+                const group = makeMetricGroup(metric.label, metric.key, metric.color);
+                if (metric.hint) {
+                  const hint = document.createElement('div');
+                  hint.className = 'small text-muted';
+                  hint.textContent = metric.hint;
+                  group.appendChild(hint);
+                }
+                const unknownRows = metric.unknown ? domain[metric.key + '_unknown'] : null;
+                if (typeof unknownRows === 'number' && unknownRows > 0) {
+                  const unknown = document.createElement('div');
+                  unknown.className = 'small text-warning';
+                  unknown.textContent = unknownRows + (unknownRows === 1 ? ' row' : ' rows')
+                    + ' could not be read by the script and ' + (unknownRows === 1 ? 'is' : 'are') + ' not scored.';
+                  group.appendChild(unknown);
+                }
+                metricsRow.appendChild(group);
               });
               wrapper.appendChild(metricsRow);
+
+              // A context file is stored and summarised, never scored.
+              ATTACK_PATHS_CONTEXT_FILES.forEach(function(contextFile) {
+                const block = document.createElement('div');
+                block.className = 'border-top pt-2 mt-1';
+                const row = document.createElement('div');
+                row.className = 'd-flex justify-content-between align-items-center flex-wrap';
+                const label = document.createElement('span');
+                label.className = 'font-weight-bold';
+                label.textContent = contextFile.label + ' (context, not scored)';
+                row.appendChild(label);
+                const input = document.createElement('input');
+                input.type = 'file';
+                input.accept = '.csv,text/csv';
+                input.className = 'd-none';
+                input.addEventListener('change', function(event) {
+                  if (event.target.files && event.target.files[0]) {
+                    uploadAttackPathsCsv(event.target.files[0], domain.domain || '', contextFile.key, areaKey, modalId);
+                    event.target.value = '';
+                  }
+                });
+                const buttons = document.createElement('div');
+                buttons.className = 'd-flex flex-wrap';
+                const uploadButton = document.createElement('button');
+                uploadButton.type = 'button';
+                uploadButton.className = 'btn btn-outline-primary btn-sm';
+                uploadButton.textContent = 'Upload CSV';
+                uploadButton.addEventListener('click', function() { input.click(); });
+                const removeButton = document.createElement('button');
+                removeButton.type = 'button';
+                removeButton.className = 'btn btn-outline-danger btn-sm ml-2';
+                removeButton.textContent = 'Remove CSV';
+                const fileName = getMetricFileName(contextFile.key);
+                removeButton.disabled = !fileName;
+                removeButton.addEventListener('click', function() {
+                  removeAttackPathsCsv(domain.domain || '', contextFile.key, areaKey, modalId);
+                });
+                buttons.appendChild(uploadButton);
+                buttons.appendChild(removeButton);
+                buttons.appendChild(input);
+                row.appendChild(buttons);
+                block.appendChild(row);
+                const info = document.createElement('div');
+                info.className = 'small text-muted mt-1';
+                if (fileName) {
+                  const parts = ['Uploaded: ' + fileName];
+                  if (typeof domain.virt_backup_computers === 'number') {
+                    parts.push(domain.virt_backup_computers + ' virtualization or backup systems');
+                    parts.push((domain.virt_backup_hypervisors || 0) + ' hypervisors');
+                    parts.push((domain.virt_backup_low_confidence || 0) + ' low-confidence matches to review before use');
+                    parts.push('ESXi hosts joined to the domain: ' + (domain.virt_backup_esxi_joined || 'No'));
+                  }
+                  info.textContent = parts.join('; ');
+                } else if (contextFile.hint) {
+                  info.textContent = contextFile.hint;
+                }
+                block.appendChild(info);
+                wrapper.appendChild(block);
+              });
 
               domainsContainer.appendChild(wrapper);
             });
@@ -7639,6 +7879,14 @@
             subkeys.forEach(function(subkey) {
               const col = document.createElement('div');
               col.className = getSubcardColumnClass(areaKey);
+              // An option card with many sections (uploads, metrics, scores)
+              // needs the width of the dialog; a short one, half of it.
+              const optionCardSchema = getOptionCardSchema(areaKey, subkey);
+              if (optionCardSchema) {
+                col.className = (optionCardSchema.sections || []).length > 5
+                  ? 'col-12 d-flex workbook-area-modal-col'
+                  : 'col-12 col-lg-6 d-flex workbook-area-modal-col';
+              }
               const subCard = document.createElement('div');
               subCard.className = 'card mb-3 flex-fill';
               const subHeader = document.createElement('div');
@@ -7746,12 +7994,13 @@
                 if (areaKey === 'internal' && subkey === 'sql') {
                   updateSqlUnsupportedCount(areaKey, subkey);
                 }
-              } else {
+              } else if (!getOptionCardSchema(areaKey, subkey)) {
                 const empty = document.createElement('p');
                 empty.className = 'mb-0';
                 empty.textContent = 'No workbook fields are available for this area yet.';
                 subBody.appendChild(empty);
               }
+              renderOptionCard(subBody, areaKey, subkey, modalId);
               if (areaKey === 'cloud' && subkey === 'cloud_management') {
                 const removeButton = document.createElement('button');
                 removeButton.type = 'button';
@@ -8395,6 +8644,66 @@
           return wrapper;
         };
 
+        // An option scored in code (rolodex/scoring). Its box is pre-filled
+        // with the computed score. A value the analyst types is sent as an
+        // override; the page posts every box on every save, so only a box
+        // marked edited may replace a computed score.
+        const buildComputedScoreNote = function(categoryKey, optionKey, input) {
+          const schema = optionCardSchemas[categoryKey + '.' + optionKey];
+          if (!schema || !schema.scored) {
+            return null;
+          }
+          const entry = ((workbookState.external_internal_grades || {})[categoryKey] || {})[optionKey] || {};
+          input.setAttribute('data-computed', '1');
+          input.addEventListener('input', function() {
+            input.setAttribute('data-edited', '1');
+            input.removeAttribute('data-reset');
+          });
+          const note = document.createElement('div');
+          note.className = 'small text-muted mb-2 workbook-score-computed-note';
+          const computed = typeof entry.computed_score === 'number' ? entry.computed_score : null;
+          const text = document.createElement('span');
+          if (entry.score_source === 'override') {
+            text.textContent = 'Set by the assessor'
+              + (entry.score_override_by ? ' (' + entry.score_override_by + ')' : '')
+              + '. Computed: ' + (computed === null ? 'not assessed' : computed) + '. ';
+            note.appendChild(text);
+            const reset = document.createElement('button');
+            reset.type = 'button';
+            reset.className = 'btn btn-link btn-sm p-0 align-baseline';
+            reset.textContent = 'Use computed';
+            reset.addEventListener('click', function() {
+              input.value = computed === null ? '' : computed;
+              input.removeAttribute('data-edited');
+              input.setAttribute('data-reset', '1');
+              updateTotalsAndGrades();
+            });
+            note.appendChild(reset);
+          } else {
+            text.textContent = computed === null
+              ? 'Computed from the uploaded evidence. Nothing has been assessed yet.'
+              : 'Computed from the uploaded evidence. Type a value to override it.';
+            note.appendChild(text);
+          }
+          return note;
+        };
+
+        const collectScoreOverrideFlags = function(attribute) {
+          const flagged = {};
+          document.querySelectorAll('.workbook-score-input[data-computed][' + attribute + ']').forEach(function(input) {
+            const category = input.getAttribute('data-category');
+            const option = input.getAttribute('data-option');
+            if (!category || !option) {
+              return;
+            }
+            if (!flagged[category]) {
+              flagged[category] = [];
+            }
+            flagged[category].push(option);
+          });
+          return flagged;
+        };
+
         const renderScoringGroups = function() {
           const container = document.getElementById('workbook-scoring-groups');
           if (!container) {
@@ -8457,6 +8766,10 @@
               inputWrapper.appendChild(input);
               group.appendChild(inputWrapper);
               cardBody.appendChild(group);
+              const computedNote = buildComputedScoreNote(categoryKey, optionKey, input);
+              if (computedNote) {
+                cardBody.appendChild(computedNote);
+              }
             });
 
             const totalRow = document.createElement('div');
@@ -8884,7 +9197,11 @@
         const saveScoringButton = document.getElementById('saveScoringWorkbookData');
         if (saveScoringButton) {
           saveScoringButton.addEventListener('click', function() {
-            const payload = {scores: getScoresFromInputs()};
+            const payload = {
+              scores: getScoresFromInputs(),
+              score_overrides: collectScoreOverrideFlags('data-edited'),
+              score_resets: collectScoreOverrideFlags('data-reset'),
+            };
             runWithButtonLoading(saveScoringButton, 'Saving...', function() {
               return submitWorkbookUpdate(payload, function() {
                 $('#workbookScoringModal').modal('hide');

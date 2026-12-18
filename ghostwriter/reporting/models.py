@@ -1166,12 +1166,20 @@ class ScopingWeightCategory(models.Model):
             ),
             (
                 "internal",
+                # The first eight sum to 1. The database benchmark is an
+                # add-on: 0.0870 is 0.08 of the total once it is in scope and
+                # the weights are scaled to sum to 1.
                 OrderedDict(
                     (
-                        ("nexpose", Decimal("0.5")),
-                        ("endpoint", Decimal("0.27")),
-                        ("snmp", Decimal("0.12")),
-                        ("sql", Decimal("0.11")),
+                        ("nexpose", Decimal("0.32")),
+                        ("endpoint", Decimal("0.16")),
+                        ("virt_backup", Decimal("0.16")),
+                        ("shares", Decimal("0.11")),
+                        ("system_configuration", Decimal("0.10")),
+                        ("snmp", Decimal("0.07")),
+                        ("sql", Decimal("0.06")),
+                        ("iot_iomt", Decimal("0.02")),
+                        ("db_benchmark", Decimal("0.0870")),
                     )
                 ),
             ),
@@ -1179,9 +1187,10 @@ class ScopingWeightCategory(models.Model):
                 "iam",
                 OrderedDict(
                     (
-                        ("ad", Decimal("0.375")),
-                        ("ad_attack_paths", Decimal("0.375")),
-                        ("password", Decimal("0.25")),
+                        ("ad", Decimal("0.30")),
+                        ("ad_attack_paths", Decimal("0.30")),
+                        ("entra_identity", Decimal("0.20")),
+                        ("password", Decimal("0.20")),
                     )
                 ),
             ),
@@ -1191,7 +1200,13 @@ class ScopingWeightCategory(models.Model):
             ),
             (
                 "firewall",
-                OrderedDict((("configuration", Decimal("0.6")), ("os", Decimal("0.4")))),
+                OrderedDict(
+                    (
+                        ("configuration", Decimal("0.40")),
+                        ("os", Decimal("0.30")),
+                        ("rules", Decimal("0.30")),
+                    )
+                ),
             ),
             (
                 "cloud",
@@ -1200,6 +1215,12 @@ class ScopingWeightCategory(models.Model):
                         ("iam_management", Decimal("0.4")),
                         ("cloud_management", Decimal("0.4")),
                         ("system_configuration", Decimal("0.2")),
+                        # One benchmark per platform, each of equal weight.
+                        ("m365", Decimal("0.2")),
+                        ("azure", Decimal("0.2")),
+                        ("aws", Decimal("0.2")),
+                        ("oci", Decimal("0.2")),
+                        ("gcp", Decimal("0.2")),
                     )
                 ),
             ),

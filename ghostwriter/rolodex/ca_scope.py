@@ -979,10 +979,18 @@ def _attribute_adjustments(
 
 
 # Answers from an engagement package that Cyberwriter keeps, by question id,
-# with the kind of value each must hold: "bool", "int" or "text". Nothing is
-# kept that is not listed here. The list is empty until a card or a report
-# reads one: add the id with the feature that needs it.
-PACKAGE_ANSWER_SCHEMA: Dict[str, str] = {}
+# with the kind of value each must hold: "bool", "int", "text" or
+# "backup_questionnaire". Nothing is kept that is not listed here: add an id
+# with the feature that needs it.
+#
+# The backup questionnaire answers (BKQ-01 to BKQ-16) feed the backup controls
+# of the Virtualization & Backup card. Each is an object, and is kept only as
+# far as ``backup_questionnaire.clean_answers`` accepts it: the fields and
+# stored values the questionnaire defines, with free text capped.
+PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE = "backup_questionnaire"
+PACKAGE_ANSWER_SCHEMA: Dict[str, str] = {
+    f"BKQ-{number:02d}": PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE for number in range(1, 17)
+}
 _PACKAGE_TEXT_MAX = 200
 
 
@@ -1006,6 +1014,12 @@ def clean_package_answers(value: Any) -> Tuple[Dict[str, Any], int]:
                 kept[question_id] = answer
         elif kind == "text" and isinstance(answer, str) and len(answer) <= _PACKAGE_TEXT_MAX:
             kept[question_id] = _clean(answer, _PACKAGE_TEXT_MAX)
+        elif kind == PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE and isinstance(answer, Mapping):
+            from ghostwriter.rolodex import backup_questionnaire
+
+            cleaned = backup_questionnaire.clean_answers({question_id: answer}).get(question_id)
+            if cleaned:
+                kept[question_id] = cleaned
     return kept, len(value) - len(kept)
 
 

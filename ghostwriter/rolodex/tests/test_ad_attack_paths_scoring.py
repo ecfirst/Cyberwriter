@@ -2,6 +2,7 @@
 
 from django.test import SimpleTestCase
 
+from ghostwriter.rolodex import ad_attack_paths_scoring as aap
 from ghostwriter.rolodex.ad_attack_paths_scoring import (
     compute_aggregate,
     count_laps_not_covered,
@@ -379,3 +380,989 @@ class ScoreAttackPathsRollupTests(SimpleTestCase):
     def test_missing_inputs_does_not_raise(self):
         result = score_attack_paths(None, None, None)
         self.assertEqual(result["aggregate"], 1.0)
+
+
+# ---------------------------------------------------------------------------
+# The ACL / identity metrics and the virtualization and backup metrics
+# ---------------------------------------------------------------------------
+
+_DOMAIN_DN = "DC=corp,DC=example,DC=com"
+_DOMAIN_SID = "S-1-5-21-1111111111-2222222222-3333333333"
+_SYNC_NOTE = "Entra Connect sync account (server: SYNC01)"
+
+
+def _dcsync_row(capable="Yes", note="Unexpected", principal="svc-repl"):
+    return {
+        "Domain": _DOMAIN_DN,
+        "Principal": f"{principal} ({_DOMAIN_SID}-1601)",
+        "GetChanges": "Yes",
+        "GetChangesAll": capable,
+        "GetChangesFiltered": "No",
+        "DCSyncCapable": capable,
+        "Inherited": "No",
+        "Note": note,
+    }
+
+
+class DnToDnsTests(SimpleTestCase):
+    def test_joins_the_dc_components(self):
+        self.assertEqual(aap.dn_to_dns("DC=corp,DC=example,DC=com"), "corp.example.com")
+        self.assertEqual(aap.dn_to_dns(" dc=Child , DC=Corp,DC=Example "), "child.corp.example")
+
+    def test_text_that_is_not_a_distinguished_name_gives_nothing(self):
+        self.assertEqual(aap.dn_to_dns("DC01.corp.example.com"), "")
+        self.assertEqual(aap.dn_to_dns("DC01"), "")
+        self.assertEqual(aap.dn_to_dns(""), "")
+        self.assertEqual(aap.dn_to_dns(None), "")
+
+
+class DomainFilterTests(SimpleTestCase):
+    def test_two_domain_file_keeps_only_the_selected_domain(self):
+        rows = [
+            {"Domain": "DC=corp,DC=example,DC=com", "Setting": "MachineAccountQuota"},
+            {"Domain": "DC=child,DC=corp,DC=example,DC=com", "Setting": "MachineAccountQuota"},
+            {"Domain": "dc=CORP,dc=Example,dc=Com", "Setting": "KrbtgtPasswordAgeDays"},
+        ]
+        kept = aap.filter_rows_for_domain(rows, "Corp.Example.com")
+        self.assertEqual([row["Setting"] for row in kept], ["MachineAccountQuota", "KrbtgtPasswordAgeDays"])
+        child = aap.filter_rows_for_domain(rows, "child.corp.example.com")
+        self.assertEqual(len(child), 1)
+
+    def test_row_whose_domain_is_not_a_distinguished_name_is_kept(self):
+        rows = [
+            {"Domain": "DC01.corp.example.com", "Setting": "MachineAccountQuota"},
+            {"Domain": "", "Setting": "KrbtgtPasswordAgeDays"},
+            {"Domain": "DC=other,DC=example", "Setting": "AdministratorEnabled"},
+        ]
+        kept = aap.filter_rows_for_domain(rows, "corp.example.com")
+        self.assertEqual(len(kept), 2)
+
+    def test_file_without_the_column_is_not_filtered(self):
+        rows = [{"DC": "DC01", "Setting": "LLMNR"}, {"DC": "DC02", "Setting": "LLMNR"}]
+        self.assertEqual(aap.filter_rows_for_domain(rows, "corp.example.com"), rows)
+
+    def test_missing_rows_give_an_empty_list(self):
+        self.assertEqual(aap.filter_rows_for_domain(None, "corp.example.com"), [])
+
+    def test_domains_in_rows_lists_what_the_file_holds(self):
+        rows = [
+            {"Domain": "DC=corp,DC=example"},
+            {"Domain": "DC=child,DC=corp,DC=example"},
+            {"Domain": "DC=CORP,DC=example"},
+            {"Domain": "DC01"},
+        ]
+        self.assertEqual(aap.domains_in_rows(rows), ["child.corp.example", "corp.example"])
+
+    def test_filtered_keys_are_the_files_with_a_domain_column(self):
+        self.assertNotIn("dc_legacy_protocols", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
+        self.assertIn("dcsync_rights", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
+        self.assertIn("virt_backup_inventory", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
+        self.assertEqual(len(aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS), 8)
+
+
+class DcsyncRightsScoringTests(SimpleTestCase):
+    def test_no_rows(self):
+        self.assertEqual(aap.score_dcsync_rights([]), 1)
+        self.assertEqual(aap.count_dcsync_rights([]), 0)
+
+    def test_single_entra_connect_account_scores_two_and_is_not_counted(self):
+        rows = [_dcsync_row(note=_SYNC_NOTE, principal="MSOL_0a1b2c3d4e5f")]
+        self.assertEqual(aap.score_dcsync_rights(rows), 2)
+        self.assertEqual(aap.count_dcsync_rights(rows), 0)
+
+    def test_partial_replication_rights_only(self):
+        rows = [_dcsync_row(capable="No")]
+        self.assertEqual(aap.score_dcsync_rights(rows), 2)
+        self.assertEqual(aap.count_dcsync_rights(rows), 0)
+
+    def test_two_entra_connect_accounts(self):
+        rows = [
+            _dcsync_row(note=_SYNC_NOTE, principal="MSOL_0a1b2c3d4e5f"),
+            _dcsync_row(note=_SYNC_NOTE, principal="MSOL_9f8e7d6c5b4a"),
+        ]
+        self.assertEqual(aap.score_dcsync_rights(rows), 3)
+        self.assertEqual(aap.count_dcsync_rights(rows), 0)
+
+    def test_one_unexpected_capable_principal(self):
+        rows = [_dcsync_row()]
+        self.assertEqual(aap.score_dcsync_rights(rows), 6)
+        self.assertEqual(aap.count_dcsync_rights(rows), 1)
+
+    def test_unexpected_principal_beats_entra_connect_accounts(self):
+        rows = [_dcsync_row(note=_SYNC_NOTE), _dcsync_row(note=_SYNC_NOTE), _dcsync_row()]
+        self.assertEqual(aap.score_dcsync_rights(rows), 6)
+        self.assertEqual(aap.count_dcsync_rights(rows), 1)
+
+    def test_values_match_ignoring_case_and_spaces(self):
+        rows = [_dcsync_row(capable=" yes ", note=" unexpected ")]
+        self.assertEqual(aap.score_dcsync_rights(rows), 6)
+
+    def test_capable_row_with_an_undocumented_note_is_unexpected(self):
+        rows = [_dcsync_row(note="")]
+        self.assertEqual(aap.score_dcsync_rights(rows), 6)
+        self.assertEqual(aap.count_dcsync_rights(rows), 1)
+
+
+def _acl_row(principal, right, applies_to="-", target_type="DomainRoot"):
+    return {
+        "Domain": _DOMAIN_DN,
+        "TargetType": target_type,
+        "Target": "DC=corp,DC=example,DC=com",
+        "Principal": principal,
+        "Right": right,
+        "AppliesTo": applies_to,
+        "Inherited": "No",
+    }
+
+
+class Tier0AclExposureScoringTests(SimpleTestCase):
+    def test_no_rows(self):
+        self.assertEqual(aap.score_tier0_acl_exposure([]), 1)
+
+    def test_account_operators_create_child_on_dc_ou(self):
+        rows = [_acl_row("Account Operators (S-1-5-32-548)", "CreateChild", "bf967a86", "DCOU")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 2)
+
+    def test_user_can_write_spn_on_privileged_user(self):
+        rows = [
+            _acl_row(
+                f"jsmith ({_DOMAIN_SID}-1105)", "WriteProperty", "servicePrincipalName", "PrivilegedUser"
+            )
+        ]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 4)
+
+    def test_creator_owns_privileged_user(self):
+        rows = [_acl_row(f"creator ({_DOMAIN_SID}-2000)", "Owner", "-", "PrivilegedUser")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 4)
+
+    def test_exchange_group_write_dacl_on_domain_root(self):
+        rows = [_acl_row(f"Exchange Windows Permissions ({_DOMAIN_SID}-1121)", "WriteDacl")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 5)
+
+    def test_user_can_link_gpo_on_domain_root(self):
+        rows = [_acl_row(f"gpoadmin ({_DOMAIN_SID}-1130)", "WriteProperty", "gPLink")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 5)
+
+    def test_user_write_dacl_on_adminsdholder(self):
+        rows = [_acl_row(f"helpdesk ({_DOMAIN_SID}-1140)", "WriteDacl", "-", "AdminSDHolder")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 6)
+
+    def test_authenticated_users_create_child_on_dc_ou(self):
+        rows = [_acl_row("S-1-5-11", "CreateChild", "bf967a86", "DCOU")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 6)
+
+    def test_unresolved_sid_generic_all_on_privileged_group(self):
+        rows = [_acl_row(f"{_DOMAIN_SID}-4711", "GenericAll", "-", "PrivilegedGroup")]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 6)
+
+    def test_metric_is_the_worst_row(self):
+        rows = [
+            _acl_row("Backup Operators (S-1-5-32-551)", "GenericAll"),
+            _acl_row(f"Organization Management ({_DOMAIN_SID}-1150)", "CreateChild", "bf967a86", "DCOU"),
+        ]
+        self.assertEqual(aap.score_tier0_acl_exposure(rows), 4)
+
+    def test_principal_classes(self):
+        self.assertEqual(aap.classify_tier0_principal("Everyone (S-1-1-0)"), "broad")
+        self.assertEqual(aap.classify_tier0_principal(f"Domain Users ({_DOMAIN_SID}-513)"), "broad")
+        self.assertEqual(aap.classify_tier0_principal(f"{_DOMAIN_SID}-515"), "broad")
+        self.assertEqual(aap.classify_tier0_principal("Print Operators (S-1-5-32-550)"), "operators")
+        self.assertEqual(
+            aap.classify_tier0_principal(f"exchange trusted subsystem ({_DOMAIN_SID}-1119)"), "exchange"
+        )
+        self.assertEqual(aap.classify_tier0_principal(f"svc-exchange ({_DOMAIN_SID}-1513)"), "other")
+        self.assertEqual(aap.classify_tier0_principal(""), "other")
+
+    def test_right_classes(self):
+        for right in ("GenericAll", "GenericWrite", "WriteDacl", "WriteOwner"):
+            self.assertEqual(aap.classify_tier0_right(right), "direct")
+        for applies_to in (
+            "All properties",
+            "member",
+            "msDS-KeyCredentialLink",
+            "msDS-AllowedToActOnBehalfOfOtherIdentity",
+        ):
+            self.assertEqual(aap.classify_tier0_right("WriteProperty", applies_to), "direct")
+        self.assertEqual(aap.classify_tier0_right("Self", "member"), "direct")
+        self.assertEqual(aap.classify_tier0_right("ExtendedRight", "User-Force-Change-Password"), "direct")
+        self.assertEqual(aap.classify_tier0_right("ExtendedRight", "All extended rights"), "direct")
+        self.assertEqual(aap.classify_tier0_right("Owner", "-", "Tier0GPO"), "direct")
+        self.assertEqual(aap.classify_tier0_right("WriteProperty", "gPLink"), "link")
+        self.assertEqual(aap.classify_tier0_right("WriteProperty", "servicePrincipalName"), "indirect")
+        self.assertEqual(aap.classify_tier0_right("CreateChild", "bf967a86"), "indirect")
+        self.assertEqual(aap.classify_tier0_right("Owner", "-", "PrivilegedUser"), "indirect")
+
+    def test_pairing_the_table_does_not_name_takes_the_lowest_class(self):
+        self.assertEqual(aap.classify_tier0_right("WriteProperty", "description"), "indirect")
+        self.assertEqual(aap.classify_tier0_right("SomethingNew"), "indirect")
+
+
+def _setting_row(setting, value, finding, domain=_DOMAIN_DN):
+    return {"Domain": domain, "Setting": setting, "Value": value, "Finding": finding, "Detail": ""}
+
+
+class DomainSettingsScoringTests(SimpleTestCase):
+    def test_no_yes_rows(self):
+        rows = [
+            _setting_row("MachineAccountQuota", "0", "No"),
+            _setting_row("AdministratorEnabled", "True", "Info"),
+            _setting_row("KrbtgtPasswordAgeDays", "-", "Unknown"),
+        ]
+        self.assertEqual(aap.score_domain_settings(rows), 1)
+        self.assertEqual(aap.count_domain_settings(rows), 0)
+        self.assertEqual(aap.unknown_count("domain_settings", rows), 1)
+
+    def test_no_rows(self):
+        self.assertEqual(aap.score_domain_settings([]), 1)
+
+    def test_machine_account_quota(self):
+        rows = [_setting_row("MachineAccountQuota", "10", "Yes")]
+        self.assertEqual(aap.score_domain_settings(rows), 4)
+        self.assertEqual(aap.count_domain_settings(rows), 1)
+
+    def test_krbtgt_password_age_tiers(self):
+        for value, expected in (("300", 3), ("365", 3), ("900", 4), ("1095", 4), ("1500", 5)):
+            rows = [_setting_row("KrbtgtPasswordAgeDays", value, "Yes")]
+            self.assertEqual(aap.score_domain_settings(rows), expected, value)
+
+    def test_rodc_krbtgt_password_age(self):
+        rows = [_setting_row("RODCKrbtgtPasswordAgeDays", "2000", "Yes")]
+        self.assertEqual(aap.score_domain_settings(rows), 3)
+
+    def test_administrator_password_age_with_account_enabled(self):
+        rows = [
+            _setting_row("AdministratorPasswordAgeDays", "500", "Yes"),
+            _setting_row("AdministratorEnabled", "True", "Info"),
+        ]
+        self.assertEqual(aap.score_domain_settings(rows), 4)
+        self.assertEqual(aap.count_domain_settings(rows), 1)
+
+    def test_administrator_password_age_tiers(self):
+        disabled = _setting_row("AdministratorEnabled", "False", "Info")
+        enabled = _setting_row("AdministratorEnabled", "True", "Info")
+        young = _setting_row("AdministratorPasswordAgeDays", "500", "Yes")
+        old = _setting_row("AdministratorPasswordAgeDays", "1200", "Yes")
+        self.assertEqual(aap.score_domain_settings([young, disabled]), 3)
+        self.assertEqual(aap.score_domain_settings([old, disabled]), 4)
+        self.assertEqual(aap.score_domain_settings([old, enabled]), 5)
+
+    def test_enabled_administrator_of_another_domain_adds_nothing(self):
+        rows = [
+            _setting_row("AdministratorPasswordAgeDays", "500", "Yes"),
+            _setting_row("AdministratorEnabled", "True", "Info", domain="DC=other,DC=example"),
+        ]
+        self.assertEqual(aap.score_domain_settings(rows), 3)
+
+    def test_value_that_is_not_a_number_takes_the_lowest_tier(self):
+        rows = [_setting_row("KrbtgtPasswordAgeDays", "N/A", "Yes")]
+        self.assertEqual(aap.score_domain_settings(rows), 3)
+
+
+def _trust_row(findings, direction="BiDirectional", partner="partner.example"):
+    return {
+        "Domain": _DOMAIN_DN,
+        "TrustPartner": partner,
+        "Direction": direction,
+        "TrustType": "Uplevel",
+        "TrustAttributes": "0x8 (FOREST_TRANSITIVE)",
+        "IntraForest": "No",
+        "SIDFiltering": "Enabled",
+        "SelectiveAuth": "No",
+        "Findings": findings,
+    }
+
+
+class TrustsScoringTests(SimpleTestCase):
+    def test_only_intra_forest_rows(self):
+        rows = [_trust_row("-"), _trust_row("-", partner="child.corp.example.com")]
+        self.assertEqual(aap.score_trusts(rows), 1)
+        self.assertEqual(aap.count_trusts(rows), 0)
+
+    def test_no_rows(self):
+        self.assertEqual(aap.score_trusts([]), 1)
+
+    def test_informational_token_only(self):
+        rows = [_trust_row("Info: no selective authentication")]
+        self.assertEqual(aap.score_trusts(rows), 1)
+        self.assertEqual(aap.count_trusts(rows), 0)
+
+    def test_rc4_only(self):
+        rows = [_trust_row("RC4 only")]
+        self.assertEqual(aap.score_trusts(rows), 3)
+        self.assertEqual(aap.count_trusts(rows), 1)
+
+    def test_sid_filtering_disabled_on_inbound_trust(self):
+        self.assertEqual(aap.score_trusts([_trust_row("SID filtering disabled", "Inbound")]), 3)
+
+    def test_sid_filtering_disabled_on_bidirectional_trust(self):
+        rows = [_trust_row("SID filtering disabled; RC4 only", "BiDirectional")]
+        self.assertEqual(aap.score_trusts(rows), 5)
+        self.assertEqual(aap.count_trusts(rows), 1)
+
+    def test_two_trusts_each_scoring_five(self):
+        rows = [
+            _trust_row("SID filtering disabled", "Outbound", "one.example"),
+            _trust_row("TGT delegation enabled across the trust", "Inbound", "two.example"),
+        ]
+        self.assertEqual(aap.score_trusts(rows), 6)
+        self.assertEqual(aap.count_trusts(rows), 2)
+
+    def test_forest_trust_treated_as_external_follows_direction(self):
+        token = "Forest trust treated as external"
+        self.assertEqual(aap.score_trusts([_trust_row(token, "Outbound")]), 5)
+        self.assertEqual(aap.score_trusts([_trust_row(token, "Inbound")]), 3)
+
+    def test_informational_token_beside_a_finding_does_not_change_the_score(self):
+        rows = [_trust_row("RC4 only; Info: no selective authentication", "Inbound")]
+        self.assertEqual(aap.score_trusts(rows), 3)
+        self.assertEqual(aap.count_trusts(rows), 1)
+
+
+_DC_SETTINGS = (
+    "LmCompatibilityLevel",
+    "NoLMHash",
+    "LLMNR",
+    "mDNS",
+    "NetBIOS-NS",
+    "LdapChannelBinding",
+    "PrintSpooler",
+)
+
+
+def _dc_rows(dc, findings=None, values=None, read_method="PSRemoting"):
+    """Seven rows for one DC; ``findings`` and ``values`` are per setting, default ``No`` and ``-``."""
+
+    findings = findings or {}
+    values = values or {}
+    rows = []
+    for setting in _DC_SETTINGS:
+        default = "Info" if setting == "mDNS" else "No"
+        rows.append(
+            {
+                "DC": dc,
+                "Setting": setting,
+                "Value": values.get(setting, "-"),
+                "Finding": findings.get(setting, default),
+                "Detail": "",
+                "ReadMethod": read_method,
+            }
+        )
+    return rows
+
+
+def _unread_dc_rows(dc):
+    return _dc_rows(dc, {setting: "Unknown" for setting in _DC_SETTINGS}, read_method="Failed")
+
+
+class DcLegacyProtocolsScoringTests(SimpleTestCase):
+    def test_all_no(self):
+        rows = _dc_rows("DC01") + _dc_rows("DC02")
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 1)
+        self.assertEqual(aap.count_dc_legacy_protocols(rows), 0)
+        self.assertEqual(aap.unknown_count("dc_legacy_protocols", rows), 0)
+
+    def test_llmnr_on_one_of_two_dcs(self):
+        rows = _dc_rows("DC01", {"LLMNR": "Yes"}) + _dc_rows("DC02")
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 2)
+        self.assertEqual(aap.count_dc_legacy_protocols(rows), 1)
+
+    def test_llmnr_on_all_dcs(self):
+        rows = _dc_rows("DC01", {"LLMNR": "Yes"}) + _dc_rows("DC02", {"LLMNR": "Yes"})
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 3)
+        self.assertEqual(aap.count_dc_legacy_protocols(rows), 2)
+
+    def test_netbios_tiers(self):
+        some = _dc_rows("DC01", {"NetBIOS-NS": "Yes"}) + _dc_rows("DC02")
+        every = _dc_rows("DC01", {"NetBIOS-NS": "Yes"}) + _dc_rows("DC02", {"NetBIOS-NS": "Yes"})
+        self.assertEqual(aap.score_dc_legacy_protocols(some), 2)
+        self.assertEqual(aap.score_dc_legacy_protocols(every), 3)
+
+    def test_ldap_channel_binding_tiers(self):
+        some = _dc_rows("DC01", {"LdapChannelBinding": "Yes"}) + _dc_rows("DC02")
+        every = _dc_rows("DC01", {"LdapChannelBinding": "Yes"}) + _dc_rows(
+            "DC02", {"LdapChannelBinding": "Yes"}
+        )
+        self.assertEqual(aap.score_dc_legacy_protocols(some), 3)
+        self.assertEqual(aap.score_dc_legacy_protocols(every), 4)
+
+    def test_all_dcs_means_the_dcs_that_could_be_read(self):
+        rows = _dc_rows("DC01", {"LLMNR": "Yes"}) + _unread_dc_rows("DC02")
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 3)
+        self.assertEqual(aap.unknown_count("dc_legacy_protocols", rows), 1)
+
+    def test_print_spooler(self):
+        rows = _dc_rows("DC01", {"PrintSpooler": "Yes"}) + _dc_rows("DC02")
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 4)
+
+    def test_lm_compatibility_level_not_set(self):
+        rows = _dc_rows("DC01", {"LmCompatibilityLevel": "Yes"}, {"LmCompatibilityLevel": "Not set"})
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 4)
+
+    def test_lm_compatibility_level_three_or_four(self):
+        for value in ("3", "4"):
+            rows = _dc_rows("DC01", {"LmCompatibilityLevel": "Yes"}, {"LmCompatibilityLevel": value})
+            self.assertEqual(aap.score_dc_legacy_protocols(rows), 4, value)
+
+    def test_lm_compatibility_level_two_or_lower(self):
+        for value in ("0", "1", "2"):
+            rows = _dc_rows("DC01", {"LmCompatibilityLevel": "Yes"}, {"LmCompatibilityLevel": value})
+            rows += _dc_rows("DC02")
+            self.assertEqual(aap.score_dc_legacy_protocols(rows), 5, value)
+
+    def test_no_lm_hash(self):
+        rows = _dc_rows("DC01", {"NoLMHash": "Yes"}, {"NoLMHash": "0"})
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 5)
+
+    def test_every_row_unknown(self):
+        rows = _unread_dc_rows("DC01") + _unread_dc_rows("DC02") + _unread_dc_rows("DC03")
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 1)
+        self.assertEqual(aap.count_dc_legacy_protocols(rows), 0)
+        self.assertEqual(aap.unknown_count("dc_legacy_protocols", rows), 3)
+
+    def test_mdns_is_never_scored_or_counted(self):
+        rows = _dc_rows("DC01", {"mDNS": "Yes"})
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 1)
+        self.assertEqual(aap.count_dc_legacy_protocols(rows), 0)
+
+    def test_metric_is_the_worst_setting(self):
+        rows = _dc_rows("DC01", {"LLMNR": "Yes", "PrintSpooler": "Yes"}) + _dc_rows("DC02")
+        self.assertEqual(aap.score_dc_legacy_protocols(rows), 4)
+        self.assertEqual(aap.count_dc_legacy_protocols(rows), 2)
+
+
+def _footprint_row(kind, finding="Info", days="-", name="MSOL_0a1b2c3d4e5f"):
+    detail = "Entra Connect server: SYNC01; created 2021-03-04" if kind == "SyncAccount" else ""
+    return {
+        "Domain": _DOMAIN_DN,
+        "Object": name,
+        "Type": kind,
+        "Detail": detail,
+        "PasswordLastSet": "-",
+        "DaysSincePwdSet": days,
+        "Finding": finding,
+    }
+
+
+class EntraConnectFootprintScoringTests(SimpleTestCase):
+    def test_no_rows(self):
+        self.assertEqual(aap.score_entra_connect_footprint([]), 1)
+        self.assertEqual(aap.count_entra_connect_footprint([]), 0)
+
+    def test_one_sync_account_and_the_hybrid_join_scp(self):
+        rows = [_footprint_row("SyncAccount"), _footprint_row("HybridJoinSCP")]
+        self.assertEqual(aap.score_entra_connect_footprint(rows), 1)
+        self.assertEqual(aap.count_entra_connect_footprint(rows), 0)
+
+    def test_two_sync_accounts(self):
+        rows = [_footprint_row("SyncAccount"), _footprint_row("SyncAccount", name="MSOL_9f8e7d6c5b4a")]
+        self.assertEqual(aap.score_entra_connect_footprint(rows), 2)
+        self.assertEqual(aap.count_entra_connect_footprint(rows), 0)
+
+    def test_seamless_sso_key_200_days_old(self):
+        rows = [_footprint_row("SyncAccount"), _footprint_row("SeamlessSSO", "Yes", "200", "AZUREADSSOACC")]
+        self.assertEqual(aap.score_entra_connect_footprint(rows), 3)
+        self.assertEqual(aap.count_entra_connect_footprint(rows), 1)
+
+    def test_seamless_sso_key_900_days_old(self):
+        rows = [_footprint_row("SeamlessSSO", "Yes", "900", "AZUREADSSOACC")]
+        self.assertEqual(aap.score_entra_connect_footprint(rows), 4)
+
+    def test_seamless_sso_boundary_and_unreadable_age(self):
+        self.assertEqual(
+            aap.score_entra_connect_footprint([_footprint_row("SeamlessSSO", "Yes", "365")]), 3
+        )
+        self.assertEqual(
+            aap.score_entra_connect_footprint([_footprint_row("SeamlessSSO", "Yes", "N/A")]), 3
+        )
+
+    def test_seamless_sso_that_is_not_a_finding_scores_low(self):
+        rows = [_footprint_row("SeamlessSSO", "No", "12", "AZUREADSSOACC")]
+        self.assertEqual(aap.score_entra_connect_footprint(rows), 1)
+
+    def test_unknown_rows_are_counted_apart(self):
+        rows = [_footprint_row("SeamlessSSO", "Unknown", "-", "AZUREADSSOACC")]
+        self.assertEqual(aap.score_entra_connect_footprint(rows), 1)
+        self.assertEqual(aap.unknown_count("entra_connect_footprint", rows), 1)
+
+
+def _esx_row(group="ESX Admins", exists="Yes", member="-", member_type="-", finding="Info"):
+    return {
+        "Domain": _DOMAIN_DN,
+        "Group": group,
+        "Exists": exists,
+        "Member": member,
+        "MemberType": member_type,
+        "Finding": finding,
+        "Detail": "",
+    }
+
+
+def _esx_member_rows(n, finding="Yes"):
+    return [
+        _esx_row(
+            member=f"CN=user{index},OU=Staff,DC=corp,DC=example,DC=com", member_type="user", finding=finding
+        )
+        for index in range(n)
+    ]
+
+
+def _esx_missing_rows(finding):
+    return [
+        _esx_row(group=name, exists="No", finding=finding)
+        for name in ("ESX Admins", "ESXi Admins", "ESX Admin")
+    ]
+
+
+def _account_operators_row(member="(no members)"):
+    return _esx_row(group="Account Operators", member=member)
+
+
+class EsxAdminsGroupScoringTests(SimpleTestCase):
+    def test_only_info_rows(self):
+        rows = _esx_missing_rows("Info") + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 1)
+        self.assertEqual(aap.count_esx_admins_group(rows), 0)
+
+    def test_no_rows(self):
+        self.assertEqual(aap.score_esx_admins_group([]), 1)
+
+    def test_group_exists_and_is_empty(self):
+        rows = [_esx_row(), _account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 1)
+        self.assertEqual(aap.count_esx_admins_group(rows), 0)
+
+    def test_member_who_is_already_a_domain_admin(self):
+        rows = _esx_member_rows(1, finding="No") + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 1)
+        self.assertEqual(aap.count_esx_admins_group(rows), 0)
+
+    def test_missing_group_and_account_operators_empty(self):
+        rows = _esx_missing_rows("Yes") + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 4)
+        self.assertEqual(aap.count_esx_admins_group(rows), 1)
+
+    def test_missing_group_and_account_operators_has_members(self):
+        rows = _esx_missing_rows("Yes") + [_account_operators_row("opsuser1; opsuser2")]
+        self.assertEqual(aap.score_esx_admins_group(rows), 5)
+        self.assertEqual(aap.count_esx_admins_group(rows), 1)
+
+    def test_two_members(self):
+        rows = _esx_member_rows(2) + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 5)
+        self.assertEqual(aap.count_esx_admins_group(rows), 2)
+
+    def test_ten_members(self):
+        rows = _esx_member_rows(10) + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 6)
+        self.assertEqual(aap.count_esx_admins_group(rows), 10)
+
+    def test_every_row_unknown(self):
+        rows = [
+            _esx_row(group=name, exists="Unknown", finding="Unknown")
+            for name in ("ESX Admins", "ESXi Admins")
+        ]
+        rows.append(_esx_row(group="Account Operators", exists="Unknown", finding="Unknown"))
+        self.assertEqual(aap.score_esx_admins_group(rows), 1)
+        self.assertEqual(aap.count_esx_admins_group(rows), 0)
+        self.assertEqual(aap.unknown_count("esx_admins_group", rows), 3)
+
+    def test_vsphere_fact_takes_one_member_to_the_top_tier(self):
+        rows = _esx_member_rows(1) + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(rows), 5)
+        self.assertEqual(aap.score_esx_admins_group(rows, vsphere_default_admin_group=True), 6)
+
+    def test_vsphere_fact_changes_nothing_without_a_member_finding(self):
+        missing = _esx_missing_rows("Yes") + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(missing, vsphere_default_admin_group=True), 4)
+        clean = _esx_member_rows(1, finding="No") + [_account_operators_row()]
+        self.assertEqual(aap.score_esx_admins_group(clean, vsphere_default_admin_group=True), 1)
+
+    def test_members_and_a_missing_group_count_together(self):
+        rows = (
+            _esx_member_rows(2)
+            + [_esx_row(group="ESXi Admins", exists="No", finding="Yes")]
+            + [_esx_row(group="ESX Admin", exists="No", finding="Yes")]
+            + [_account_operators_row()]
+        )
+        self.assertEqual(aap.count_esx_admins_group(rows), 3)
+        self.assertEqual(aap.score_esx_admins_group(rows), 5)
+
+    def test_account_operators_that_could_not_be_read_does_not_raise_the_score(self):
+        rows = _esx_missing_rows("Yes") + [
+            _esx_row(group="Account Operators", member="-", finding="Unknown")
+        ]
+        self.assertEqual(aap.score_esx_admins_group(rows), 4)
+
+
+def _backup_row(source, flags="", enabled="True"):
+    return {
+        "Domain": _DOMAIN_DN,
+        "Account": "CN=svc-backup,OU=Service,DC=corp,DC=example,DC=com",
+        "Source": source,
+        "Enabled": enabled,
+        "Flags": flags,
+        "DaysSincePwdSet": "120",
+        "LastLogonDate": "",
+        "SPN": "",
+    }
+
+
+class BackupAccountRisksScoringTests(SimpleTestCase):
+    def _check(self, rows, score, count=None, unknown=None):
+        self.assertEqual(aap.score_backup_account_risks(rows), score)
+        if count is not None:
+            self.assertEqual(aap.count_backup_account_risks(rows), count)
+        if unknown is not None:
+            self.assertEqual(aap.unknown_count("backup_account_risks", rows), unknown)
+
+    def test_no_rows(self):
+        self._check([], 1, count=0, unknown=0)
+
+    def test_service_account_without_flags(self):
+        self._check([_backup_row("ServiceAccountMatch")], 1, count=0)
+
+    def test_domain_admin_in_backup_operators(self):
+        self._check([_backup_row("BackupOperators", "DomainAdmin; BackupOperator")], 1, count=0)
+
+    def test_password_never_expires_only(self):
+        self._check([_backup_row("ServiceAccountMatch", "PwdNeverExpires")], 2, count=0)
+
+    def test_old_password(self):
+        self._check([_backup_row("ServiceAccountMatch", "OldPassword; PwdNeverExpires")], 3, count=1)
+
+    def test_admin_count(self):
+        self._check([_backup_row("ServiceAccountMatch", "AdminCount")], 3, count=1)
+
+    def test_kerberoastable_service_account(self):
+        self._check([_backup_row("ServiceAccountMatch", "Kerberoastable")], 4, count=1)
+
+    def test_backup_operators_member(self):
+        self._check([_backup_row("BackupOperators", "BackupOperator")], 4, count=1)
+
+    def test_backup_operators_member_that_could_not_be_read(self):
+        self._check([_backup_row("BackupOperators", "BackupOperator", enabled="Unknown")], 4, unknown=1)
+
+    def test_roastable_backup_operators_member(self):
+        self._check([_backup_row("BackupOperators", "Kerberoastable; BackupOperator")], 5, count=1)
+        self._check([_backup_row("BackupOperators", "ASREPRoastable; BackupOperator")], 5, count=1)
+
+    def test_unconstrained_delegation(self):
+        self._check([_backup_row("ServiceAccountMatch", "UnconstrainedDelegation")], 5, count=1)
+
+    def test_service_account_in_domain_admins(self):
+        self._check([_backup_row("ServiceAccountMatch", "DomainAdmin")], 5, count=1)
+
+    def test_roastable_service_account_in_domain_admins(self):
+        self._check([_backup_row("ServiceAccountMatch", "DomainAdmin; Kerberoastable")], 6, count=1)
+
+    def test_disabled_account_is_ignored(self):
+        rows = [_backup_row("ServiceAccountMatch", "DomainAdmin; Kerberoastable", enabled="False")]
+        self._check(rows, 1, count=0, unknown=0)
+
+    def test_both_sources_count_as_a_service_account(self):
+        rows = [_backup_row("BackupOperators; ServiceAccountMatch", "DomainAdmin; BackupOperator")]
+        self._check(rows, 5, count=1)
+
+    def test_metric_is_the_worst_enabled_row(self):
+        rows = [
+            _backup_row("ServiceAccountMatch", "PwdNeverExpires"),
+            _backup_row("BackupOperators", "BackupOperator"),
+            _backup_row("ServiceAccountMatch", "DomainAdmin; Kerberoastable", enabled="False"),
+        ]
+        self._check(rows, 4, count=1)
+
+
+def _inventory_row(
+    object_type="Computer", role="Hypervisor", confidence="High", os_name="Windows Server 2022"
+):
+    return {
+        "Domain": _DOMAIN_DN,
+        "Object": "CN=HOST01,OU=Servers,DC=corp,DC=example,DC=com",
+        "ObjectType": object_type,
+        "Role": role,
+        "Signals": "OperatingSystem",
+        "Confidence": confidence,
+        "OperatingSystem": os_name,
+        "Enabled": "True",
+        "PasswordLastSet": "",
+        "LastLogonDate": "",
+    }
+
+
+class VirtBackupInventoryCountsTests(SimpleTestCase):
+    def test_counts(self):
+        rows = [
+            _inventory_row(role="Hypervisor", confidence="High"),
+            _inventory_row(role="Hypervisor", confidence="Medium"),
+            _inventory_row(role="Backup", confidence="High"),
+            _inventory_row(role="VirtMgmt", confidence="Low"),
+            _inventory_row(object_type="User", role="Backup", confidence="High", os_name=""),
+            _inventory_row(object_type="User", role="Unknown", confidence="Low", os_name=""),
+        ]
+        self.assertEqual(
+            aap.virt_backup_inventory_counts(rows),
+            {
+                "virt_backup_computers": 3,
+                "virt_backup_hypervisors": 2,
+                "virt_backup_low_confidence": 2,
+                "virt_backup_esxi_joined": "No",
+            },
+        )
+
+    def test_domain_joined_esxi_host(self):
+        for os_name in ("VMware ESXi", "vmkernel 8.0", "ESX"):
+            counts = aap.virt_backup_inventory_counts([_inventory_row(os_name=os_name)])
+            self.assertEqual(counts["virt_backup_esxi_joined"], "Yes", os_name)
+
+    def test_esxi_text_on_a_user_row_does_not_count(self):
+        rows = [_inventory_row(object_type="User", role="VirtMgmt", os_name="ESXi")]
+        self.assertEqual(aap.virt_backup_inventory_counts(rows)["virt_backup_esxi_joined"], "No")
+
+    def test_no_rows(self):
+        self.assertEqual(
+            aap.virt_backup_inventory_counts([]),
+            {
+                "virt_backup_computers": 0,
+                "virt_backup_hypervisors": 0,
+                "virt_backup_low_confidence": 0,
+                "virt_backup_esxi_joined": "No",
+            },
+        )
+
+    def test_context_file_is_not_a_metric(self):
+        self.assertEqual(aap.ATTACK_PATHS_CONTEXT_KEYS, ["virt_backup_inventory"])
+        self.assertNotIn("virt_backup_inventory", aap.ATTACK_PATHS_METRIC_KEYS)
+        self.assertNotIn("virt_backup_inventory_score_override", aap.ATTACK_PATHS_SCORE_OVERRIDE_FIELDS)
+
+
+_NEW_METRIC_KEYS = [
+    "dcsync_rights",
+    "tier0_acl_exposure",
+    "domain_settings",
+    "trusts",
+    "dc_legacy_protocols",
+    "entra_connect_footprint",
+    "esx_admins_group",
+    "backup_account_risks",
+]
+
+
+class NewMetricRegistrationTests(SimpleTestCase):
+    def test_new_metrics_follow_the_rubric_twelve_in_order(self):
+        self.assertEqual(len(aap.ATTACK_PATHS_METRIC_KEYS), 20)
+        self.assertEqual(aap.ATTACK_PATHS_METRIC_KEYS[11], "adcs_ca_config")
+        self.assertEqual(aap.ATTACK_PATHS_METRIC_KEYS[12:], _NEW_METRIC_KEYS)
+        for metric_key in _NEW_METRIC_KEYS:
+            self.assertIn(f"{metric_key}_score_override", aap.ATTACK_PATHS_SCORE_OVERRIDE_FIELDS)
+
+    def test_domain_result_holds_every_metric(self):
+        result = score_attack_paths_domain({}, {"domain": "corp.example.com"}, None)
+        self.assertEqual(list(result["metric_scores"]), aap.ATTACK_PATHS_METRIC_KEYS)
+
+    def test_count_functions_cover_the_inventory_files(self):
+        expected = set(_NEW_METRIC_KEYS) - {"tier0_acl_exposure"} | {"laps_coverage"}
+        self.assertEqual(set(aap.ATTACK_PATHS_COUNT_FUNCTIONS), expected)
+        self.assertIs(aap.ATTACK_PATHS_COUNT_FUNCTIONS["laps_coverage"], count_laps_not_covered)
+
+    def test_unknown_count_is_zero_for_a_metric_without_unknown_rows(self):
+        self.assertEqual(aap.unknown_count("dcsync_rights", [_dcsync_row()]), 0)
+        self.assertEqual(aap.unknown_count("kerberoastable", _rows(3)), 0)
+        self.assertEqual(aap.unknown_count("esx_admins_group", None), 0)
+
+    def test_constants_cover_every_new_metric(self):
+        files = _NEW_METRIC_KEYS + aap.ATTACK_PATHS_CONTEXT_KEYS
+        self.assertEqual(list(aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP), files)
+        self.assertEqual(list(aap.ATTACK_PATHS_NEW_FILE_HINTS), files)
+        self.assertEqual(list(aap.ATTACK_PATHS_NEW_METRIC_LABELS), _NEW_METRIC_KEYS)
+        self.assertEqual(set(aap.ATTACK_PATHS_NEW_CAP_ENTRIES), set(_NEW_METRIC_KEYS))
+        self.assertEqual(list(aap.ATTACK_PATHS_NEW_RUBRIC), _NEW_METRIC_KEYS)
+        self.assertEqual(list(aap.ATTACK_PATHS_CONTEXT_LABELS), aap.ATTACK_PATHS_CONTEXT_KEYS)
+
+    def test_header_map_keys_are_the_lower_cased_labels(self):
+        for metric_key, headers in aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP.items():
+            for header, label in headers.items():
+                self.assertEqual(header, label.lower(), metric_key)
+
+    def test_cap_entries(self):
+        scores = {key: entry["score"] for key, entry in aap.ATTACK_PATHS_NEW_CAP_ENTRIES.items()}
+        self.assertEqual(
+            scores,
+            {
+                "dcsync_rights": 10,
+                "tier0_acl_exposure": 9,
+                "domain_settings": 6,
+                "trusts": 8,
+                "dc_legacy_protocols": 7,
+                "entra_connect_footprint": 5,
+                "esx_admins_group": 9,
+                "backup_account_risks": 8,
+            },
+        )
+        issues = set()
+        for metric_key, entry in aap.ATTACK_PATHS_NEW_CAP_ENTRIES.items():
+            self.assertEqual(set(entry), {"issue", "recommendation", "score", "short_action"}, metric_key)
+            self.assertTrue(entry["issue"] and entry["recommendation"] and entry["short_action"])
+            self.assertLessEqual(len(entry["short_action"]), 140, metric_key)
+            self.assertNotIn("\n", entry["short_action"])
+            issues.add(entry["issue"])
+        self.assertEqual(len(issues), len(_NEW_METRIC_KEYS))
+        self.assertEqual(
+            aap.ATTACK_PATHS_NEW_CAP_ENTRIES["dcsync_rights"]["issue"],
+            "Non-Administrative Principals Hold Directory Replication (DCSync) Rights",
+        )
+
+    def test_rubric_rows_are_score_and_condition(self):
+        for metric_key, tiers in aap.ATTACK_PATHS_NEW_RUBRIC.items():
+            scores = [score for score, _condition in tiers]
+            self.assertEqual(scores, sorted(scores), metric_key)
+            self.assertEqual(scores[0], 1, metric_key)
+            for score, condition in tiers:
+                self.assertIn(score, range(1, 7))
+                self.assertTrue(condition)
+                self.assertNotIn("\n", condition)
+
+    def test_file_hints_name_the_script_output(self):
+        self.assertEqual(aap.ATTACK_PATHS_NEW_FILE_HINTS["dcsync_rights"], "<client>_AD_DCSync-Rights.csv")
+        self.assertEqual(
+            aap.ATTACK_PATHS_NEW_FILE_HINTS["virt_backup_inventory"],
+            "<client>_AD_Virt-Backup-Infrastructure.csv",
+        )
+
+
+class NewMetricDomainScoringTests(SimpleTestCase):
+    """The new metrics inside the per-domain scorer and the project roll-up."""
+
+    domain = "corp.example.com"
+
+    def _score(self, files, domain_entry=None, context=None):
+        entry = {"domain": self.domain}
+        entry.update(domain_entry or {})
+        return score_attack_paths_domain({self.domain: files}, entry, None, context)
+
+    def test_new_metrics_are_scored_from_the_domains_files(self):
+        result = self._score(
+            {
+                "dcsync_rights": [_dcsync_row()],
+                "domain_settings": [_setting_row("MachineAccountQuota", "10", "Yes")],
+                "backup_account_risks": [_backup_row("ServiceAccountMatch", "PwdNeverExpires")],
+            }
+        )
+        self.assertEqual(result["metric_scores"]["dcsync_rights"], 6)
+        self.assertEqual(result["metric_scores"]["domain_settings"], 4)
+        self.assertEqual(result["metric_scores"]["backup_account_risks"], 2)
+        self.assertEqual(result["metric_scores"]["tier0_acl_exposure"], 1)
+        self.assertEqual(result["aggregate"], 6.0)
+
+    def test_override_beats_the_computed_score(self):
+        files = {"dcsync_rights": [_dcsync_row()]}
+        result = self._score(files, {"dcsync_rights_score_override": 3})
+        self.assertEqual(result["metric_scores"]["dcsync_rights"], 3)
+        self.assertEqual(result["aggregate"], 3.0)
+
+    def test_override_can_raise_a_metric_whose_rows_are_unknown(self):
+        files = {"esx_admins_group": [_esx_row(exists="Unknown", finding="Unknown")]}
+        self.assertEqual(self._score(files)["metric_scores"]["esx_admins_group"], 1)
+        result = self._score(files, {"esx_admins_group_score_override": 5})
+        self.assertEqual(result["metric_scores"]["esx_admins_group"], 5)
+
+    def test_aggregate_bump_with_two_new_metrics_at_five_or_more(self):
+        files = {
+            "trusts": [_trust_row("SID filtering disabled", "Outbound")],
+            "backup_account_risks": [_backup_row("ServiceAccountMatch", "DomainAdmin")],
+        }
+        result = self._score(files)
+        self.assertEqual(result["metric_scores"]["trusts"], 5)
+        self.assertEqual(result["metric_scores"]["backup_account_risks"], 5)
+        self.assertEqual(result["aggregate"], 5.5)
+
+    def test_aggregate_bump_with_a_new_and_an_existing_metric(self):
+        files = {
+            "gpp_passwords": _rows(1),
+            "domain_settings": [_setting_row("KrbtgtPasswordAgeDays", "1500", "Yes")],
+        }
+        self.assertEqual(self._score(files)["aggregate"], 5.5)
+
+    def test_one_new_metric_at_five_does_not_bump(self):
+        files = {"domain_settings": [_setting_row("KrbtgtPasswordAgeDays", "1500", "Yes")]}
+        self.assertEqual(self._score(files)["aggregate"], 5.0)
+
+    def test_esx_admins_group_without_the_vsphere_fact(self):
+        files = {"esx_admins_group": _esx_member_rows(1)}
+        self.assertEqual(self._score(files)["metric_scores"]["esx_admins_group"], 5)
+        self.assertEqual(self._score(files, context={})["metric_scores"]["esx_admins_group"], 5)
+        context = {"vsphere_default_admin_group": False}
+        self.assertEqual(self._score(files, context=context)["metric_scores"]["esx_admins_group"], 5)
+
+    def test_esx_admins_group_with_the_vsphere_fact(self):
+        files = {"esx_admins_group": _esx_member_rows(1)}
+        context = {"vsphere_default_admin_group": True}
+        self.assertEqual(self._score(files, context=context)["metric_scores"]["esx_admins_group"], 6)
+
+    def test_vsphere_fact_is_also_read_from_the_facts_block(self):
+        files = {"esx_admins_group": _esx_member_rows(1)}
+        context = {"facts": {"vsphere_default_admin_group": True}}
+        self.assertEqual(self._score(files, context=context)["metric_scores"]["esx_admins_group"], 6)
+
+    def test_dc_legacy_protocols_without_a_file_is_not_assessed(self):
+        result = self._score({})
+        self.assertIsNone(result["metric_scores"]["dc_legacy_protocols"])
+        self.assertEqual(result["aggregate"], 1.0)
+
+    def test_dc_legacy_protocols_with_an_empty_file_scores_low(self):
+        result = self._score({"dc_legacy_protocols": []})
+        self.assertEqual(result["metric_scores"]["dc_legacy_protocols"], 1)
+
+    def test_dc_legacy_protocols_override_applies_without_a_file(self):
+        result = self._score({}, {"dc_legacy_protocols_score_override": 4})
+        self.assertEqual(result["metric_scores"]["dc_legacy_protocols"], 4)
+        self.assertEqual(result["aggregate"], 4.0)
+
+    def test_other_new_metrics_score_low_without_a_file(self):
+        result = self._score({})
+        for metric_key in _NEW_METRIC_KEYS:
+            if metric_key == "dc_legacy_protocols":
+                continue
+            self.assertEqual(result["metric_scores"][metric_key], 1, metric_key)
+
+    def test_context_file_rows_are_never_scored(self):
+        result = self._score({"virt_backup_inventory": [_inventory_row(os_name="VMware ESXi")]})
+        self.assertNotIn("virt_backup_inventory", result["metric_scores"])
+        self.assertEqual(result["aggregate"], 1.0)
+
+
+class NewMetricRollupTests(SimpleTestCase):
+    def test_rollup_takes_the_worst_domain_and_passes_the_context(self):
+        artifacts = {
+            "corp.example.com": {"esx_admins_group": _esx_member_rows(1)},
+            "child.example.com": {"trusts": [_trust_row("RC4 only")]},
+        }
+        domains = [{"domain": "corp.example.com"}, {"domain": "child.example.com"}]
+        result = score_attack_paths(artifacts, domains, [])
+        self.assertEqual(result["metric_scores"]["esx_admins_group"], 5)
+        self.assertEqual(result["metric_scores"]["trusts"], 3)
+        self.assertEqual(result["aggregate"], 5.0)
+
+        with_fact = score_attack_paths(artifacts, domains, [], {"vsphere_default_admin_group": True})
+        self.assertEqual(with_fact["domains"]["corp.example.com"]["metric_scores"]["esx_admins_group"], 6)
+        self.assertEqual(with_fact["domains"]["child.example.com"]["metric_scores"]["esx_admins_group"], 1)
+        self.assertEqual(with_fact["aggregate"], 6.0)
+
+    def test_metric_assessed_in_one_domain_rolls_up_from_that_domain(self):
+        artifacts = {
+            "corp.example.com": {"dc_legacy_protocols": _dc_rows("DC01", {"PrintSpooler": "Yes"})},
+            "child.example.com": {},
+        }
+        domains = [{"domain": "corp.example.com"}, {"domain": "child.example.com"}]
+        result = score_attack_paths(artifacts, domains, [])
+        self.assertEqual(result["metric_scores"]["dc_legacy_protocols"], 4)
+        self.assertIsNone(result["domains"]["child.example.com"]["metric_scores"]["dc_legacy_protocols"])
+
+    def test_metric_no_domain_assessed_rolls_up_to_none(self):
+        result = score_attack_paths({}, [{"domain": "corp.example.com"}], [])
+        self.assertIsNone(result["metric_scores"]["dc_legacy_protocols"])
+        self.assertEqual(result["metric_scores"]["dcsync_rights"], 1)
+        self.assertEqual(result["aggregate"], 1.0)
+
+    def test_existing_callers_need_no_context(self):
+        result = score_attack_paths({}, [{"domain": "corp.example.com"}])
+        self.assertEqual(len(result["metric_scores"]), 20)

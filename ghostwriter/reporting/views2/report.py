@@ -385,6 +385,13 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
         ):
             missing.append("System Configuration Benchmark XLSX")
 
+        # The files each option of the Profile, Depth and Size model needs
+        # (rolodex/scoring): one line per required file that is in the
+        # project's scope and has not been uploaded.
+        from ghostwriter.rolodex.option_cards import missing_required_uploads
+
+        missing.extend(missing_required_uploads(project))
+
         return missing
 
 

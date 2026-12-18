@@ -110,6 +110,7 @@ from ghostwriter.rolodex.models import (
     ProjectScope,
     ProjectSubTask,
     ProjectTarget,
+    ShareFindingsExportLog,
     normalize_project_scoping,
 )
 
@@ -118,8 +119,21 @@ from ghostwriter.shepherd.external.bloodhound.client import APIClient as BhAPICl
 from ghostwriter.rolodex import ca_scope as ca_scope_rules
 from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, IP_ARTIFACT_ORDER
 from ghostwriter.rolodex.matrix_text import neutralize_csv_cell
-from ghostwriter.rolodex.ad_attack_paths_scoring import count_laps_not_covered
+from ghostwriter.rolodex.ad_attack_paths_scoring import (
+    ATTACK_PATHS_CONTEXT_KEYS,
+    ATTACK_PATHS_COUNT_FUNCTIONS,
+    ATTACK_PATHS_DOMAIN_FILTERED_KEYS,
+    ATTACK_PATHS_CONTEXT_LABELS,
+    ATTACK_PATHS_NEW_CSV_HEADER_MAP,
+    ATTACK_PATHS_NEW_FILE_HINTS,
+    ATTACK_PATHS_NEW_METRIC_LABELS,
+    ATTACK_PATHS_NEW_RUBRIC,
+    ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS,
+    domains_in_rows,
+    filter_rows_for_domain,
+)
 from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported for callers/tests
+    AI_REVIEW_SECTION_LABELS,
     AI_REVIEW_SECTIONS,
     PASSWORD_NIST_PROMPT_GUIDANCE,
     render_prompt_footer,
@@ -176,6 +190,19 @@ from ghostwriter.rolodex.workbook_defaults import (
 )
 from ghostwriter.rolodex.workbook import _slugify_identifier, scoping_option_selected
 from ghostwriter.rolodex.workbook_entry import OSINT_FIELDS, build_workbook_entry_payload
+from ghostwriter.rolodex.option_cards import build_option_cards, upload_allowed
+from ghostwriter.rolodex.option_uploads import (
+    UploadError,
+    clean_scope,
+    decode_upload_bytes,
+    parse_delimited_text,
+    read_upload,
+    remove_upload,
+    store_upload,
+)
+from ghostwriter.rolodex.scoring import registry as option_registry
+from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+from ghostwriter.rolodex.scoring.context import build_scoring_context
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
 from ghostwriter.rolodex.risk import build_project_risk_summary
@@ -228,6 +255,14 @@ def _normalize_ai_review_payload(ai_review_payload: Any) -> Dict[str, Any]:
         "cloud_management": "cloud_management_rt",
         "iam_management": "iam_management_rt",
         "system_configuration": "system_configuration_rt",
+        "entra_identity": "entra_identity_rt",
+        "shares": "shares_rt",
+        "virt_backup": "virt_backup_rt",
+        "m365": "m365_rt",
+        "azure": "azure_rt",
+        "aws": "aws_rt",
+        "oci": "oci_rt",
+        "gcp": "gcp_rt",
     }
 
     normalized_payload: Dict[str, Any] = {}
@@ -327,6 +362,57 @@ def _build_nexpose_prompt_payload(
         "summary": summary,
         "high": _bucket("high"),
         "medium": _bucket("med"),
+    }
+
+
+def _option_ai_review_payload(section_key: str, workbook: Any) -> Optional[Dict[str, Any]]:
+    """Return the prompt data for an option described in ``rolodex/scoring``, or ``None``.
+
+    Only the option's scores, the reason for each and its single-value
+    metrics are sent. Uploaded rows are never sent, so no host name, file
+    path or account name leaves the application this way.
+    """
+
+    definition = next(
+        (
+            candidate
+            for candidate in option_registry.all_definitions()
+            if candidate.option == section_key and f"{section_key}_rt" in AI_REVIEW_SECTION_LABELS
+        ),
+        None,
+    )
+    if definition is None or not isinstance(workbook, Mapping):
+        return None
+    grades = workbook.get("external_internal_grades")
+    grade = {}
+    if isinstance(grades, Mapping) and isinstance(grades.get(definition.area), Mapping):
+        grade = grades[definition.area].get(definition.option) or {}
+    area_values = workbook.get(definition.workbook_key)
+    metrics = {
+        key: value
+        for key, value in (area_values.items() if isinstance(area_values, Mapping) else [])
+        if isinstance(value, (int, float, bool)) and not key.endswith("_score_override")
+    }
+    scores = []
+    if isinstance(grade, Mapping):
+        metric_scores = grade.get("metric_scores") if isinstance(grade.get("metric_scores"), Mapping) else {}
+        explanations = grade.get("explanations") if isinstance(grade.get("explanations"), Mapping) else {}
+        for metric_key in definition.metric_keys:
+            if metric_scores.get(metric_key) is None:
+                continue
+            scores.append(
+                {
+                    "check": definition.metric_labels.get(metric_key, metric_key),
+                    "score": metric_scores.get(metric_key),
+                    "reason": explanations.get(metric_key, ""),
+                }
+            )
+    if not metrics and not scores:
+        return {"note": f"No {definition.label} results available."}
+    return {
+        "score": grade.get("score") if isinstance(grade, Mapping) else None,
+        "checks": scores,
+        "metrics": metrics,
     }
 
 
@@ -643,7 +729,7 @@ def _build_ai_review_prompt(
             ("ldap_bind_test", "LDAP Bind Test"),
             ("adcs_vulnerable_templates", "ADCS Vulnerable Templates"),
             ("adcs_ca_config", "ADCS CA Config"),
-        )
+        ) + tuple(ATTACK_PATHS_NEW_METRIC_LABELS.items())
         attack_paths_domain_metrics: list[dict[str, Any]] = []
         if isinstance(attack_paths_domains, list):
             for entry in attack_paths_domains:
@@ -744,7 +830,11 @@ def _build_ai_review_prompt(
         payload = details_map if normalized_policies or password_entries or summary_fields else {"note": "No password policy or cracking data provided."}
         details = json.dumps(_attach_risk(payload), indent=2, default=str)
     else:
-        details = json.dumps(_attach_risk({}), indent=2)
+        details = json.dumps(
+            _attach_risk(_option_ai_review_payload(normalized_key, workbook) or {}),
+            indent=2,
+            default=str,
+        )
 
     instruction = render_prompt_text(prompt_text.get("instruction"), risk_value)
     footer = render_prompt_footer(prompt_text.get("footer"), risk_value)
@@ -955,6 +1045,11 @@ def _log_memory_checkpoint(label: str) -> None:
     )
 
 
+# The ACL, identity and virtualization and backup files added with the
+# Profile, Depth and Size model: eight more metrics and one context file
+# (rolodex/ad_attack_paths_scoring.py holds their columns and scorers).
+ATTACK_PATHS_CSV_HEADER_MAP.update(ATTACK_PATHS_NEW_CSV_HEADER_MAP)
+
 # AD Attack Paths keeps the raw uploaded CSV rows per domain/metric in
 # data_artifacts["ad_attack_paths"][domain][metric] as an audit trail (the
 # scores/counts client JS actually needs live in the much smaller
@@ -1030,6 +1125,12 @@ def _strip_large_unused_artifacts(
             if depth == 0 and key == "_file_parse_cache":
                 continue
             if depth == 0 and isinstance(key, str) and key.endswith("_findings"):
+                continue
+            # Rows uploaded through an option card. The page reads what was
+            # uploaded from the top-level 'option_upload_files' key and the
+            # values worked out from the rows from workbook_data, never the
+            # rows themselves (which for file shares hold full file paths).
+            if depth == 0 and key in option_registry.upload_artifact_keys():
                 continue
             if depth == 0 and key in _METRICS_KEYS_SUMMARY_ONLY and isinstance(inner, dict):
                 result[key] = {
@@ -3384,6 +3485,31 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             if object.is_ca_model
             else None
         )
+        ctx["option_cards_json"] = build_option_cards(object)
+        # The attack-path metrics and context file added with the new model:
+        # the page draws their upload rows and rubric from these.
+        ctx["attack_paths_extra_json"] = {
+            "metrics": [
+                {
+                    "key": key,
+                    "label": label,
+                    "hint": ATTACK_PATHS_NEW_FILE_HINTS.get(key, ""),
+                    "unknown": key in ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS,
+                }
+                for key, label in ATTACK_PATHS_NEW_METRIC_LABELS.items()
+            ],
+            "context": [
+                {"key": key, "label": label, "hint": ATTACK_PATHS_NEW_FILE_HINTS.get(key, "")}
+                for key, label in ATTACK_PATHS_CONTEXT_LABELS.items()
+            ],
+        }
+        ctx["attack_paths_new_rubric"] = [
+            {
+                "label": ATTACK_PATHS_NEW_METRIC_LABELS.get(key, key),
+                "cells": [dict(rows).get(score, "") for score in range(1, 7)],
+            }
+            for key, rows in ATTACK_PATHS_NEW_RUBRIC.items()
+        ]
         ctx["ca_scope_differences"] = ca_scope_rules.scoping_differences(
             getattr(object, "ca_scope", None), scoping_state
         )
@@ -3617,6 +3743,57 @@ class ProjectWorkbookUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
                     "Unable to upload workbook. Please ensure you selected a valid JSON file.",
                 )
         return redirect(self.get_success_url())
+
+
+class ProjectShareFindingsExport(RoleBasedAccessControlMixin, SingleObjectMixin, View):
+    """Produce the full-path file share findings workbook for a project.
+
+    The report and every other export mask the path of a file share finding.
+    This workbook is the exception: it is made only when someone who may edit
+    the project asks for it, it is never bundled with another download, and
+    each one is recorded in :model:`rolodex.ShareFindingsExportLog`.
+    """
+
+    model = Project
+
+    def test_func(self):
+        return self.get_object().user_can_edit(self.request.user)
+
+    def handle_no_permission(self):
+        return ForbiddenJsonResponse()
+
+    def post(self, request, *args, **kwargs):
+        from ghostwriter.reporting.supplemental_export import build_share_findings_export
+
+        project = self.get_object()
+        artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
+        findings = artifacts.get("shares_findings")
+        if not isinstance(findings, list) or not findings:
+            return JsonResponse(
+                {"error": "No file share findings have been uploaded for this project."}, status=404
+            )
+
+        file_name, content, row_count = build_share_findings_export(project)
+        ShareFindingsExportLog.objects.create(
+            project=project,
+            user=request.user,
+            username=request.user.get_username(),
+            row_count=row_count,
+        )
+        logger.info(
+            "Full-path file share findings exported for project %s by %s (%s rows)",
+            project.pk,
+            request.user.get_username(),
+            row_count,
+        )
+        response = HttpResponse(
+            content,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        response["Content-Disposition"] = f'attachment; filename="{file_name}"'
+        response["Cache-Control"] = "no-store"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 
 class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, View):
@@ -4436,73 +4613,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
     def _parse_ad_csv(upload, required_headers: dict[str, str]) -> tuple[
         Optional[list[dict[str, str]]], Optional[str]
     ]:
-        raw_bytes = upload.read()
-        content = None
-        for encoding in ("utf-8-sig", "utf-16", "utf-16le", "utf-16be"):
-            try:
-                content = raw_bytes.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-
+        content = decode_upload_bytes(upload.read())
         if content is None:
-            try:
-                content = raw_bytes.decode("utf-8", errors="replace")
-            except Exception:
-                return None, "Unable to read the uploaded CSV file."
-
-        sample = content[:2048]
-        candidate_delimiters = ["\t", ",", ";", "|"]
-        delimiter = ","
-        best_match_count = -1
-
-        for candidate in candidate_delimiters:
-            reader = csv.DictReader(io.StringIO(content), delimiter=candidate)
-            header_lookup = {
-                (header or "").lower().strip(): header for header in (reader.fieldnames or [])
-            }
-            match_count = sum(1 for key in required_headers if key in header_lookup)
-            if match_count == len(required_headers):
-                delimiter = candidate
-                best_match_count = match_count
-                break
-            if match_count > best_match_count:
-                best_match_count = match_count
-                delimiter = candidate
-
-        try:
-            sniffed = csv.Sniffer().sniff(sample, delimiters="".join(candidate_delimiters))
-            sniff_match_count = 0
-            reader = csv.DictReader(io.StringIO(content), delimiter=sniffed.delimiter)
-            sniff_header_lookup = {
-                (header or "").lower().strip(): header
-                for header in (reader.fieldnames or [])
-            }
-            sniff_match_count = sum(1 for key in required_headers if key in sniff_header_lookup)
-            if sniff_match_count > best_match_count:
-                delimiter = sniffed.delimiter
-        except csv.Error:
-            pass
-
-        reader = csv.DictReader(io.StringIO(content), delimiter=delimiter)
-        header_lookup = {
-            (header or "").lower().strip(): header for header in (reader.fieldnames or [])
-        }
-        missing_headers = [
-            label for key, label in required_headers.items() if key not in header_lookup
-        ]
-        if missing_headers:
-            return None, f"Missing required headers: {', '.join(missing_headers)}"
-
-        rows: list[dict[str, str]] = []
-        for row in reader:
-            normalized_row: dict[str, str] = {}
-            for key, label in required_headers.items():
-                source_header = header_lookup.get(key) or label
-                normalized_row[label] = (row.get(source_header) or "").strip()
-            rows.append(normalized_row)
-
-        return rows, None
+            return None, "Unable to read the uploaded CSV file."
+        return parse_delimited_text(content, required_headers)
 
     @staticmethod
     def _parse_ad_log(upload) -> tuple[Optional[dict[str, Any]], Optional[str], Optional[str]]:
@@ -5182,6 +5296,88 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             {"workbook_data": project.workbook_data, "data_artifacts": _strip_large_unused_artifacts(project.data_artifacts, strip_xlsx_base64=False)}
         )
 
+    @staticmethod
+    def _resolve_option_upload(project, option_id, upload_key):
+        """Return ``(definition, spec, error)`` for an option-card file on ``project``."""
+
+        definition = option_registry.definition_by_id(option_id)
+        if definition is None or definition not in definitions_in_scope(project):
+            return None, None, "This option is not in the project's scope."
+        spec = option_registry.upload_spec(definition, str(upload_key or ""))
+        context = build_scoring_context(project, project.workbook_data, {})
+        if spec is None or not upload_allowed(spec, definition, context):
+            return None, None, "This file is not part of the project's scope."
+        return definition, spec, None
+
+    @staticmethod
+    def _option_upload_response(project):
+        project.rebuild_data_artifacts(changed_file_ids=set())
+        project.refresh_from_db(
+            fields=["workbook_data", "data_artifacts", "data_responses", "cap"]
+        )
+        return JsonResponse(
+            {
+                "workbook_data": project.workbook_data,
+                "data_artifacts": _strip_large_unused_artifacts(
+                    project.data_artifacts, strip_xlsx_base64=False
+                ),
+            }
+        )
+
+    def _handle_option_upload(self, request, project):
+        """Store a file uploaded from an option card (rolodex/option_uploads.py)."""
+
+        upload = request.FILES.get("option_upload")
+        if not upload:
+            return JsonResponse({"error": "No file provided."}, status=400)
+        definition, spec, error = self._resolve_option_upload(
+            project, request.POST.get("option"), request.POST.get("upload_key")
+        )
+        if error:
+            return JsonResponse({"error": error}, status=400)
+
+        scope = None
+        if spec.scope:
+            scope = clean_scope(request.POST.get("scope"))
+            if not scope:
+                return JsonResponse(
+                    {"error": f"A {spec.scope} name is required for this upload."}, status=400
+                )
+
+        try:
+            parsed = read_upload(upload, spec)
+        except UploadError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
+
+        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        store_upload(
+            artifacts,
+            definition.option_id,
+            spec,
+            parsed,
+            file_name=upload.name,
+            scope=scope,
+            user=request.user,
+        )
+        project.data_artifacts = artifacts
+        return self._option_upload_response(project)
+
+    def _handle_option_upload_removal(self, project, removal):
+        definition, spec, error = self._resolve_option_upload(
+            project, removal.get("option"), removal.get("upload_key")
+        )
+        if error:
+            return JsonResponse({"error": error}, status=400)
+        scope = clean_scope(removal.get("scope")) if spec.scope else None
+        if spec.scope and not scope:
+            return JsonResponse(
+                {"error": f"A {spec.scope} name is required to remove this file."}, status=400
+            )
+        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        remove_upload(artifacts, definition.option_id, spec, scope=scope)
+        project.data_artifacts = artifacts
+        return self._option_upload_response(project)
+
     def _handle_attack_paths_csv_upload(self, request, project):
         upload = request.FILES.get("attack_paths_csv")
         if not upload:
@@ -5203,6 +5399,23 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         rows, error_message = self._parse_ad_csv(upload, ATTACK_PATHS_CSV_HEADER_MAP[metric])
         if error_message:
             return JsonResponse({"error": error_message}, status=400)
+
+        if metric in ATTACK_PATHS_DOMAIN_FILTERED_KEYS:
+            # These files hold every domain of the forest. Keep this domain's
+            # rows, and refuse a file that names other domains only: scoring
+            # it as "nothing found" would hide what the file says.
+            domains_found = domains_in_rows(rows or [])
+            rows = filter_rows_for_domain(rows or [], domain)
+            if domains_found and not rows:
+                return JsonResponse(
+                    {
+                        "error": (
+                            f"This file has no rows for {domain}. "
+                            f"It holds rows for: {', '.join(domains_found)}."
+                        )
+                    },
+                    status=400,
+                )
 
         artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
         artifacts = dict(artifacts)
@@ -5256,14 +5469,13 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             domain_records.append(match)
 
         match["domain"] = domain
-        if metric == "laps_coverage":
-            # This metric's CSV lists the full computer inventory (covered
-            # and not), unlike every other AAP metric's CSV, which only ever
-            # contains rows that are themselves findings -- so the count here
-            # needs to be "systems without LAPS", not "systems in the file".
-            match[metric] = count_laps_not_covered(rows or [])
-        else:
-            match[metric] = len(rows or [])
+        if metric not in ATTACK_PATHS_CONTEXT_KEYS:
+            # A file that lists more than its findings (the full computer
+            # inventory for LAPS, compliant and unreadable rows in the newer
+            # files) has a count function; for the others every row is a
+            # finding. A context file has no count or score of its own: what
+            # it adds to the domain entry is worked out on the rebuild below.
+            match[metric] = ATTACK_PATHS_COUNT_FUNCTIONS.get(metric, len)(rows or [])
 
         attack_paths_state["domains"] = domain_records
 
@@ -6139,6 +6351,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             if "attack_paths_csv" in request.FILES:
                 return self._handle_attack_paths_csv_upload(request, project)
 
+            if "option_upload" in request.FILES:
+                return self._handle_option_upload(request, project)
+
             if "password_csv" in request.FILES:
                 return self._handle_password_csv_upload(request, project)
 
@@ -6345,6 +6560,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 {"workbook_data": project.workbook_data, "data_artifacts": _strip_large_unused_artifacts(project.data_artifacts, strip_xlsx_base64=False)}
             )
 
+        option_upload_removal = payload.get("remove_option_upload")
+        if isinstance(option_upload_removal, dict):
+            return self._handle_option_upload_removal(project, option_upload_removal)
+
         attack_paths_removal = payload.get("remove_attack_paths_metric")
         if isinstance(attack_paths_removal, dict):
             domain = (attack_paths_removal.get("domain") or "").strip()
@@ -6417,7 +6636,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 match = {"domain": domain}
                 domain_records.append(match)
 
-            if match is not None:
+            if match is not None and metric not in ATTACK_PATHS_CONTEXT_KEYS:
                 match[metric] = None
 
             attack_paths_state["domains"] = domain_records
@@ -7022,6 +7241,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             areas=areas_payload,
             dns=dns_payload,
             area_updates=area_updates_payload,
+            score_overrides=payload.get("score_overrides"),
+            score_resets=payload.get("score_resets"),
+            user=request.user,
         )
 
         project.workbook_data = workbook_payload
@@ -7055,7 +7277,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         project.data_responses = ensure_data_responses_defaults(refreshed_responses)
         project.save(update_fields=["data_responses"])
 
-        return JsonResponse({"workbook_data": workbook_payload, "data_artifacts": _strip_large_unused_artifacts(project.data_artifacts, strip_xlsx_base64=False)})
+        # The rebuild above may have changed scores and derived values, so
+        # the page is given what was stored, not what was posted.
+        return JsonResponse({"workbook_data": project.workbook_data, "data_artifacts": _strip_large_unused_artifacts(project.data_artifacts, strip_xlsx_base64=False)})
 
     def _handle_endpoint_csv_upload(self, request, project):
         upload = request.FILES.get("endpoint_csv")

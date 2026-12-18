@@ -9,10 +9,14 @@ import math
 from typing import Any, Dict, Iterable, Mapping, MutableMapping, Optional
 
 from django.apps import apps
+from django.utils import timezone
 
 from ghostwriter.reporting.models import RiskScoreRangeMapping
 from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_SCORE_OVERRIDE_FIELDS
 from ghostwriter.rolodex.models import normalize_project_scoping
+from ghostwriter.rolodex.option_cards import deep_merge, normalize_option_area_payload
+from ghostwriter.rolodex.scoring.overrides import user_label
+from ghostwriter.rolodex.scoring.registry import OPTION_SCORERS
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
 
 
@@ -89,6 +93,14 @@ ATTACK_PATHS_DOMAIN_COUNT_FIELDS = {
     "ldap_bind_test",
     "adcs_vulnerable_templates",
     "adcs_ca_config",
+    "dcsync_rights",
+    "tier0_acl_exposure",
+    "domain_settings",
+    "trusts",
+    "dc_legacy_protocols",
+    "entra_connect_footprint",
+    "esx_admins_group",
+    "backup_account_risks",
 }
 
 AD_OLD_PASSWORD_COUNT_FIELDS = {
@@ -983,6 +995,48 @@ def _compute_overall_grade(
     return _score_to_risk(average, risk_score_map)
 
 
+def _option_names(selection: Optional[Mapping[str, Any]], category: str) -> set:
+    names = selection.get(category) if isinstance(selection, Mapping) else None
+    return {str(name) for name in names} if isinstance(names, (list, tuple, set)) else set()
+
+
+def _apply_computed_option_score(
+    category_entry: MutableMapping[str, Any],
+    option_key: str,
+    posted: Optional[Decimal],
+    *,
+    overridden: bool,
+    reset: bool,
+    risk_score_map: Mapping[str, Any],
+    user: Any = None,
+) -> Optional[Decimal]:
+    """Set the score of an option that is scored in code and return it.
+
+    The posted value is taken only when the analyst typed it
+    (``overridden``). ``reset`` hands the score back to the computed value.
+    Otherwise the stored score stands, whatever the page posted.
+    """
+
+    entry = category_entry.get(option_key)
+    entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
+    if reset or (overridden and posted is None):
+        score = _as_decimal(entry.get("computed_score"))
+        entry["score_source"] = "computed"
+        entry.pop("score_override_by", None)
+        entry.pop("score_override_at", None)
+    elif overridden:
+        score = posted
+        entry["score_source"] = "override"
+        entry["score_override_by"] = user_label(user) or None
+        entry["score_override_at"] = timezone.now().isoformat(timespec="seconds")
+    else:
+        score = _as_decimal(entry.get("score"))
+    entry["score"] = None if score is None else float(score)
+    entry["risk"] = _score_to_risk(score, risk_score_map)
+    category_entry[option_key] = entry
+    return score
+
+
 def build_workbook_entry_payload(
     *,
     project,
@@ -992,8 +1046,18 @@ def build_workbook_entry_payload(
     areas: Optional[Mapping[str, Any]] = None,
     dns: Optional[Mapping[str, Any]] = None,
     area_updates: Optional[Mapping[str, Any]] = None,
+    score_overrides: Optional[Mapping[str, Any]] = None,
+    score_resets: Optional[Mapping[str, Any]] = None,
+    user: Any = None,
 ) -> Dict[str, Any]:
-    """Return updated workbook data for inline workbook entry."""
+    """Return updated workbook data for inline workbook entry.
+
+    ``score_overrides`` and ``score_resets`` name, per area, the options
+    scored in code (``rolodex/scoring``) whose score the analyst typed over
+    or handed back to the computed value. The page posts every score box on
+    every save, so for those options a posted score counts only when the
+    option is named in ``score_overrides``.
+    """
 
     normalized_workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
     scoping_state = normalize_project_scoping(getattr(project, "scoping", {}))
@@ -1012,9 +1076,17 @@ def build_workbook_entry_payload(
             existing_dns.update(normalized_dns)
             normalized_workbook["dns"] = existing_dns
 
+    card_values_by_area: Dict[str, Dict[str, Any]] = {}
     if isinstance(areas, Mapping):
         for area_key, area_payload in areas.items():
             normalized_area = _normalize_area_payload(area_key, area_payload)
+            # Values of an option card (rolodex/option_cards.py). They are laid
+            # over the area once the fields above have been merged.
+            card_values = normalize_option_area_payload(
+                project, area_key, area_payload, normalized_workbook.get(area_key), user
+            )
+            if card_values:
+                card_values_by_area[area_key] = card_values
             if not normalized_area:
                 continue
 
@@ -1095,6 +1167,9 @@ def build_workbook_entry_payload(
             existing_area.update(normalized_area)
             normalized_workbook[area_key] = existing_area
 
+    for area_key, card_values in card_values_by_area.items():
+        normalized_workbook[area_key] = deep_merge(normalized_workbook.get(area_key), card_values)
+
     if area_updates is not None:
         normalized_updates = _normalize_area_updates(area_updates)
         existing_updates = (
@@ -1172,6 +1247,7 @@ def build_workbook_entry_payload(
 
     score_updates: MutableMapping[str, MutableMapping[str, Any]] = {}
     category_scores: Dict[str, Optional[Decimal]] = {}
+    computed_options = bool(getattr(project, "is_ca_model", False))
     if isinstance(scores, Mapping):
         score_updates = deepcopy(normalized_workbook.get("external_internal_grades", {}))
         scoping_weights = getattr(project, "scoping_weights", {}) or {}
@@ -1180,8 +1256,21 @@ def build_workbook_entry_payload(
                 continue
             category_entry = score_updates.setdefault(category, {})
             option_scores: Dict[str, Optional[Decimal]] = {}
+            overridden_options = _option_names(score_overrides, category)
+            reset_options = _option_names(score_resets, category)
             for option_key, value in option_payload.items():
                 score_value = _as_decimal(value)
+                if computed_options and (category, option_key) in OPTION_SCORERS:
+                    option_scores[option_key] = _apply_computed_option_score(
+                        category_entry,
+                        option_key,
+                        score_value,
+                        overridden=option_key in overridden_options,
+                        reset=option_key in reset_options,
+                        risk_score_map=risk_score_map,
+                        user=user,
+                    )
+                    continue
                 option_scores[option_key] = score_value
                 if isinstance(category_entry.get(option_key), Mapping):
                     category_entry[option_key]["score"] = None if score_value is None else float(score_value)

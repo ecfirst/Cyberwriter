@@ -63,6 +63,15 @@ AI_REVIEW_SECTIONS = (
     ("cloud_management_rt", "Cloud Management", "cloud", "cloud_management"),
     ("iam_management_rt", "IAM Management", "cloud", "iam_management"),
     ("system_configuration_rt", "System Configuration", "cloud", "system_configuration"),
+    # Options of the Profile, Depth and Size model.
+    ("entra_identity_rt", "Entra Identity", "iam", "entra_identity"),
+    ("shares_rt", "File Shares", "internal", "shares"),
+    ("virt_backup_rt", "Virtualization & Backup", "internal", "virt_backup"),
+    ("m365_rt", "Microsoft 365", "cloud", "m365"),
+    ("azure_rt", "Azure", "cloud", "azure"),
+    ("aws_rt", "AWS", "cloud", "aws"),
+    ("oci_rt", "OCI", "cloud", "oci"),
+    ("gcp_rt", "GCP", "cloud", "gcp"),
 )
 
 AI_REVIEW_SECTION_CHOICES = [(key, label) for key, label, _category, _scoping_key in AI_REVIEW_SECTIONS]
@@ -362,6 +371,126 @@ AI_REVIEW_PROMPT_DEFAULTS: "OrderedDict[str, Dict[str, str]]" = OrderedDict(
                 "footer": (
                     "End the paragraph with this risk statement: ecfirst has determined the risk related to system "
                     "configuration is {risk}."
+                ),
+            },
+        ),
+        (
+            "entra_identity_rt",
+            {
+                "label": "Entra Identity",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the Microsoft Entra ID identity baseline: "
+                    "multi-factor authentication, legacy authentication, privileged roles, application permissions "
+                    "and guest access. Use the following project data as context and keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined that the deviations from the "
+                    "identity baseline create a {risk} risk to cloud identities."
+                ),
+            },
+        ),
+        (
+            "shares_rt",
+            {
+                "label": "File Shares",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the file share review: shares readable or "
+                    "writable by all users, and credentials or sensitive information found in them. Do not name files, "
+                    "folders or people. Use the following project data as context and keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined that the file share exposures "
+                    "create a {risk} risk of unauthorized access to information."
+                ),
+            },
+        ),
+        (
+            "virt_backup_rt",
+            {
+                "label": "Virtualization & Backup",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the review of the virtualization platform, "
+                    "its management interfaces and the backup controls that support recovery from ransomware. Use the "
+                    "following project data as context and keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined that the weaknesses in the "
+                    "virtualization and backup environment create a {risk} risk to recovery."
+                ),
+            },
+        ),
+        (
+            "m365_rt",
+            {
+                "label": "Microsoft 365",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the review of the Microsoft 365 configuration "
+                    "as compared to the CIS Benchmark recommendations. Use the following project data as context and "
+                    "keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined the risk related to the "
+                    "Microsoft 365 configuration is {risk}."
+                ),
+            },
+        ),
+        (
+            "azure_rt",
+            {
+                "label": "Azure",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the review of the Azure configuration "
+                    "as compared to the CIS Benchmark recommendations. Use the following project data as context and "
+                    "keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined the risk related to the "
+                    "Azure configuration is {risk}."
+                ),
+            },
+        ),
+        (
+            "aws_rt",
+            {
+                "label": "AWS",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the review of the AWS configuration "
+                    "as compared to the CIS Benchmark recommendations. Use the following project data as context and "
+                    "keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined the risk related to the "
+                    "AWS configuration is {risk}."
+                ),
+            },
+        ),
+        (
+            "oci_rt",
+            {
+                "label": "OCI",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the review of the OCI configuration "
+                    "as compared to the CIS Benchmark recommendations. Use the following project data as context and "
+                    "keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined the risk related to the "
+                    "OCI configuration is {risk}."
+                ),
+            },
+        ),
+        (
+            "gcp_rt",
+            {
+                "label": "GCP",
+                "instruction": (
+                    "Provide an executive summary in a single paragraph for the review of the GCP configuration "
+                    "as compared to the CIS Benchmark recommendations. Use the following project data as context and "
+                    "keep the response concise."
+                ),
+                "footer": (
+                    "End the paragraph with this risk statement: ecfirst has determined the risk related to the "
+                    "GCP configuration is {risk}."
                 ),
             },
         ),

@@ -18,6 +18,9 @@ CAP_SECTION_SCOPE: Dict[str, tuple] = {
     "web": ("external", "web"),
     "sql": ("internal", "sql"),
     "snmp": ("internal", "snmp"),
+    "shares": ("internal", "shares"),
+    "virt_backup": ("internal", "virt_backup"),
+    "entra_identity": ("iam", "entra_identity"),
     "endpoint": ("internal", "endpoint"),
     "password": ("iam", "password"),
     "ad": ("iam", "ad"),
@@ -343,6 +346,9 @@ def collect_cap_rows(cap_data: Any, *, include_unscored_text: bool = False) -> L
     collector.simple(cap_data, "osint")
     collector.simple(cap_data, "sql")
     collector.simple(cap_data, "snmp")
+    collector.simple(cap_data, "shares")
+    collector.simple(cap_data, "virt_backup")
+    collector.simple(cap_data, "entra_identity")
     collector.password(cap_data)
     collector.domain_section(cap_data, "ad")
     collector.domain_section(cap_data, "ad_attack_paths")

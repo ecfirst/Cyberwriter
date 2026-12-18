@@ -17,6 +17,13 @@ value whenever present. The project-wide summary (``score_attack_paths``)
 rolls per-domain scores up by taking the worst (maximum) value across
 domains, both per metric and for the overall aggregate — consistent with the
 rubric's own philosophy that an attacker only needs the single easiest path.
+
+Twenty metrics are scored: the twelve of the rubric, six from the IAM_Audit
+ACL / identity checks and two from the virtualization and backup checks. The
+later eight read inventory files, so each has its own count rule
+(``ATTACK_PATHS_COUNT_FUNCTIONS``) and some have an "unknown" count
+(``unknown_count``). ``ATTACK_PATHS_CONTEXT_KEYS`` names the files that are
+stored for context and never scored.
 """
 
 from __future__ import annotations
@@ -294,6 +301,565 @@ def score_adcs_ca_config(rows: Sequence[Mapping[str, Any]]) -> int:
     return 1
 
 
+# ---------------------------------------------------------------------------
+# The IAM_Audit ACL / identity metrics and the virtualization and backup
+# metrics (IAM_Audit_ACL_Identity_Scoring_Spec.md Part A and
+# Virt_Backup_Layers1-2_Scoring_Spec.md section 4).
+#
+# Most of these files are inventories, not finding lists: a row is a finding
+# only when the rule for its metric says so, and a row the script could not
+# read ("Unknown") never scores and is never counted. Each metric therefore
+# has its own ``count_<metric>`` beside its scorer, the way ``laps_coverage``
+# does, and ``unknown_count`` gives the ``{metric}_unknown`` figure.
+#
+# Values the scripts write are compared trimmed and ignoring case. A value
+# outside the documented set never escalates: it lands on the lowest tier
+# the metric defines for a finding.
+# ---------------------------------------------------------------------------
+
+
+def _cell(row: Any, field: str) -> str:
+    """Return a row field as trimmed text; a missing field, ``None`` or a non-row gives ``""``."""
+
+    value = row.get(field) if isinstance(row, Mapping) else None
+    return "" if value is None else str(value).strip()
+
+
+def _lower(row: Any, field: str) -> str:
+    return _cell(row, field).lower()
+
+
+def _yes(row: Any, field: str) -> bool:
+    return _lower(row, field) == "yes"
+
+
+def _split_tokens(value: str) -> List[str]:
+    """Split a ``; `` joined cell into its trimmed, lower-cased parts."""
+
+    return [part.strip().lower() for part in (value or "").split(";") if part.strip()]
+
+
+def _number(value: str) -> Optional[float]:
+    """Return the number a cell holds, or ``None`` for text such as ``N/A`` or ``Not set``."""
+
+    return _safe_number((value or "").replace(",", ""))
+
+
+# -- The domain filter ------------------------------------------------------
+
+_DN_DC_PATTERN = re.compile(r"(?:^|,)\s*DC\s*=\s*([^,]+)", re.IGNORECASE)
+
+
+def dn_to_dns(dn: Any) -> str:
+    """Turn a domain distinguished name into a lower-cased DNS name.
+
+    ``DC=corp,DC=example`` gives ``corp.example``. Text with no ``DC=`` part
+    (a host name, a blank) is not a distinguished name and gives ``""``.
+    """
+
+    parts = [match.group(1).strip() for match in _DN_DC_PATTERN.finditer(str(dn or ""))]
+    return ".".join(part for part in parts if part).lower()
+
+
+def filter_rows_for_domain(
+    rows: Optional[Sequence[Mapping[str, Any]]], domain: Any, column: str = "Domain"
+) -> List[Mapping[str, Any]]:
+    """Keep the rows that belong to ``domain``.
+
+    A row is kept when its ``column`` value is a distinguished name that
+    converts to ``domain`` (ignoring case), or when the value is not a
+    distinguished name at all (the script falls back to a host name when it
+    cannot read the domain, and some files have no such column).
+    """
+
+    wanted = str(domain or "").strip().rstrip(".").lower()
+    kept: List[Mapping[str, Any]] = []
+    for row in rows or []:
+        if not isinstance(row, Mapping):
+            continue
+        converted = dn_to_dns(row.get(column))
+        if not converted or converted == wanted:
+            kept.append(row)
+    return kept
+
+
+def domains_in_rows(rows: Optional[Sequence[Mapping[str, Any]]], column: str = "Domain") -> List[str]:
+    """List the DNS names of the domains a file holds, sorted, for an upload message."""
+
+    found = {dn_to_dns(row.get(column)) for row in rows or [] if isinstance(row, Mapping)}
+    found.discard("")
+    return sorted(found)
+
+
+# -- dcsync_rights ----------------------------------------------------------
+
+_ENTRA_CONNECT_NOTE_PREFIX = "entra connect sync account"
+
+
+def _dcsync_capable_rows(rows: Sequence[Mapping[str, Any]]) -> tuple:
+    """Split the DCSync-capable rows into ``(unexpected, Entra Connect sync accounts)``."""
+
+    unexpected: List[Mapping[str, Any]] = []
+    sync_accounts: List[Mapping[str, Any]] = []
+    for row in rows:
+        if not _yes(row, "DCSyncCapable"):
+            continue
+        if _lower(row, "Note").startswith(_ENTRA_CONNECT_NOTE_PREFIX):
+            sync_accounts.append(row)
+        else:
+            unexpected.append(row)
+    return unexpected, sync_accounts
+
+
+def count_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the unexpected principals that can DCSync; Entra Connect sync accounts are left out."""
+
+    return len(_dcsync_capable_rows(rows)[0])
+
+
+def score_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> int:
+    if not rows:
+        return 1
+
+    unexpected, sync_accounts = _dcsync_capable_rows(rows)
+    if unexpected:
+        return 6
+    # Two or more sync accounts usually means accounts left by earlier installs.
+    if len(sync_accounts) >= 2:
+        return 3
+    return 2
+
+
+# -- tier0_acl_exposure -----------------------------------------------------
+
+_PRINCIPAL_SID_PATTERN = re.compile(r"\((S-1-[\d-]+)\)$", re.IGNORECASE)
+_TIER0_BROAD_SIDS = {
+    "S-1-1-0",  # Everyone
+    "S-1-5-7",  # Anonymous
+    "S-1-5-11",  # Authenticated Users
+    "S-1-5-32-545",  # Users
+    "S-1-5-32-546",  # Guests
+    "S-1-5-32-554",  # Pre-Windows 2000 Compatible Access
+}
+# Domain Users, Domain Guests and Domain Computers of any domain.
+_TIER0_BROAD_DOMAIN_SID = re.compile(r"^S-1-5-21(?:-\d+)+-(?:513|514|515)$")
+# Account, Server, Print and Backup Operators.
+_TIER0_OPERATOR_SIDS = {"S-1-5-32-548", "S-1-5-32-549", "S-1-5-32-550", "S-1-5-32-551"}
+_TIER0_EXCHANGE_NAME = re.compile(r"^(Exchange |Organization Management)", re.IGNORECASE)
+
+_TIER0_ALWAYS_DIRECT_RIGHTS = {"genericall", "genericwrite", "writedacl", "writeowner"}
+_TIER0_DIRECT_WRITE_PROPERTIES = {
+    "all properties",
+    "member",
+    "msds-keycredentiallink",
+    "msds-allowedtoactonbehalfofotheridentity",
+}
+_TIER0_DIRECT_EXTENDED_RIGHTS = {"user-force-change-password", "all extended rights"}
+
+_TIER0_ROW_SCORES: Dict[str, Dict[str, int]] = {
+    "broad": {"direct": 6, "link": 6, "indirect": 6},
+    "other": {"direct": 6, "link": 5, "indirect": 4},
+    "exchange": {"direct": 5, "link": 4, "indirect": 4},
+    "operators": {"direct": 2, "link": 2, "indirect": 2},
+}
+
+
+def classify_tier0_principal(principal: Any) -> str:
+    """Return ``broad``, ``operators``, ``exchange`` or ``other`` for a ``name (SID)`` or raw SID."""
+
+    text = str(principal or "").strip()
+    match = _PRINCIPAL_SID_PATTERN.search(text)
+    sid = (match.group(1) if match else text).upper()
+    if sid in _TIER0_BROAD_SIDS or _TIER0_BROAD_DOMAIN_SID.match(sid):
+        return "broad"
+    if sid in _TIER0_OPERATOR_SIDS:
+        return "operators"
+    if _TIER0_EXCHANGE_NAME.match(text):
+        return "exchange"
+    return "other"
+
+
+def classify_tier0_right(right: Any, applies_to: Any = "", target_type: Any = "") -> str:
+    """Return ``direct`` (takeover), ``link`` (gPLink) or ``indirect`` for one access right.
+
+    A pairing the rule table does not name is ``indirect``: every row of the
+    file is a finding, and an unlisted one takes the lowest class.
+    """
+
+    right_key = str(right or "").strip().lower()
+    applies_key = str(applies_to or "").strip().lower()
+    target_key = str(target_type or "").strip().lower()
+
+    if right_key in _TIER0_ALWAYS_DIRECT_RIGHTS:
+        return "direct"
+    if right_key == "writeproperty":
+        if applies_key in _TIER0_DIRECT_WRITE_PROPERTIES:
+            return "direct"
+        if applies_key == "gplink":
+            return "link"
+        return "indirect"
+    if right_key == "self":
+        return "direct" if applies_key == "member" else "indirect"
+    if right_key == "extendedright":
+        return "direct" if applies_key in _TIER0_DIRECT_EXTENDED_RIGHTS else "indirect"
+    if right_key == "owner":
+        # The owner of a privileged user is usually the account that created it.
+        return "indirect" if target_key == "privilegeduser" else "direct"
+    return "indirect"
+
+
+def score_tier0_acl_exposure(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Score every row by who holds the right and what it allows, then take the worst."""
+
+    best = 1
+    for row in rows or []:
+        principal_class = classify_tier0_principal(_cell(row, "Principal"))
+        right_class = classify_tier0_right(
+            _cell(row, "Right"), _cell(row, "AppliesTo"), _cell(row, "TargetType")
+        )
+        best = max(best, _TIER0_ROW_SCORES[principal_class][right_class])
+    return best
+
+
+# -- domain_settings --------------------------------------------------------
+
+
+def _finding_yes_rows(rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    return [row for row in rows or [] if _yes(row, "Finding")]
+
+
+def _finding_unknown_rows(rows: Sequence[Mapping[str, Any]]) -> int:
+    return sum(1 for row in rows or [] if _lower(row, "Finding") == "unknown")
+
+
+def count_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the settings flagged as a finding (``Finding = Yes``)."""
+
+    return len(_finding_yes_rows(rows))
+
+
+def score_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
+    yes_rows = _finding_yes_rows(rows)
+    if not yes_rows:
+        return 1
+
+    # Domains whose built-in Administrator account is enabled.
+    admin_enabled_domains = {
+        _lower(row, "Domain")
+        for row in rows
+        if _lower(row, "Setting") == "administratorenabled" and _lower(row, "Value") == "true"
+    }
+
+    best = 1
+    for row in yes_rows:
+        setting = _lower(row, "Setting")
+        value = _number(_cell(row, "Value"))
+        if setting == "machineaccountquota":
+            score = 4
+        elif setting == "krbtgtpasswordagedays":
+            if value is None or value <= 365:
+                score = 3
+            elif value <= 1095:
+                score = 4
+            else:
+                score = 5
+        elif setting == "administratorpasswordagedays":
+            score = 4 if value is not None and value > 1095 else 3
+            if _lower(row, "Domain") in admin_enabled_domains:
+                score += 1
+        else:
+            # RODCKrbtgtPasswordAgeDays, and any setting the table does not name.
+            score = 3
+        best = max(best, score)
+    return best
+
+
+# -- trusts -----------------------------------------------------------------
+
+_TRUST_DIRECTION_TOKENS = {"sid filtering disabled", "forest trust treated as external"}
+_TRUST_TGT_DELEGATION_TOKEN = "tgt delegation enabled across the trust"
+_TRUST_EXPOSED_DIRECTIONS = {"outbound", "bidirectional"}
+
+
+def _trust_finding_tokens(row: Mapping[str, Any]) -> List[str]:
+    """Return a trust row's finding tokens; ``-`` and ``Info:`` tokens are not findings."""
+
+    return [
+        token
+        for token in _split_tokens(_cell(row, "Findings"))
+        if token != "-" and not token.startswith("info:")
+    ]
+
+
+def _trust_row_score(row: Mapping[str, Any]) -> int:
+    direction = _lower(row, "Direction")
+    best = 1
+    for token in _trust_finding_tokens(row):
+        if token in _TRUST_DIRECTION_TOKENS:
+            # SID filtering protects the trusting side, so the risk lands on
+            # this domain only when the trust is outbound or bidirectional.
+            score = 5 if direction in _TRUST_EXPOSED_DIRECTIONS else 3
+        elif token == _TRUST_TGT_DELEGATION_TOKEN:
+            score = 5
+        else:
+            # "RC4 only", and any finding the table does not name.
+            score = 3
+        best = max(best, score)
+    return best
+
+
+def count_trusts(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the trusts with at least one finding that is not informational."""
+
+    return sum(1 for row in rows or [] if _trust_finding_tokens(row))
+
+
+def score_trusts(rows: Sequence[Mapping[str, Any]]) -> int:
+    row_scores = [_trust_row_score(row) for row in rows or []]
+    if not row_scores:
+        return 1
+    if sum(1 for score in row_scores if score >= 5) >= 2:
+        return 6
+    return max(row_scores)
+
+
+# -- dc_legacy_protocols ----------------------------------------------------
+
+# (score on some DCs, score on every DC that could be read)
+_DC_LEGACY_SOME_ALL_SCORES: Dict[str, tuple] = {
+    "ldapchannelbinding": (3, 4),
+    "llmnr": (2, 3),
+    "netbios-ns": (2, 3),
+}
+_DC_LEGACY_FIXED_SCORES: Dict[str, int] = {"nolmhash": 5, "printspooler": 4}
+_DC_LEGACY_NEVER_SCORED = {"mdns"}
+_LM_WEAK_LEVELS = {0, 1, 2}
+
+
+def _dc_legacy_finding_rows(rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    return [
+        row
+        for row in _finding_yes_rows(rows)
+        if _lower(row, "Setting") not in _DC_LEGACY_NEVER_SCORED
+    ]
+
+
+def count_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the settings flagged on a domain controller (``Finding = Yes``; mDNS never counts)."""
+
+    return len(_dc_legacy_finding_rows(rows))
+
+
+def unknown_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the domain controllers that could not be read (``ReadMethod = Failed``)."""
+
+    return len({_lower(row, "DC") for row in rows or [] if _lower(row, "ReadMethod") == "failed"})
+
+
+def score_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> int:
+    findings = _dc_legacy_finding_rows(rows)
+    if not findings:
+        return 1
+
+    # Per setting, the DCs that gave a readable answer: "all DCs" means these.
+    readable: Dict[str, set] = {}
+    for row in rows:
+        if _lower(row, "Finding") == "unknown" or _lower(row, "ReadMethod") == "failed":
+            continue
+        readable.setdefault(_lower(row, "Setting"), set()).add(_lower(row, "DC"))
+
+    by_setting: Dict[str, List[Mapping[str, Any]]] = {}
+    for row in findings:
+        by_setting.setdefault(_lower(row, "Setting"), []).append(row)
+
+    best = 1
+    for setting, setting_rows in by_setting.items():
+        if setting == "lmcompatibilitylevel":
+            levels = [_number(_cell(row, "Value")) for row in setting_rows]
+            score = 5 if any(level in _LM_WEAK_LEVELS for level in levels) else 4
+        elif setting in _DC_LEGACY_FIXED_SCORES:
+            score = _DC_LEGACY_FIXED_SCORES[setting]
+        elif setting in _DC_LEGACY_SOME_ALL_SCORES:
+            some_score, all_score = _DC_LEGACY_SOME_ALL_SCORES[setting]
+            flagged = {_lower(row, "DC") for row in setting_rows}
+            score = all_score if flagged >= (readable.get(setting, set()) | flagged) else some_score
+        else:
+            score = 2
+        best = max(best, score)
+    return best
+
+
+# -- entra_connect_footprint ------------------------------------------------
+
+
+def count_entra_connect_footprint(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the rows flagged as a finding; the rest of the file is context."""
+
+    return len(_finding_yes_rows(rows))
+
+
+def score_entra_connect_footprint(rows: Sequence[Mapping[str, Any]]) -> int:
+    yes_rows = _finding_yes_rows(rows)
+    if not yes_rows:
+        sync_accounts = sum(1 for row in rows or [] if _lower(row, "Type") == "syncaccount")
+        return 2 if sync_accounts >= 2 else 1
+
+    for row in yes_rows:
+        if _lower(row, "Type") != "seamlesssso":
+            continue
+        days = _number(_cell(row, "DaysSincePwdSet"))
+        if days is not None and days > 365:
+            return 4
+    return 3
+
+
+# -- esx_admins_group -------------------------------------------------------
+
+_ESX_ACCOUNT_OPERATORS = "account operators"
+_ESX_NO_MEMBERS = {"(no members)", "-", ""}
+
+
+def _esx_finding_rows(rows: Sequence[Mapping[str, Any]]) -> tuple:
+    """Split the ``Finding = Yes`` rows into ``(member rows, missing-group rows)``."""
+
+    member_rows: List[Mapping[str, Any]] = []
+    missing_rows: List[Mapping[str, Any]] = []
+    for row in _finding_yes_rows(rows):
+        # The Account Operators row is context and never a finding.
+        if _lower(row, "Group") == _ESX_ACCOUNT_OPERATORS:
+            continue
+        if _yes(row, "Exists"):
+            member_rows.append(row)
+        else:
+            missing_rows.append(row)
+    return member_rows, missing_rows
+
+
+def _account_operators_has_members(rows: Sequence[Mapping[str, Any]]) -> bool:
+    for row in rows or []:
+        if _lower(row, "Group") != _ESX_ACCOUNT_OPERATORS:
+            continue
+        if _lower(row, "Finding") == "unknown":
+            continue
+        if _lower(row, "Member") not in _ESX_NO_MEMBERS:
+            return True
+    return False
+
+
+def count_esx_admins_group(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the non-administrator members, plus one when the group is missing and that is a finding.
+
+    The missing-group condition writes up to three rows, one per group name,
+    and is one finding.
+    """
+
+    member_rows, missing_rows = _esx_finding_rows(rows)
+    return len(member_rows) + (1 if missing_rows else 0)
+
+
+def score_esx_admins_group(
+    rows: Sequence[Mapping[str, Any]], vsphere_default_admin_group: bool = False
+) -> int:
+    """Score the AD half of the ESX Admins question.
+
+    ``vsphere_default_admin_group`` is the project's vSphere review saying a
+    host uses the default admin group; with it, one non-administrator member
+    reaches the top tier.
+    """
+
+    member_rows, missing_rows = _esx_finding_rows(rows)
+    if member_rows:
+        if len(member_rows) >= 10 or vsphere_default_admin_group:
+            return 6
+        return 5
+    if missing_rows:
+        # Account Operators members can create the missing group by default.
+        return 5 if _account_operators_has_members(rows) else 4
+    return 1
+
+
+# -- backup_account_risks ---------------------------------------------------
+
+_ROASTABLE_FLAGS = {"kerberoastable", "asreproastable"}
+
+
+def _backup_scored_rows(rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """Disabled accounts are ignored."""
+
+    return [row for row in rows or [] if _lower(row, "Enabled") != "false"]
+
+
+def _backup_row_score(row: Mapping[str, Any]) -> int:
+    """Score one account with the first rule that matches."""
+
+    flags = set(_split_tokens(_cell(row, "Flags")))
+    service_account = "serviceaccountmatch" in _split_tokens(_cell(row, "Source"))
+    domain_admin = "domainadmin" in flags
+    backup_operator = "backupoperator" in flags
+    roastable = bool(flags & _ROASTABLE_FLAGS)
+
+    if service_account and domain_admin:
+        return 6 if roastable else 5
+    if "unconstraineddelegation" in flags:
+        return 5
+    if backup_operator and not domain_admin:
+        return 5 if roastable else 4
+    if roastable:
+        return 4
+    if flags & {"admincount", "oldpassword"}:
+        return 3
+    if "pwdneverexpires" in flags:
+        return 2
+    return 1
+
+
+def count_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the enabled accounts that score 3 or more.
+
+    A password that never expires does not count by itself.
+    """
+
+    return sum(1 for row in _backup_scored_rows(rows) if _backup_row_score(row) >= 3)
+
+
+def unknown_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the accounts that could not be read (``Enabled = Unknown``)."""
+
+    return sum(1 for row in rows or [] if _lower(row, "Enabled") == "unknown")
+
+
+def score_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> int:
+    return max([_backup_row_score(row) for row in _backup_scored_rows(rows)], default=1)
+
+
+# -- virt_backup_inventory (context, never scored) --------------------------
+
+_ESXI_OS_PATTERN = re.compile(r"ESX|VMkernel", re.IGNORECASE)
+
+
+def virt_backup_inventory_counts(rows: Optional[Sequence[Mapping[str, Any]]]) -> Dict[str, Any]:
+    """Return the counts kept on the domain entry for the virtualization and backup inventory.
+
+    Low-confidence rows come from a name or description match alone, so they
+    are counted apart and never among the computers.
+    """
+
+    computers = [row for row in rows or [] if _lower(row, "ObjectType") == "computer"]
+    confident = [row for row in computers if _lower(row, "Confidence") in {"high", "medium"}]
+    return {
+        "virt_backup_computers": len(confident),
+        "virt_backup_hypervisors": sum(1 for row in confident if _lower(row, "Role") == "hypervisor"),
+        "virt_backup_low_confidence": sum(
+            1 for row in rows or [] if _lower(row, "Confidence") == "low"
+        ),
+        "virt_backup_esxi_joined": (
+            "Yes"
+            if any(_ESXI_OS_PATTERN.search(_cell(row, "OperatingSystem")) for row in computers)
+            else "No"
+        ),
+    }
+
+
 # Metrics that don't need any cross-referenced context beyond their own rows.
 _SIMPLE_SCORE_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]] = {
     "kerberoastable": score_kerberoastable,
@@ -307,9 +873,19 @@ _SIMPLE_SCORE_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]]
     "ldap_bind_test": score_ldap_bind_test,
     "adcs_vulnerable_templates": score_adcs_vulnerable_templates,
     "adcs_ca_config": score_adcs_ca_config,
+    "dcsync_rights": score_dcsync_rights,
+    "tier0_acl_exposure": score_tier0_acl_exposure,
+    "domain_settings": score_domain_settings,
+    "trusts": score_trusts,
+    "dc_legacy_protocols": score_dc_legacy_protocols,
+    "entra_connect_footprint": score_entra_connect_footprint,
+    "backup_account_risks": score_backup_account_risks,
 }
 
-# All 12 metric keys this scorer understands, in rubric-table order.
+# All 20 metric keys this scorer understands: the rubric's twelve in
+# rubric-table order, then the ACL / identity six, then the virtualization and
+# backup two. ``privileged_not_protected`` and ``esx_admins_group`` need more
+# than their own rows, so they are scored outside ``_SIMPLE_SCORE_FUNCTIONS``.
 ATTACK_PATHS_METRIC_KEYS: List[str] = [
     "kerberoastable",
     "asrep_roastable",
@@ -323,10 +899,59 @@ ATTACK_PATHS_METRIC_KEYS: List[str] = [
     "ldap_bind_test",
     "adcs_vulnerable_templates",
     "adcs_ca_config",
+    "dcsync_rights",
+    "tier0_acl_exposure",
+    "domain_settings",
+    "trusts",
+    "dc_legacy_protocols",
+    "entra_connect_footprint",
+    "esx_admins_group",
+    "backup_account_risks",
 ]
 
+# Files stored per domain for context: no score, no override, no CAP entry.
+ATTACK_PATHS_CONTEXT_KEYS: List[str] = ["virt_backup_inventory"]
 
-# The 12 assessor-override field names, one per metric, stored alongside each
+# Metrics whose missing file means "not assessed" (score ``None``, left out of
+# the aggregate) instead of the 1 every other metric gives. The DC legacy
+# protocol file is not produced for AWS Managed AD.
+ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE = frozenset({"dc_legacy_protocols"})
+
+# Count rules that are not simply ``len(rows)``, for the upload handler.
+ATTACK_PATHS_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]] = {
+    "laps_coverage": count_laps_not_covered,
+    "dcsync_rights": count_dcsync_rights,
+    "domain_settings": count_domain_settings,
+    "trusts": count_trusts,
+    "dc_legacy_protocols": count_dc_legacy_protocols,
+    "entra_connect_footprint": count_entra_connect_footprint,
+    "esx_admins_group": count_esx_admins_group,
+    "backup_account_risks": count_backup_account_risks,
+}
+
+# The metrics whose file can hold rows the script could not read; each gets a
+# ``{metric}_unknown`` count beside its count.
+ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]] = {
+    "domain_settings": _finding_unknown_rows,
+    "dc_legacy_protocols": unknown_dc_legacy_protocols,
+    "entra_connect_footprint": _finding_unknown_rows,
+    "esx_admins_group": _finding_unknown_rows,
+    "backup_account_risks": unknown_backup_account_risks,
+}
+
+
+def unknown_count(metric: str, rows: Optional[Sequence[Mapping[str, Any]]]) -> int:
+    """Return the ``{metric}_unknown`` count: what the script could not read.
+
+    Unknown rows never score and are never counted as findings. A metric
+    whose file has no "Unknown" value gives 0.
+    """
+
+    count_fn = ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS.get(metric)
+    return count_fn(rows or []) if count_fn else 0
+
+
+# The assessor-override field names, one per metric, stored alongside each
 # domain's count fields in workbook_data["ad_attack_paths"]["domains"][i].
 ATTACK_PATHS_SCORE_OVERRIDE_FIELDS: List[str] = [
     f"{metric_key}_score_override" for metric_key in ATTACK_PATHS_METRIC_KEYS
@@ -384,7 +1009,27 @@ def _score_override(domain_entry: Mapping[str, Any], metric_key: str) -> Optiona
     return None
 
 
-def compute_aggregate(metric_scores: Mapping[str, int]) -> Optional[float]:
+def _domain_has_file(artifacts: Mapping[str, Any], domain_key: str, metric_key: str) -> bool:
+    """Say whether a file is stored for one domain's one metric (an empty file counts)."""
+
+    domain_entry = artifacts.get(domain_key) if isinstance(artifacts, Mapping) else None
+    return isinstance(domain_entry, Mapping) and isinstance(domain_entry.get(metric_key), list)
+
+
+def _context_flag(context: Optional[Mapping[str, Any]], key: str) -> bool:
+    """Read a yes/no fact from ``context``, at the top level or under ``facts``."""
+
+    if not isinstance(context, Mapping):
+        return False
+    value = context.get(key)
+    if value is None and isinstance(context.get("facts"), Mapping):
+        value = context["facts"].get(key)
+    if isinstance(value, str):
+        return value.strip().lower() in {"yes", "true", "1"}
+    return bool(value)
+
+
+def compute_aggregate(metric_scores: Mapping[str, Optional[int]]) -> Optional[float]:
     """Aggregate = max of the per-check scores, +0.5 (capped at 6) if 2+ checks scored >=5."""
 
     scores = [score for score in metric_scores.values() if isinstance(score, (int, float))]
@@ -402,36 +1047,46 @@ def score_attack_paths_domain(
     artifacts: Mapping[str, Any],
     domain_entry: Mapping[str, Any],
     ad_domain_entry: Optional[Mapping[str, Any]],
+    context: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Score one domain's 12 AD Attack Paths metrics, honoring any assessor overrides.
+    """Score one domain's AD Attack Paths metrics, honoring any assessor overrides.
 
     ``artifacts`` is ``Project.data_artifacts["ad_attack_paths"]``. ``domain_entry``
     is this domain's entry from ``workbook_data["ad_attack_paths"]["domains"]``
     (carries any ``{metric}_score_override`` values). ``ad_domain_entry`` is the
     matching (by domain name) entry from ``workbook_data["ad"]["domains"]``, used
-    only for the Privileged-NotProtected denominator.
+    only for the Privileged-NotProtected denominator. ``context`` carries facts
+    from outside the domain's own files; the one read here is
+    ``vsphere_default_admin_group`` (the vSphere review found a host using the
+    default admin group), at the top level or under ``facts``.
+
+    A metric in ``ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE`` whose file was not
+    uploaded scores ``None`` and is left out of the aggregate.
     """
 
     domain_key = _domain_key(domain_entry)
 
-    metric_scores: Dict[str, int] = {}
-    for metric_key, score_fn in _SIMPLE_SCORE_FUNCTIONS.items():
+    metric_scores: Dict[str, Optional[int]] = {}
+    for metric_key in ATTACK_PATHS_METRIC_KEYS:
         override = _score_override(domain_entry, metric_key)
         if override is not None:
             metric_scores[metric_key] = override
             continue
+        if metric_key in ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE and not _domain_has_file(
+            artifacts, domain_key, metric_key
+        ):
+            metric_scores[metric_key] = None
+            continue
         rows = _domain_rows(artifacts, domain_key, metric_key)
-        metric_scores[metric_key] = score_fn(rows)
-
-    override = _score_override(domain_entry, "privileged_not_protected")
-    if override is not None:
-        metric_scores["privileged_not_protected"] = override
-    else:
-        rows = _domain_rows(artifacts, domain_key, "privileged_not_protected")
-        total_privileged = _domain_privileged_count(ad_domain_entry)
-        metric_scores["privileged_not_protected"] = score_privileged_not_protected(
-            rows, total_privileged
-        )
+        if metric_key == "privileged_not_protected":
+            total_privileged = _domain_privileged_count(ad_domain_entry)
+            metric_scores[metric_key] = score_privileged_not_protected(rows, total_privileged)
+        elif metric_key == "esx_admins_group":
+            metric_scores[metric_key] = score_esx_admins_group(
+                rows, _context_flag(context, "vsphere_default_admin_group")
+            )
+        else:
+            metric_scores[metric_key] = _SIMPLE_SCORE_FUNCTIONS[metric_key](rows)
 
     return {"metric_scores": metric_scores, "aggregate": compute_aggregate(metric_scores)}
 
@@ -440,6 +1095,7 @@ def score_attack_paths(
     artifacts: Optional[Mapping[str, Any]],
     attack_paths_domains: Optional[Sequence[Mapping[str, Any]]] = None,
     ad_domains: Optional[Sequence[Mapping[str, Any]]] = None,
+    context: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score every AD Attack Paths domain and roll up a project-wide summary.
 
@@ -448,13 +1104,14 @@ def score_attack_paths(
     ``workbook_data["ad_attack_paths"]["domains"]`` — drives which domains get
     scored and carries any assessor score overrides. ``ad_domains`` is
     ``workbook_data["ad"]["domains"]``, matched by domain name to cross-reference
-    the Privileged-NotProtected denominator for that same domain.
+    the Privileged-NotProtected denominator for that same domain. ``context`` is
+    passed to every domain (see ``score_attack_paths_domain``).
 
     Returns ``{"domains": {name: {"metric_scores": ..., "aggregate": ...}},
     "metric_scores": {...}, "aggregate": ...}`` — the top-level ``metric_scores``/
     ``aggregate`` are project-wide roll-ups (the worst value across domains, per
     metric and overall), kept at the same keys the Scoring card and IAM grading
-    already read.
+    already read. A metric no domain could assess rolls up to ``None``.
     """
 
     artifacts = artifacts if isinstance(artifacts, Mapping) else {}
@@ -477,7 +1134,7 @@ def score_attack_paths(
                 continue
             ad_domain_entry = ad_domains_by_key.get(_domain_key(domain_entry))
             domains_result[domain_name] = score_attack_paths_domain(
-                artifacts, domain_entry, ad_domain_entry
+                artifacts, domain_entry, ad_domain_entry, context
             )
 
     if not domains_result:
@@ -490,11 +1147,14 @@ def score_attack_paths(
             "aggregate": compute_aggregate(baseline_scores),
         }
 
-    rollup_metric_scores: Dict[str, int] = {}
+    rollup_metric_scores: Dict[str, Optional[int]] = {}
     for metric_key in ATTACK_PATHS_METRIC_KEYS:
-        rollup_metric_scores[metric_key] = max(
-            result["metric_scores"][metric_key] for result in domains_result.values()
-        )
+        assessed = [
+            result["metric_scores"][metric_key]
+            for result in domains_result.values()
+            if result["metric_scores"][metric_key] is not None
+        ]
+        rollup_metric_scores[metric_key] = max(assessed) if assessed else None
 
     domain_aggregates = [
         result["aggregate"]
@@ -508,3 +1168,356 @@ def score_attack_paths(
         "metric_scores": rollup_metric_scores,
         "aggregate": aggregate,
     }
+
+
+# ---------------------------------------------------------------------------
+# What the upload handler, the labels, the CAP map, the rubric dialog and the
+# upload rows need for the eight later metrics and the context file. The
+# twelve rubric metrics keep theirs where they already live (``views.py``,
+# ``data_parsers.py``).
+# ---------------------------------------------------------------------------
+
+# Same shape as ``ATTACK_PATHS_CSV_HEADER_MAP`` in ``views.py``: per file, the
+# lower-cased header and the column label the stored rows are keyed by. Every
+# column the specs fix is required; they name no optional column.
+ATTACK_PATHS_NEW_CSV_HEADER_MAP: Dict[str, Dict[str, str]] = {
+    "dcsync_rights": {
+        "domain": "Domain",
+        "principal": "Principal",
+        "getchanges": "GetChanges",
+        "getchangesall": "GetChangesAll",
+        "getchangesfiltered": "GetChangesFiltered",
+        "dcsynccapable": "DCSyncCapable",
+        "inherited": "Inherited",
+        "note": "Note",
+    },
+    "tier0_acl_exposure": {
+        "domain": "Domain",
+        "targettype": "TargetType",
+        "target": "Target",
+        "principal": "Principal",
+        "right": "Right",
+        "appliesto": "AppliesTo",
+        "inherited": "Inherited",
+    },
+    "domain_settings": {
+        "domain": "Domain",
+        "setting": "Setting",
+        "value": "Value",
+        "finding": "Finding",
+        "detail": "Detail",
+    },
+    "trusts": {
+        "domain": "Domain",
+        "trustpartner": "TrustPartner",
+        "direction": "Direction",
+        "trusttype": "TrustType",
+        "trustattributes": "TrustAttributes",
+        "intraforest": "IntraForest",
+        "sidfiltering": "SIDFiltering",
+        "selectiveauth": "SelectiveAuth",
+        "findings": "Findings",
+    },
+    "dc_legacy_protocols": {
+        "dc": "DC",
+        "setting": "Setting",
+        "value": "Value",
+        "finding": "Finding",
+        "detail": "Detail",
+        "readmethod": "ReadMethod",
+    },
+    "entra_connect_footprint": {
+        "domain": "Domain",
+        "object": "Object",
+        "type": "Type",
+        "detail": "Detail",
+        "passwordlastset": "PasswordLastSet",
+        "dayssincepwdset": "DaysSincePwdSet",
+        "finding": "Finding",
+    },
+    "esx_admins_group": {
+        "domain": "Domain",
+        "group": "Group",
+        "exists": "Exists",
+        "member": "Member",
+        "membertype": "MemberType",
+        "finding": "Finding",
+        "detail": "Detail",
+    },
+    "backup_account_risks": {
+        "domain": "Domain",
+        "account": "Account",
+        "source": "Source",
+        "enabled": "Enabled",
+        "flags": "Flags",
+        "dayssincepwdset": "DaysSincePwdSet",
+        "lastlogondate": "LastLogonDate",
+        "spn": "SPN",
+    },
+    "virt_backup_inventory": {
+        "domain": "Domain",
+        "object": "Object",
+        "objecttype": "ObjectType",
+        "role": "Role",
+        "signals": "Signals",
+        "confidence": "Confidence",
+        "operatingsystem": "OperatingSystem",
+        "enabled": "Enabled",
+        "passwordlastset": "PasswordLastSet",
+        "lastlogondate": "LastLogonDate",
+    },
+}
+
+# The files whose ``Domain`` column is a distinguished name and must go
+# through ``filter_rows_for_domain`` on upload. ``dc_legacy_protocols`` has a
+# ``DC`` column instead and is not filtered.
+ATTACK_PATHS_DOMAIN_FILTERED_KEYS: List[str] = [
+    key for key, headers in ATTACK_PATHS_NEW_CSV_HEADER_MAP.items() if "domain" in headers
+]
+
+ATTACK_PATHS_NEW_METRIC_LABELS: Dict[str, str] = {
+    "dcsync_rights": "DCSync Rights",
+    "tier0_acl_exposure": "Tier-0 ACL Exposure",
+    "domain_settings": "Domain Settings",
+    "trusts": "Domain Trusts",
+    "dc_legacy_protocols": "DC Legacy Protocols",
+    "entra_connect_footprint": "Entra Connect Footprint",
+    "esx_admins_group": "ESX Admins Group",
+    "backup_account_risks": "Backup Account Risks",
+}
+
+# The spec gives the context file no title; this one is for its upload row.
+ATTACK_PATHS_CONTEXT_LABELS: Dict[str, str] = {
+    "virt_backup_inventory": "Virtualization & Backup Infrastructure",
+}
+
+# Raised when the domain's count for the metric is greater than 0. Issue text,
+# recommendation and score are the specs' own; ``short_action`` is one line of
+# at most 140 characters for the Express findings summary.
+ATTACK_PATHS_NEW_CAP_ENTRIES: Dict[str, Dict[str, Any]] = {
+    "dcsync_rights": {
+        "issue": "Non-Administrative Principals Hold Directory Replication (DCSync) Rights",
+        "recommendation": (
+            "Remove `Replicating Directory Changes` and `Replicating Directory Changes All` from every "
+            "principal that is not a domain controller or a documented synchronization account, and "
+            "reset the krbtgt password twice if misuse cannot be ruled out."
+        ),
+        "score": 10,
+        "short_action": (
+            "Remove directory replication (DCSync) rights from every principal that is not a domain "
+            "controller or a documented synchronization account."
+        ),
+    },
+    "tier0_acl_exposure": {
+        "issue": "Non-Privileged Principals Hold Control Rights over Tier-0 Active Directory Objects",
+        "recommendation": (
+            "Remove write, ownership and delegation rights held by non-tier-0 principals on the domain "
+            "root, AdminSDHolder, the Domain Controllers OU, privileged groups and accounts, and the "
+            "Group Policy Objects linked to them."
+        ),
+        "score": 9,
+        "short_action": (
+            "Remove write, ownership and delegation rights held by non-tier-0 principals on tier-0 "
+            "Active Directory objects and the GPOs linked to them."
+        ),
+    },
+    "domain_settings": {
+        "issue": "Domain Settings Permit Machine Account Creation or Retain Aged Privileged Credentials",
+        "recommendation": (
+            "Set `ms-DS-MachineAccountQuota` to 0, rotate the krbtgt password twice and then on a "
+            "180-day schedule, and rotate the built-in Administrator password at least annually."
+        ),
+        "score": 6,
+        "short_action": (
+            "Set ms-DS-MachineAccountQuota to 0, rotate the krbtgt password twice, and rotate the "
+            "built-in Administrator password at least annually."
+        ),
+    },
+    "trusts": {
+        "issue": "Domain Trusts Are Configured Without SID Filtering or With Delegation Enabled",
+        "recommendation": (
+            "Enable SID filtering (quarantine) on external trusts, remove the treat-as-external flag "
+            "from forest trusts, disable TGT delegation across trust boundaries, and require AES on "
+            "every trust."
+        ),
+        "score": 8,
+        "short_action": (
+            "Enable SID filtering on external trusts, remove treat-as-external from forest trusts, "
+            "disable TGT delegation and require AES on every trust."
+        ),
+    },
+    "dc_legacy_protocols": {
+        "issue": "Domain Controllers Permit Legacy Authentication and Name-Resolution Protocols",
+        "recommendation": (
+            "Set `LmCompatibilityLevel` to 5 and `NoLMHash` to 1, enforce LDAP channel binding, stop "
+            "and disable the Print Spooler, and disable LLMNR and NetBIOS over TCP/IP on all domain "
+            "controllers."
+        ),
+        "score": 7,
+        "short_action": (
+            "Set LmCompatibilityLevel to 5 and NoLMHash to 1, enforce LDAP channel binding, and disable "
+            "the Print Spooler, LLMNR and NetBIOS on all DCs."
+        ),
+    },
+    "entra_connect_footprint": {
+        "issue": "Entra Seamless SSO Kerberos Key Has Not Been Rotated",
+        "recommendation": (
+            "Roll over the `AZUREADSSOACC` Kerberos decryption key at least every 30 days and remove "
+            "sync accounts left behind by retired Entra Connect servers."
+        ),
+        "score": 5,
+        "short_action": (
+            "Roll over the AZUREADSSOACC Kerberos decryption key at least every 30 days and remove "
+            "sync accounts left by retired Entra Connect servers."
+        ),
+    },
+    "esx_admins_group": {
+        "issue": "Active Directory Group Membership Grants Administrative Control of VMware ESXi Hosts",
+        "recommendation": (
+            "Remove non-administrative accounts from the ESX Admins group, or stop using Active "
+            "Directory for ESXi host administration. Update ESXi to 8.0 U3 or later and set the host "
+            "options that control the admin group so that a group cannot be created to gain host access."
+        ),
+        "score": 9,
+        "short_action": (
+            "Remove non-administrative accounts from the ESX Admins group, or stop using Active "
+            "Directory for ESXi host administration."
+        ),
+    },
+    "backup_account_risks": {
+        "issue": (
+            "Backup Service Accounts and Backup Operators Members Hold Excessive or Weakly Protected "
+            "Privileges"
+        ),
+        "recommendation": (
+            "Remove backup service accounts from Domain Admins and grant only the rights the backup "
+            "product documents. Empty the Backup Operators group or limit it to dedicated accounts. "
+            "Remove service principal names that are not needed, require Kerberos pre-authentication, "
+            "and rotate these passwords at least annually."
+        ),
+        "score": 8,
+        "short_action": (
+            "Remove backup service accounts from Domain Admins and grant only the rights the backup "
+            "product documents."
+        ),
+    },
+}
+
+# One line per tier of each scoring table, lowest first, for the rubric help dialog.
+ATTACK_PATHS_NEW_RUBRIC: Dict[str, List[tuple]] = {
+    "dcsync_rights": [
+        (1, "No rows"),
+        (2, "No principal can DCSync (partial replication rights only), or the only one is a single "
+            "Entra Connect sync account"),
+        (3, "Two or more Entra Connect sync accounts can DCSync"),
+        (6, "Any unexpected principal can DCSync"),
+    ],
+    "tier0_acl_exposure": [
+        (1, "No rows"),
+        (2, "Only operator groups (Account, Server, Print, Backup Operators) hold rights"),
+        (4, "An Exchange group holds a link or indirect right, or another principal an indirect right "
+            "(SPN write, create child, owner of a privileged user)"),
+        (5, "An Exchange group holds a takeover right, or another principal can link a GPO"),
+        (6, "A broad group (Everyone, Authenticated Users, Domain Users and the like) holds any right, "
+            "or another principal holds a takeover right"),
+    ],
+    "domain_settings": [
+        (1, "No setting is flagged"),
+        (3, "krbtgt password flagged and up to 365 days old, a read-only DC krbtgt password flagged, "
+            "or the Administrator password flagged and up to 1,095 days old"),
+        (4, "Machine account quota above 0, krbtgt password 366 to 1,095 days old, or the "
+            "Administrator password older than 1,095 days (or flagged with the account enabled)"),
+        (5, "krbtgt password older than 1,095 days, or the Administrator password older than 1,095 "
+            "days with the account enabled"),
+    ],
+    "trusts": [
+        (1, "No trust has a finding"),
+        (3, "RC4 only, or SID filtering relaxed on an inbound-only trust"),
+        (5, "SID filtering disabled or a forest trust treated as external on an outbound or "
+            "bidirectional trust, or TGT delegation enabled across a trust"),
+        (6, "Two or more trusts score 5"),
+    ],
+    "dc_legacy_protocols": [
+        (1, "No setting is flagged"),
+        (2, "LLMNR or NetBIOS name resolution enabled on some domain controllers"),
+        (3, "LLMNR or NetBIOS enabled on every domain controller, or LDAP channel binding not "
+            "enforced on some"),
+        (4, "LDAP channel binding not enforced on any domain controller, Print Spooler running, or "
+            "LmCompatibilityLevel of 3, 4 or not set"),
+        (5, "LmCompatibilityLevel of 0, 1 or 2, or LM hashes stored"),
+    ],
+    "entra_connect_footprint": [
+        (1, "No rows, or nothing flagged and at most one sync account"),
+        (2, "Two or more sync accounts and nothing flagged"),
+        (3, "Seamless SSO key flagged and up to 365 days old"),
+        (4, "Seamless SSO key older than 365 days"),
+    ],
+    "esx_admins_group": [
+        (1, "Nothing flagged"),
+        (4, "The group is missing while an ESXi host is domain-joined, and Account Operators has no "
+            "members"),
+        (5, "The group is missing and Account Operators has members, or the group has one or more "
+            "non-administrator members"),
+        (6, "Ten or more non-administrator members, or any when the vSphere review shows a host using "
+            "the default admin group"),
+    ],
+    "backup_account_risks": [
+        (1, "No flags, or a Domain Admin who is also in Backup Operators"),
+        (2, "Password never expires only"),
+        (3, "AdminCount set or a password older than 365 days"),
+        (4, "A Backup Operators member that is not a Domain Admin, or a roastable account"),
+        (5, "A backup service account in Domain Admins, unconstrained delegation, or a roastable "
+            "Backup Operators member"),
+        (6, "A backup service account in Domain Admins that is also roastable"),
+    ],
+}
+
+# The file name each upload expects, as IAM_Audit.ps1 writes it.
+ATTACK_PATHS_NEW_FILE_HINTS: Dict[str, str] = {
+    "dcsync_rights": "<client>_AD_DCSync-Rights.csv",
+    "tier0_acl_exposure": "<client>_AD_Tier0-ACL-Exposure.csv",
+    "domain_settings": "<client>_AD_Domain-Settings.csv",
+    "trusts": "<client>_AD_Trusts.csv",
+    "dc_legacy_protocols": "<client>_AD_DC-Legacy-Protocols.csv",
+    "entra_connect_footprint": "<client>_AD_Entra-Connect-Footprint.csv",
+    "esx_admins_group": "<client>_AD_ESX-Admins-Group.csv",
+    "backup_account_risks": "<client>_AD_Backup-Account-Risks.csv",
+    "virt_backup_inventory": "<client>_AD_Virt-Backup-Infrastructure.csv",
+}
+
+
+def derived_domain_values(domain_artifacts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Return the values kept on a domain entry that come only from its uploaded files.
+
+    The page does not post these, so they are worked out again on every
+    rebuild: the rows each new file could not read (``{metric}_unknown``),
+    the counts of the virtualization and backup inventory, and how many rows
+    the Entra Connect file holds (any row means the domain is synced to
+    Entra ID). A value is ``None`` while its file has not been uploaded.
+    """
+
+    artifacts = domain_artifacts if isinstance(domain_artifacts, Mapping) else {}
+    values: Dict[str, Any] = {}
+    for metric_key in ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS:
+        rows = artifacts.get(metric_key)
+        values[f"{metric_key}_unknown"] = unknown_count(metric_key, rows) if isinstance(rows, list) else None
+
+    inventory = artifacts.get("virt_backup_inventory")
+    if isinstance(inventory, list):
+        values.update(virt_backup_inventory_counts(inventory))
+    else:
+        values.update(
+            {
+                "virt_backup_computers": None,
+                "virt_backup_hypervisors": None,
+                "virt_backup_low_confidence": None,
+                "virt_backup_esxi_joined": None,
+            }
+        )
+
+    footprint = artifacts.get("entra_connect_footprint")
+    values["entra_connect_rows"] = len(footprint) if isinstance(footprint, list) else None
+    return values
+
+
+ATTACK_PATHS_DERIVED_DOMAIN_KEYS: List[str] = list(derived_domain_values(None))

@@ -10,7 +10,9 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
 
 from django.apps import apps
+from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
+from django.utils.text import get_valid_filename
 from xlsxwriter.workbook import Workbook
 
 from ghostwriter.rolodex.data_parsers import NEXPOSE_UPLOAD_REQUIREMENTS_BY_SLUG
@@ -26,6 +28,76 @@ logger = logging.getLogger(__name__)
 
 
 RowFormatFn = Callable[[int, Any, Dict[str, Any], bool], Any]
+
+
+SHARE_FINDINGS_EXPORT_HEADERS = [
+    "Reference",
+    "Host",
+    "Share",
+    "Path",
+    "Category",
+    "What matched",
+    "Opened or matched on name",
+    "Modified",
+    "Path as written in the report",
+]
+
+
+def build_share_findings_export(project) -> Tuple[str, bytes, int]:
+    """Return the name, content and row count of the full-path file share findings workbook.
+
+    This is the one document that holds the unmasked path of each finding. It
+    is produced only on request (never by :meth:`SupplementalDocumentBuilder.build`),
+    carries a notice in its first row, and every cell is written as text so a
+    path that starts with ``=`` is not read as a formula.
+    """
+
+    from ghostwriter.rolodex.share_paths import EXPORT_NOTICE, build_share_export_rows
+
+    artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
+    findings = artifacts.get("shares_findings")
+    rows = build_share_export_rows(findings if isinstance(findings, list) else [])
+
+    output = io.BytesIO()
+    workbook = Workbook(
+        output,
+        {"in_memory": True, "strings_to_formulas": False, "strings_to_urls": False, "strings_to_numbers": False},
+    )
+    base_font = {"font_name": "Arial", "font_size": 12}
+    notice_format = workbook.add_format({**base_font, "bold": True, "font_color": "#FF0000", "text_wrap": True})
+    header_format = workbook.add_format(
+        {
+            **base_font,
+            "border": 1,
+            "bold": True,
+            "bg_color": SupplementalDocumentBuilder.HEADER_FILL,
+            "font_color": SupplementalDocumentBuilder.HEADER_FONT,
+            "text_wrap": True,
+        }
+    )
+    cell_format = workbook.add_format({**base_font, "border": 1, "text_wrap": True, "valign": "top"})
+
+    worksheet = workbook.add_worksheet("File Share Findings")
+    last_column = len(SHARE_FINDINGS_EXPORT_HEADERS) - 1
+    worksheet.merge_range(0, 0, 0, last_column, EXPORT_NOTICE, notice_format)
+    worksheet.set_row(0, 36)
+    worksheet.freeze_panes(2, 0)
+    widths = [len(header) for header in SHARE_FINDINGS_EXPORT_HEADERS]
+    for column, header in enumerate(SHARE_FINDINGS_EXPORT_HEADERS):
+        worksheet.write_string(1, column, header, header_format)
+    for row_index, row in enumerate(rows, start=2):
+        for column, header in enumerate(SHARE_FINDINGS_EXPORT_HEADERS):
+            value = row.get(header) if isinstance(row, dict) else ""
+            text = "" if value is None else str(value)
+            widths[column] = max(widths[column], min(len(text), 80))
+            worksheet.write_string(row_index, column, text, cell_format)
+    for column, width in enumerate(widths):
+        worksheet.set_column(column, column, width + 2)
+    workbook.close()
+
+    client_name = getattr(getattr(project, "client", None), "name", "") or "Client"
+    file_name = get_valid_filename(f"{client_name}_FileShare-Findings_{timezone.localdate():%Y-%m-%d}.xlsx")
+    return file_name, output.getvalue(), len(rows)
 
 
 class SupplementalDocumentBuilder:
@@ -67,8 +139,44 @@ class SupplementalDocumentBuilder:
         self._append_wireless_upload(files)
         self._append_sql_upload(files)
         self._append_uploaded_nexpose(files)
+        self._append_option_uploads(files)
 
         return files
+
+    def _append_option_uploads(self, files: List[Tuple[str, bytes]]) -> None:
+        """Add one workbook per scoping option holding the files uploaded on its card.
+
+        Each uploaded file becomes a sheet with the columns its upload keeps.
+        A file whose rows carry the full path of a file share finding is left
+        out: those rows leave only through the full-path export.
+        """
+
+        from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
+        from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+        from ghostwriter.rolodex.share_paths import SHARE_PATH_ARTIFACT_KEYS
+
+        for definition in definitions_in_scope(self.project):
+            sheets = []
+            for spec in definition.uploads:
+                if spec.fmt == "text" or spec.artifact_key in SHARE_PATH_ARTIFACT_KEYS:
+                    continue
+                if not upload_present(self.artifacts, spec):
+                    continue
+                rows = upload_rows(self.artifacts, spec)
+                if not rows:
+                    continue
+                headers = list(spec.required_headers) + list(spec.optional_headers or ())
+                if spec.scope:
+                    scope_header = spec.scope.capitalize()
+                    rows = [{**row, scope_header: row.get("_scope", "")} for row in rows]
+                    headers = [scope_header] + headers
+                # A sheet name may not hold these characters, repeat, or pass 31.
+                name = re.sub(r"[\[\]:*?/\\]", " ", spec.label).strip()[:31] or spec.key[:31]
+                if name.lower() in {sheet["name"].lower() for sheet in sheets}:
+                    name = spec.key[:31]
+                sheets.append({"name": name, "headers": headers, "rows": rows})
+            if sheets:
+                files.append((f"{self.client_name} {definition.label}.xlsx", self._create_workbook(sheets)))
 
     def _create_workbook(self, sheets: Sequence[Dict[str, Any]]) -> bytes:
         output = io.BytesIO()
@@ -445,6 +553,17 @@ class SupplementalDocumentBuilder:
             ),
             ("adcs_ca_config", "ADCS CA Config", ["CA", "CA Host", "Findings", "Detail"]),
         ]
+        # The ACL, identity and virtualization and backup files: their
+        # columns are the ones the upload keeps.
+        from ghostwriter.rolodex.ad_attack_paths_scoring import (
+            ATTACK_PATHS_CONTEXT_LABELS,
+            ATTACK_PATHS_NEW_CSV_HEADER_MAP,
+            ATTACK_PATHS_NEW_METRIC_LABELS,
+        )
+
+        new_labels = {**ATTACK_PATHS_NEW_METRIC_LABELS, **ATTACK_PATHS_CONTEXT_LABELS}
+        for new_key, header_map in ATTACK_PATHS_NEW_CSV_HEADER_MAP.items():
+            report_configs.append((new_key, new_labels.get(new_key, new_key), list(header_map.values())))
 
         sort_strategies = {
             "kerberoastable": lambda r: (

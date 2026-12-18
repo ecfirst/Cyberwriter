@@ -2572,6 +2572,16 @@ LINTER_CONTEXT["project"]["data_artifacts"]["ad_attack_paths"] = (
 )
 
 
+
+def _apply_option_samples():
+    """Add the keys of the Profile, Depth and Size options (rolodex/scoring) to the sample."""
+
+    from ghostwriter.rolodex.scoring.lint_samples import apply_option_lint_samples
+
+    apply_option_lint_samples(LINTER_CONTEXT["project"])
+
+
+_apply_option_samples()
 _wrap_risk_rich_text_samples()
 
 LINTER_CONTEXT["project"]["data_artifacts"] = normalize_nexpose_artifacts_map(

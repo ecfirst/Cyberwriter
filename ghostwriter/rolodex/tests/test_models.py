@@ -551,7 +551,9 @@ class ProjectScopingWeightTests(TestCase):
         distribution = build_scoping_weight_distribution(payload)
         internal_weights = distribution["internal"]
         self.assertEqual(set(internal_weights.keys()), {"nexpose", "endpoint"})
-        self.assertEqual(sum(internal_weights.values()), Decimal("1"))
+        # 0.32 and 0.16 scale to two thirds and one third, which do not add
+        # up to exactly 1 in decimal arithmetic.
+        self.assertEqual(sum(internal_weights.values()).quantize(Decimal("0.000001")), Decimal("1"))
         self.assertGreater(internal_weights["nexpose"], Decimal("0.5"))
 
     def test_weight_distribution_handles_missing_configuration(self):

@@ -39,7 +39,19 @@ _WORKBOOK_RISK_PATHS: Dict[str, Sequence[Sequence[str]]] = {
     "cloud_management": (("external_internal_grades", "cloud", "cloud_management", "risk"),),
     "system_configuration": (
         ("external_internal_grades", "cloud", "system_configuration", "risk"),
+        ("external_internal_grades", "internal", "system_configuration", "risk"),
     ),
+    # Options of the Profile, Depth and Size model.
+    "shares": (("external_internal_grades", "internal", "shares", "risk"),),
+    "virt_backup": (("external_internal_grades", "internal", "virt_backup", "risk"),),
+    "db_benchmark": (("external_internal_grades", "internal", "db_benchmark", "risk"),),
+    "entra_identity": (("external_internal_grades", "iam", "entra_identity", "risk"),),
+    "rules": (("external_internal_grades", "firewall", "rules", "risk"),),
+    "m365": (("external_internal_grades", "cloud", "m365", "risk"),),
+    "azure": (("external_internal_grades", "cloud", "azure", "risk"),),
+    "aws": (("external_internal_grades", "cloud", "aws", "risk"),),
+    "oci": (("external_internal_grades", "cloud", "oci", "risk"),),
+    "gcp": (("external_internal_grades", "cloud", "gcp", "risk"),),
     "iot_iomt_nexpose": (("external_internal_grades", "internal", "iot_iomt", "risk"),),
 }
 

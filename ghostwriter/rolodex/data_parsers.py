@@ -366,6 +366,19 @@ ATTACK_PATHS_CAP_ISSUES: Dict[str, str] = {
     ),
 }
 
+# The eight metrics added with the Profile, Depth and Size model keep their
+# CAP wording beside their scorers.
+from ghostwriter.rolodex.ad_attack_paths_scoring import (  # noqa: E402  pylint: disable=wrong-import-position
+    ATTACK_PATHS_NEW_CAP_ENTRIES,
+)
+
+for _metric_key, _cap_entry in ATTACK_PATHS_NEW_CAP_ENTRIES.items():
+    ATTACK_PATHS_CAP_ISSUES[_metric_key] = _cap_entry["issue"]
+    DEFAULT_GENERAL_CAP_MAP.setdefault(
+        _cap_entry["issue"], (_cap_entry["recommendation"], _cap_entry["score"])
+    )
+del _metric_key, _cap_entry
+
 DEFAULT_PASSWORD_COMPLIANCE_MATRIX: Dict[str, Dict[str, Any]] = {
     "max_age": {
         "data_type": "numeric",

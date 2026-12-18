@@ -449,7 +449,7 @@ class AIReviewPromptTemplateTests(TestCase):
 
         rows = {row.section_key: row for row in AIReviewPromptTemplate.objects.all()}
         self.assertEqual(set(rows), set(AI_REVIEW_PROMPT_DEFAULTS))
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 25)
         for key, entry in AI_REVIEW_PROMPT_DEFAULTS.items():
             self.assertEqual(rows[key].instruction, entry["instruction"])
             self.assertEqual(rows[key].footer, entry["footer"])

@@ -807,8 +807,30 @@ class ScopingWeightMappingModelTests(TestCase):
         self.assertIn("external", mapping)
         self.assertIn("nexpose", mapping["external"])
         self.assertEqual(mapping["external"]["nexpose"], Decimal("0.5"))
-        self.assertEqual(sum(mapping["internal"].values()), Decimal("1"))
+        # The database benchmark is an add-on: the other Internal options sum
+        # to 1 and it is stored so that it is 0.08 of the total once selected.
+        internal = dict(mapping["internal"])
+        self.assertEqual(internal.pop("db_benchmark"), Decimal("0.0870"))
+        self.assertEqual(sum(internal.values()), Decimal("1"))
+        self.assertEqual(internal["nexpose"], Decimal("0.32"))
+        self.assertEqual(internal["virt_backup"], Decimal("0.16"))
+        self.assertEqual(internal["shares"], Decimal("0.11"))
+        self.assertEqual(
+            mapping["iam"],
+            {
+                "ad": Decimal("0.30"),
+                "ad_attack_paths": Decimal("0.30"),
+                "entra_identity": Decimal("0.20"),
+                "password": Decimal("0.20"),
+            },
+        )
+        self.assertEqual(
+            mapping["firewall"],
+            {"configuration": Decimal("0.40"), "os": Decimal("0.30"), "rules": Decimal("0.30")},
+        )
         cloud_mapping = mapping["cloud"]
+        for platform in ("m365", "azure", "aws", "oci", "gcp"):
+            self.assertEqual(cloud_mapping[platform], Decimal("0.2"))
         self.assertIn("system_configuration", cloud_mapping)
         self.assertEqual(cloud_mapping["iam_management"], Decimal("0.4"))
         self.assertEqual(cloud_mapping["cloud_management"], Decimal("0.4"))

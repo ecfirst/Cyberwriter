@@ -6,7 +6,7 @@ project gets false or empty values, so one template serves both.
 """
 
 # Standard Libraries
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 # Ghostwriter Libraries
 from ghostwriter.rolodex import ca_scope as ca_scope_rules
@@ -116,6 +116,46 @@ def _text_list(value: Any) -> List[str]:
     return [str(item) for item in value if item not in (None, "")]
 
 
+def _sample_coverage(project, selection: str) -> Dict[str, Any]:
+    """Return the coverage counts the sample selection upload (7.2) gives, added up across sites.
+
+    On a sampled scan the hosts scanned are the hosts selected. A count no
+    site's files give stays empty.
+    """
+
+    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
+    area = workbook.get("internal_nexpose")
+    sample = area.get("sample") if isinstance(area, dict) else None
+    sites = sample.get("sites") if isinstance(sample, dict) else None
+    if not isinstance(sites, list) or not sites:
+        return {}
+
+    def _total(key: str) -> Optional[int]:
+        # The card's own total where it has one: it is empty while any site
+        # lacks the figure, so part of the estate is never given as all of it.
+        if key in sample:
+            value = sample.get(key)
+            return value if isinstance(value, int) and not isinstance(value, bool) else None
+        values = [
+            site.get(key)
+            for site in sites
+            if isinstance(site, dict) and isinstance(site.get(key), int) and not isinstance(site.get(key), bool)
+        ]
+        return sum(values) if values else None
+
+    exclusions: List[Dict[str, str]] = []
+    for site in sites:
+        rows = site.get("exclusions") if isinstance(site, dict) else None
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("host"):
+                exclusions.append({"host": str(row.get("host")), "reason": str(row.get("reason") or "")})
+
+    coverage: Dict[str, Any] = {"hosts_discovered": _total("hosts_discovered"), "exclusions": exclusions}
+    if selection == "sample":
+        coverage["hosts_scanned"] = _total("hosts_selected")
+    return coverage
+
+
 def build_ca_report_context(project) -> Dict[str, Any]:
     """Return every 5.8 project-level key for ``project``."""
 
@@ -163,6 +203,7 @@ def build_ca_report_context(project) -> Dict[str, Any]:
         nexpose_flags = option_flags.get("internal.nexpose")
         if isinstance(nexpose_flags, dict):
             coverage["selection"] = str(nexpose_flags.get("selection") or "")
+        coverage.update(_sample_coverage(project, coverage["selection"]))
     context[KEY_INTERNAL_COVERAGE] = coverage
 
     # From the items in scope, not the depth: an adjustment can add the

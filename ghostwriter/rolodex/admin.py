@@ -37,6 +37,7 @@ from ghostwriter.rolodex.models import (
     ProjectSubTask,
     ProjectTarget,
     ProjectType,
+    ShareFindingsExportLog,
     WhiteCard,
 )
 from ghostwriter.rolodex.resources import (
@@ -320,6 +321,25 @@ class WhiteCardAdmin(admin.ModelAdmin):
             {"fields": ("issued", "title", "description")},
         ),
     )
+
+
+@admin.register(ShareFindingsExportLog)
+class ShareFindingsExportLogAdmin(admin.ModelAdmin):
+    """A record of who produced the full-path file share findings workbook. Read-only."""
+
+    list_display = ("created", "project", "username", "row_count")
+    list_filter = ("created",)
+    search_fields = ("username", "project__codename")
+    readonly_fields = ("project", "user", "username", "created", "row_count")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(ProjectContact)

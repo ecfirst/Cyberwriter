@@ -270,6 +270,11 @@ urlpatterns += [
         views.ProjectWorkbookDataUpdate.as_view(),
         name="project_workbook_data_update",
     ),
+    path(
+        "projects/<int:pk>/shares/findings-export/",
+        views.ProjectShareFindingsExport.as_view(),
+        name="project_share_findings_export",
+    ),
     path("projects/<int:pk>/data/files/", views.ProjectDataFileUpload.as_view(), name="project_data_file_upload"),
     path(
         "projects/<int:pk>/nexpose-missing/",

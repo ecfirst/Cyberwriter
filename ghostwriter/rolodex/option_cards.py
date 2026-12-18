@@ -1,0 +1,408 @@
+"""Card layouts for the scoping options defined in :mod:`ghostwriter.rolodex.scoring`.
+
+A card is described once, in Python, as a list of sections. The project page
+draws it from that description (``static/js/ca_option_cards.js``) and the
+values the page posts back are checked against the same description here, so
+a field exists in one place only.
+
+Section types
+-------------
+``uploads``   the files the card accepts (every upload of the option, or ``keys``)
+``metrics``   read-only values: ``items`` of ``{"path", "label"}``
+``fields``    typed inputs: ``fields`` of ``{"path", "label", "type", ...}``
+``grid``      the same inputs repeated per row: ``rows`` of ``{"key", "label"}`` and
+              ``columns`` of ``{"suffix", "label", "type", ...}``; a cell's path is
+              ``path_prefix + row key + suffix``
+``list``      a list the analyst adds rows to: ``path`` and ``fields``. With
+              ``"stamp": True`` each row records who added or changed it and
+              when, as ``by`` and ``at``
+``table``     read-only rows held in the workbook values: ``path`` and ``columns``
+``scores``    each metric's computed score, explanation, override and note
+``warnings``  a list of sentences held in the workbook values at ``path``
+``notice``    fixed ``text``
+``download``  a button that asks for a document made on request: ``label``,
+              ``text`` and ``action``, one of :data:`CARD_ACTIONS`
+
+Field types: ``number``, ``decimal``, ``text``, ``textarea``, ``select``
+(``choices``), ``checkbox``, ``yesno`` and ``date``.
+
+A section, field, row or column may carry ``comprehensive_only``,
+``express_only`` or ``flag`` (an option flag that must be set); it is then
+left out of the card, and its values are not accepted, when the project's
+scope does not include it. ``show_if`` (``{"path", "equals"}`` or
+``{"path", "in"}``) only hides it on the page.
+
+Paths are dotted and relative to the option's workbook values.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+from django.utils import timezone
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping
+
+from ghostwriter.rolodex.scoring import registry
+from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
+from ghostwriter.rolodex.scoring.overrides import (
+    OVERRIDE_AT_SUFFIX,
+    OVERRIDE_BY_SUFFIX,
+    OVERRIDE_NOTE_SUFFIX,
+    OVERRIDE_SUFFIX,
+    read_override_payload,
+    user_label,
+)
+from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
+
+# Documents a card can ask for, by action name: the URL name of the view that
+# makes it. The view does its own access check.
+CARD_ACTIONS = {
+    "share_findings_export": "rolodex:project_share_findings_export",
+}
+
+TEXT_MAX = 500
+TEXTAREA_MAX = 4000
+LIST_MAX = 200
+_MISSING = object()
+
+
+def _visible(item: Mapping[str, Any], definition: OptionDefinition, context: Mapping[str, Any]) -> bool:
+    if not context.get("is_ca_model"):
+        return True
+    is_express = bool(context.get("is_express"))
+    if item.get("comprehensive_only") and is_express:
+        return False
+    if item.get("express_only") and not is_express:
+        return False
+    flag = item.get("flag")
+    if flag:
+        option_id, name = (flag.rsplit(".", 1) if "." in flag else (definition.option_id, flag))
+        if not option_flag(context, option_id, name):
+            return False
+    return True
+
+
+def upload_allowed(spec: UploadSpec, definition: OptionDefinition, context: Mapping[str, Any]) -> bool:
+    """Return ``True`` when the project's scope includes the file ``spec`` describes."""
+
+    return _visible(
+        {"comprehensive_only": spec.comprehensive_only, "flag": spec.flag}, definition, context
+    )
+
+
+def _filter_items(items: Any, definition: OptionDefinition, context: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    return [dict(item) for item in items or [] if isinstance(item, Mapping) and _visible(item, definition, context)]
+
+
+def filtered_sections(definition: OptionDefinition, context: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Return the card's sections with everything outside the project's scope removed."""
+
+    sections: List[Dict[str, Any]] = []
+    for raw in (definition.card or {}).get("sections", []):
+        if not isinstance(raw, Mapping) or not _visible(raw, definition, context):
+            continue
+        section = dict(raw)
+        for key in ("fields", "items", "rows", "columns"):
+            if key in section:
+                section[key] = _filter_items(section[key], definition, context)
+        sections.append(section)
+    return sections
+
+
+def _upload_payload(spec: UploadSpec) -> Dict[str, Any]:
+    return {
+        "key": spec.key,
+        "label": spec.label,
+        "file_hint": spec.file_hint,
+        "help_text": spec.help_text,
+        "scope": spec.scope,
+        "required": spec.required,
+        "fmt": spec.fmt,
+    }
+
+
+def build_option_cards(project: Any) -> Dict[str, Any]:
+    """Return the cards the project page draws, keyed by ``"area.option"``.
+
+    Empty for a project scoped by tier.
+    """
+
+    if not getattr(project, "is_ca_model", False):
+        return {}
+    context = build_scoring_context(project, getattr(project, "workbook_data", None), {})
+    cards: Dict[str, Any] = {}
+    for definition in definitions_in_scope(project, context.get("scoping")):
+        cards[definition.option_id] = {
+            "area": definition.area,
+            "option": definition.option,
+            "workbook_key": definition.workbook_key,
+            "label": definition.label,
+            "scored": definition.score is not None,
+            "metric_keys": list(definition.metric_keys),
+            "metric_labels": dict(definition.metric_labels),
+            "intro": (definition.card or {}).get("intro", ""),
+            "uploads": [
+                _upload_payload(spec)
+                for spec in definition.uploads
+                if upload_allowed(spec, definition, context)
+            ],
+            "sections": filtered_sections(definition, context),
+            "actions": _card_actions(project, definition),
+        }
+    return cards
+
+
+def missing_required_uploads(project: Any) -> List[str]:
+    """Name each required file of an in-scope option that has not been uploaded."""
+
+    from ghostwriter.rolodex.option_uploads import upload_present
+
+    if not getattr(project, "is_ca_model", False):
+        return []
+    artifacts = project.data_artifacts if isinstance(getattr(project, "data_artifacts", None), Mapping) else {}
+    context = build_scoring_context(project, getattr(project, "workbook_data", None), artifacts)
+    missing: List[str] = []
+    for definition in definitions_in_scope(project, context.get("scoping")):
+        for spec in definition.uploads:
+            if not spec.required or not upload_allowed(spec, definition, context):
+                continue
+            if not upload_present(artifacts, spec):
+                missing.append(f"{spec.label} ({definition.label})")
+    return missing
+
+
+def _card_actions(project: Any, definition: OptionDefinition) -> Dict[str, str]:
+    """Return the URL of each document the card's ``download`` sections ask for."""
+
+    from django.urls import reverse
+
+    actions: Dict[str, str] = {}
+    for section in (definition.card or {}).get("sections", []):
+        action = section.get("action") if section.get("type") == "download" else None
+        if action in CARD_ACTIONS and getattr(project, "pk", None):
+            actions[action] = reverse(CARD_ACTIONS[action], kwargs={"pk": project.pk})
+    return actions
+
+
+# ---------------------------------------------------------------------------
+# Checking the values a card posts back
+# ---------------------------------------------------------------------------
+
+
+def _get_path(data: Any, path: str) -> Any:
+    current = data
+    for part in path.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            return _MISSING
+        current = current[part]
+    return current
+
+
+def _set_path(data: MutableMapping[str, Any], path: str, value: Any) -> None:
+    parts = path.split(".")
+    current = data
+    for part in parts[:-1]:
+        nested = current.get(part)
+        if not isinstance(nested, dict):
+            nested = {}
+            current[part] = nested
+        current = nested
+    current[parts[-1]] = value
+
+
+def deep_merge(base: Any, updates: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return ``base`` with ``updates`` laid over it. Lists are replaced whole."""
+
+    merged: Dict[str, Any] = dict(base) if isinstance(base, Mapping) else {}
+    for key, value in updates.items():
+        if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _choice_values(choices: Any) -> List[str]:
+    values: List[str] = []
+    for choice in choices or []:
+        if isinstance(choice, (list, tuple)) and choice:
+            values.append(str(choice[0]))
+        else:
+            values.append(str(choice))
+    return values
+
+
+def coerce_field(field: Mapping[str, Any], value: Any) -> Any:
+    """Return ``value`` as the type ``field`` holds, or ``None`` when it is not one."""
+
+    field_type = field.get("type", "text")
+    if field_type == "checkbox":
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "yes", "1", "on"}
+        return bool(value)
+    if value in (None, ""):
+        return None
+    if field_type in ("number", "decimal"):
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        minimum = field.get("min", 0)
+        maximum = field.get("max")
+        if minimum is not None and number < minimum:
+            return None
+        if maximum is not None and number > maximum:
+            return None
+        return int(number) if field_type == "number" else number
+    if field_type == "select":
+        text = str(value).strip()
+        return text if text in _choice_values(field.get("choices")) else None
+    if field_type == "yesno":
+        text = str(value).strip().lower()
+        if text in {"yes", "y", "true", "1"}:
+            return "Yes"
+        if text in {"no", "n", "false", "0"}:
+            return "No"
+        return None
+    if field_type == "date":
+        text = str(value).strip()[:10]
+        try:
+            return date.fromisoformat(text).isoformat()
+        except ValueError:
+            return None
+    limit = TEXTAREA_MAX if field_type == "textarea" else TEXT_MAX
+    text = str(value).replace("\x00", "").strip()
+    return text[: int(field.get("max_length") or limit)] or None
+
+
+def _section_fields(section: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
+    """Yield every single-value field of a section, with its full path."""
+
+    section_type = section.get("type")
+    if section_type == "fields":
+        for field in section.get("fields", []):
+            if field.get("path") and not field.get("readonly"):
+                yield field
+    elif section_type == "grid":
+        prefix = section.get("path_prefix", "")
+        for row in section.get("rows", []):
+            for column in section.get("columns", []):
+                if column.get("readonly"):
+                    continue
+                cell = dict(column)
+                cell["path"] = f"{prefix}{row.get('key')}{column.get('suffix', '')}"
+                yield cell
+
+
+def _normalize_list(
+    section: Mapping[str, Any], value: Any, existing: Any = None, user: Any = None
+) -> List[Dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    fields = [field for field in section.get("fields", []) if field.get("path")]
+    paths = [field["path"] for field in fields]
+    stamped = [
+        entry for entry in (existing if isinstance(existing, list) else []) if isinstance(entry, Mapping)
+    ]
+    items: List[Dict[str, Any]] = []
+    for raw in value[: int(section.get("max") or LIST_MAX)]:
+        if not isinstance(raw, Mapping):
+            continue
+        item: Dict[str, Any] = {}
+        for field in fields:
+            item[field["path"]] = coerce_field(field, raw.get(field["path"]))
+        if not any(entry not in (None, "", False) for entry in item.values()):
+            continue
+        if section.get("stamp"):
+            # A row that reads as it did keeps its stamp; a new or changed row
+            # is stamped with whoever saved it.
+            previous = next(
+                (entry for entry in stamped if all(entry.get(path) == item[path] for path in paths)), None
+            )
+            if previous is not None:
+                item["by"] = previous.get("by")
+                item["at"] = previous.get("at")
+            else:
+                item["by"] = user_label(user) or None
+                item["at"] = timezone.now().isoformat(timespec="seconds")
+        items.append(item)
+    return items
+
+
+def normalize_card_payload(
+    definition: OptionDefinition,
+    payload: Any,
+    existing: Any,
+    context: Mapping[str, Any],
+    user: Any = None,
+) -> Dict[str, Any]:
+    """Return the values of ``payload`` that ``definition``'s card accepts, as a nested mapping.
+
+    Only paths present in ``payload`` are returned, so a partial save leaves
+    the rest alone. Anything the card does not define is dropped.
+    """
+
+    if not isinstance(payload, Mapping):
+        return {}
+    values: Dict[str, Any] = {}
+    has_scores = False
+    for section in filtered_sections(definition, context):
+        section_type = section.get("type")
+        if section_type == "scores":
+            has_scores = True
+        elif section_type == "list" and section.get("path"):
+            posted = _get_path(payload, section["path"])
+            if posted is not _MISSING:
+                stored = _get_path(existing, section["path"])
+                _set_path(
+                    values,
+                    section["path"],
+                    _normalize_list(section, posted, None if stored is _MISSING else stored, user),
+                )
+        else:
+            for field in _section_fields(section):
+                posted = _get_path(payload, field["path"])
+                if posted is not _MISSING:
+                    _set_path(values, field["path"], coerce_field(field, posted))
+    if has_scores and definition.metric_keys:
+        values.update(read_override_payload(definition.metric_keys, payload, existing, user))
+    return values
+
+
+def normalize_option_area_payload(
+    project: Any,
+    workbook_key: str,
+    payload: Any,
+    existing: Any,
+    user: Any = None,
+) -> Dict[str, Any]:
+    """Return the card values posted for the workbook area ``workbook_key``.
+
+    Several options may keep their values in the same area; each card
+    contributes the paths it defines.
+    """
+
+    definitions = registry.definitions_for_workbook_key(workbook_key)
+    if not definitions or not isinstance(payload, Mapping):
+        return {}
+    context = build_scoring_context(project, getattr(project, "workbook_data", None), {})
+    in_scope = {definition.option_id for definition in definitions_in_scope(project, context.get("scoping"))}
+    values: Dict[str, Any] = {}
+    for definition in definitions:
+        if definition.option_id not in in_scope:
+            continue
+        values = deep_merge(values, normalize_card_payload(definition, payload, existing, context, user))
+    return values
+
+
+OVERRIDE_FIELD_SUFFIXES = (
+    OVERRIDE_SUFFIX,
+    OVERRIDE_NOTE_SUFFIX,
+    OVERRIDE_BY_SUFFIX,
+    OVERRIDE_AT_SUFFIX,
+)

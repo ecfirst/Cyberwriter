@@ -1,0 +1,333 @@
+"""CIS benchmark results typed on the cards (model spec 7.7 and the benchmark rows of 5.8).
+
+Data and cards only. Each cloud platform is an option of its own and all five
+keep their values in the ``cloud_config`` area, under ``platforms.<platform>``.
+The operating system benchmark adds three typed values to ``system_config``,
+and the database benchmark add-on keeps one row per instance in
+``db_benchmark``. No option here is scored in code.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from ghostwriter.rolodex.scoring.context import option_flag
+from ghostwriter.rolodex.scoring.types import OptionDefinition
+
+CLOUD_WORKBOOK_KEY = "cloud_config"
+SYSTEM_WORKBOOK_KEY = "system_config"
+DB_WORKBOOK_KEY = "db_benchmark"
+
+PLATFORMS: Tuple[str, ...] = ("m365", "azure", "aws", "oci", "gcp")
+PLATFORM_LABELS: Dict[str, str] = {
+    "m365": "Microsoft 365",
+    "azure": "Azure",
+    "aws": "AWS",
+    "oci": "OCI",
+    "gcp": "GCP",
+}
+
+CIS_LEVELS: Tuple[str, ...] = ("1", "1+2")
+# The wording of model spec 5.8.
+CIS_LEVEL_LABELS: Dict[str, str] = {"1": "Level 1", "1+2": "Levels 1 and 2"}
+CIS_LEVEL_CHOICES = [[level, CIS_LEVEL_LABELS[level]] for level in CIS_LEVELS]
+
+COUNT_KEYS: Tuple[str, ...] = ("pass", "fail", "manual", "not_assessed")
+# The pass and fail counts the system configuration area already holds.
+SYSTEM_PASS_KEY = "average_pass"
+SYSTEM_FAIL_KEY = "average_fail"
+
+_REF_SPLIT_RE = re.compile(r"[,;\r\n]+")
+
+
+def typed_count(value: Any) -> Optional[int]:
+    """Return a typed count as a whole number, or ``None`` when nothing usable was typed."""
+
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        try:
+            number = float(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+    if number != number or number < 0 or number == float("inf"):
+        return None
+    return int(number)
+
+
+def checked_total(passed: Any, failed: Any) -> Optional[int]:
+    """Return pass plus fail, or ``None`` unless both are known."""
+
+    passed = typed_count(passed)
+    failed = typed_count(failed)
+    if passed is None or failed is None:
+        return None
+    return passed + failed
+
+
+def clean_cis_level(value: Any) -> Optional[str]:
+    text = "".join(str(value).split()) if value not in (None, "") else ""
+    return text if text in CIS_LEVELS else None
+
+
+def parse_cis_refs(value: Any) -> List[str]:
+    """Return CIS item numbers from a list, or from text split on commas and new lines."""
+
+    if isinstance(value, (list, tuple)):
+        parts = [str(item) for item in value if item is not None]
+    elif isinstance(value, str):
+        parts = _REF_SPLIT_RE.split(value)
+    else:
+        parts = []
+    refs: List[str] = []
+    for part in parts:
+        ref = part.strip()
+        if ref and ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def platforms_in_scope(context: Mapping[str, Any]) -> List[str]:
+    """Return the cloud platforms selected in the project's scoping, in the fixed order."""
+
+    scoping = context.get("scoping") if isinstance(context, Mapping) else None
+    cloud = scoping.get("cloud") if isinstance(scoping, Mapping) else None
+    if not isinstance(cloud, Mapping) or not cloud.get("selected", True):
+        return []
+    return [platform for platform in PLATFORMS if cloud.get(platform)]
+
+
+def _platform_entry(existing: Any, prefill: Any) -> Dict[str, Any]:
+    """Return one platform's block: what was typed, then the values worked out from it."""
+
+    entry: Dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
+    level = clean_cis_level(entry.get("cis_level"))
+    if level is None:
+        # The level sold is offered until the assessor chooses one.
+        level = clean_cis_level(prefill)
+    entry["cis_level"] = level
+    for key in COUNT_KEYS:
+        entry[key] = typed_count(entry.get(key))
+    entry.setdefault("failed_cis_refs", None)
+    entry["cis_level_label"] = CIS_LEVEL_LABELS.get(level or "")
+    entry["checked"] = checked_total(entry["pass"], entry["fail"])
+    entry["failed_cis_refs_list"] = parse_cis_refs(entry.get("failed_cis_refs"))
+    return entry
+
+
+def derive_cloud_benchmarks(
+    area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Rebuild ``platforms`` and ``benchmarks``; add up pass and fail over the platforms in scope.
+
+    Shared by the five cloud options. The area's own ``pass`` and ``fail`` are
+    replaced only by a sum of typed counts; with none typed they stay as they are.
+    """
+
+    stored = area.get("platforms")
+    stored = stored if isinstance(stored, Mapping) else {}
+    in_scope = platforms_in_scope(context)
+    platforms: Dict[str, Any] = dict(stored)
+    benchmarks: List[Dict[str, Any]] = []
+    for platform in PLATFORMS:
+        selected = platform in in_scope
+        if not selected and not isinstance(stored.get(platform), Mapping):
+            continue
+        prefill = option_flag(context, f"cloud.{platform}", "cis_level") if selected else None
+        entry = _platform_entry(stored.get(platform), prefill)
+        platforms[platform] = entry
+        if selected:
+            benchmarks.append(
+                {
+                    "platform": platform,
+                    "cis_level": entry["cis_level"],
+                    "cis_level_label": entry["cis_level_label"],
+                    "pass": entry["pass"],
+                    "fail": entry["fail"],
+                    "manual": entry["manual"],
+                    "not_assessed": entry["not_assessed"],
+                    "checked": entry["checked"],
+                    "failed_cis_refs": list(entry["failed_cis_refs_list"]),
+                }
+            )
+
+    updates: Dict[str, Any] = {"platforms": platforms, "benchmarks": benchmarks}
+    totals = {"pass": area.get("pass"), "fail": area.get("fail")}
+    for key in ("pass", "fail"):
+        typed = [entry[key] for entry in benchmarks if entry[key] is not None]
+        if typed:
+            totals[key] = sum(typed)
+            updates[key] = totals[key]
+    updates["checked"] = checked_total(totals["pass"], totals["fail"])
+    return updates
+
+
+def derive_system_configuration(
+    area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Keep the three typed values and add up the pass and fail counts the area already holds."""
+
+    level = clean_cis_level(area.get("cis_level"))
+    return {
+        "cis_level": level,
+        "cis_level_label": CIS_LEVEL_LABELS.get(level or ""),
+        "manual": typed_count(area.get("manual")),
+        "not_assessed": typed_count(area.get("not_assessed")),
+        "checked": checked_total(area.get(SYSTEM_PASS_KEY), area.get(SYSTEM_FAIL_KEY)),
+    }
+
+
+def derive_db_benchmark(
+    area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Count the typed instances and add up their passes and fails."""
+
+    instances = area.get("instances")
+    instances = [row for row in instances if isinstance(row, Mapping)] if isinstance(instances, list) else []
+    passes = [count for count in (typed_count(row.get("pass")) for row in instances) if count is not None]
+    fails = [count for count in (typed_count(row.get("fail")) for row in instances) if count is not None]
+    pass_total = sum(passes) if passes else None
+    fail_total = sum(fails) if fails else None
+    return {
+        "instance_count": len(instances) if instances else None,
+        "pass_total": pass_total,
+        "fail_total": fail_total,
+        "checked": checked_total(pass_total, fail_total),
+    }
+
+
+def _cloud_card(platform: str) -> Dict[str, Any]:
+    label = PLATFORM_LABELS[platform]
+    prefix = f"platforms.{platform}"
+    return {
+        "intro": f"The CIS benchmark results for {label}, as the benchmark script reports them.",
+        "sections": [
+            {
+                "type": "fields",
+                "title": f"{label} benchmark",
+                "fields": [
+                    {
+                        "path": f"{prefix}.cis_level",
+                        "label": "CIS level assessed",
+                        "type": "select",
+                        "choices": CIS_LEVEL_CHOICES,
+                        "help": "Filled from the scope until one is chosen.",
+                    },
+                    {"path": f"{prefix}.pass", "label": "Settings that passed", "type": "number"},
+                    {"path": f"{prefix}.fail", "label": "Settings that failed", "type": "number"},
+                    {"path": f"{prefix}.manual", "label": "Settings needing manual review", "type": "number"},
+                    {"path": f"{prefix}.not_assessed", "label": "Settings not assessed", "type": "number"},
+                    {
+                        "path": f"{prefix}.failed_cis_refs",
+                        "label": "Failed CIS items",
+                        "type": "textarea",
+                        "help": "The CIS item numbers that failed, separated by commas or new lines.",
+                    },
+                ],
+            },
+            {
+                "type": "metrics",
+                "title": "Worked out",
+                "items": [
+                    {"path": f"{prefix}.cis_level_label", "label": "Level stated in the report"},
+                    {"path": f"{prefix}.checked", "label": "Settings checked (pass plus fail)"},
+                    {"path": f"{prefix}.failed_cis_refs_list", "label": "Failed CIS items read"},
+                ],
+            },
+        ],
+    }
+
+
+SYSTEM_CONFIGURATION_CARD: Dict[str, Any] = {
+    "intro": "Added to the pass and fail counts the system configuration upload fills.",
+    "sections": [
+        {
+            "type": "fields",
+            "title": "Benchmark detail",
+            "fields": [
+                {
+                    "path": "cis_level",
+                    "label": "CIS level assessed",
+                    "type": "select",
+                    "choices": CIS_LEVEL_CHOICES,
+                },
+                {"path": "manual", "label": "Settings needing manual review", "type": "number"},
+                {"path": "not_assessed", "label": "Settings not assessed", "type": "number"},
+            ],
+        },
+        {
+            "type": "metrics",
+            "title": "Worked out",
+            "items": [
+                {"path": "cis_level_label", "label": "Level stated in the report"},
+                {"path": "checked", "label": "Settings checked (average pass plus average fail)"},
+            ],
+        },
+    ],
+}
+
+DB_BENCHMARK_CARD: Dict[str, Any] = {
+    "intro": "One row for each database instance benchmarked.",
+    "sections": [
+        {
+            "type": "list",
+            "title": "Instances",
+            "path": "instances",
+            "add_label": "Add instance",
+            "fields": [
+                {"path": "engine", "label": "Engine", "type": "text"},
+                {"path": "version", "label": "Version", "type": "text"},
+                {"path": "benchmark", "label": "Benchmark", "type": "text"},
+                {"path": "pass", "label": "Pass", "type": "number"},
+                {"path": "fail", "label": "Fail", "type": "number"},
+            ],
+        },
+        {
+            "type": "metrics",
+            "title": "Totals",
+            "items": [
+                {"path": "instance_count", "label": "Instances"},
+                {"path": "pass_total", "label": "Passed"},
+                {"path": "fail_total", "label": "Failed"},
+                {"path": "checked", "label": "Settings checked (pass plus fail)"},
+            ],
+        },
+    ],
+}
+
+
+def _cloud_definition(platform: str) -> OptionDefinition:
+    return OptionDefinition(
+        area="cloud",
+        option=platform,
+        workbook_key=CLOUD_WORKBOOK_KEY,
+        label=f"{PLATFORM_LABELS[platform]} benchmark",
+        card=_cloud_card(platform),
+        derive=derive_cloud_benchmarks,
+    )
+
+
+CLOUD_DEFINITIONS: Tuple[OptionDefinition, ...] = tuple(_cloud_definition(platform) for platform in PLATFORMS)
+
+SYSTEM_CONFIGURATION = OptionDefinition(
+    area="internal",
+    option="system_configuration",
+    workbook_key=SYSTEM_WORKBOOK_KEY,
+    label="System configuration benchmark",
+    card=SYSTEM_CONFIGURATION_CARD,
+    derive=derive_system_configuration,
+)
+
+DB_BENCHMARK = OptionDefinition(
+    area="internal",
+    option="db_benchmark",
+    workbook_key=DB_WORKBOOK_KEY,
+    label="Database benchmark",
+    card=DB_BENCHMARK_CARD,
+    derive=derive_db_benchmark,
+)
+
+DEFINITIONS: Tuple[OptionDefinition, ...] = CLOUD_DEFINITIONS + (SYSTEM_CONFIGURATION, DB_BENCHMARK)

@@ -1662,6 +1662,7 @@ class Project(models.Model):
         )
         from ghostwriter.rolodex.ad_attack_paths_scoring import (
             ATTACK_PATHS_METRIC_KEYS,
+            derived_domain_values,
             score_attack_paths,
         )
         from ghostwriter.rolodex.workbook_entry import (
@@ -1674,6 +1675,9 @@ class Project(models.Model):
             derive_nexpose_workbook_section,
             derive_web_workbook_section,
         )
+        from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY
+        from ghostwriter.rolodex.scoring import registry as option_registry
+        from ghostwriter.rolodex.scoring.apply import apply_option_scorers, derive_option_data
 
         existing_artifacts = dict(self.data_artifacts or {})
         artifacts = build_project_artifacts(self, changed_file_ids=changed_file_ids)
@@ -1708,6 +1712,12 @@ class Project(models.Model):
             if key in existing_artifacts and key not in artifacts:
                 artifacts[key] = existing_artifacts[key]
 
+        # Rows uploaded through an option card (rolodex/option_uploads.py), and
+        # the record of what was uploaded, live only in data_artifacts.
+        for key in (*option_registry.upload_artifact_keys(), OPTION_UPLOAD_FILES_KEY):
+            if key in existing_artifacts and key not in artifacts:
+                artifacts[key] = existing_artifacts[key]
+
         if ad_artifacts and "ad" not in artifacts:
             artifacts["ad"] = dict(ad_artifacts)
 
@@ -1732,6 +1742,24 @@ class Project(models.Model):
         workbook_payload = normalize_workbook_payload(
             getattr(self, "workbook_data", None)
         )
+
+        # What a domain's attack-path files add to its entry beyond the
+        # counts the page posts (rows a file could not read, the
+        # virtualization and backup inventory, whether the domain is synced
+        # to Entra ID) is worked out again here from the stored rows.
+        attack_paths_area = workbook_payload.get("ad_attack_paths")
+        attack_paths_rows = artifacts.get("ad_attack_paths")
+        if isinstance(attack_paths_area, dict) and isinstance(attack_paths_area.get("domains"), list):
+            for domain_entry in attack_paths_area["domains"]:
+                if not isinstance(domain_entry, dict):
+                    continue
+                domain_name = str(domain_entry.get("domain") or domain_entry.get("name") or "").strip().lower()
+                domain_rows = attack_paths_rows.get(domain_name) if isinstance(attack_paths_rows, dict) else None
+                domain_entry.update(derived_domain_values(domain_rows))
+
+        # Work the rows uploaded through the option cards into workbook values
+        # before anything below reads them.
+        option_context = derive_option_data(self, workbook_payload, artifacts)
 
         endpoint_state = (
             workbook_payload.get("endpoint")
@@ -2386,6 +2414,7 @@ class Project(models.Model):
             attack_paths_data_artifacts,
             attack_paths_domains_for_scoring,
             ad_domains_for_scoring,
+            context=option_context,
         )
 
         grades_section = workbook_payload.get("external_internal_grades")
@@ -2423,7 +2452,7 @@ class Project(models.Model):
             existing_responses["ad_attack_paths"] = combined_attack_paths_response
 
         iam_option_scores: Dict[str, Any] = {}
-        for option_key in ("ad", "ad_attack_paths", "password"):
+        for option_key in PROJECT_SCOPING_CONFIGURATION["iam"]["options"]:
             existing_option = iam_grades.get(option_key)
             if isinstance(existing_option, dict):
                 option_score = _as_decimal(existing_option.get("score"))
@@ -2440,6 +2469,19 @@ class Project(models.Model):
 
         grades_section["iam"] = iam_grades
         workbook_payload["external_internal_grades"] = grades_section
+
+        # The options scored in code (rolodex/scoring): score, CAP entries, and
+        # the totals of the areas they belong to.
+        apply_option_scorers(
+            self,
+            workbook_payload,
+            artifacts,
+            existing_responses,
+            existing_cap,
+            risk_score_map,
+            option_context,
+            general_cap_map,
+        )
 
         (
             workbook_password_response,
@@ -3609,6 +3651,44 @@ class ProjectArtifactFile(models.Model):
 
     def __str__(self):
         return f"{self.project} - {self.artifact_key}"
+
+
+class ShareFindingsExportLog(models.Model):
+    """Records each time the full-path file share findings workbook is produced.
+
+    That workbook is the one document holding the unmasked path of every file
+    share finding, so who made one, when, and how many rows it held is kept.
+    """
+
+    project = models.ForeignKey(
+        Project,
+        related_name="share_findings_exports",
+        on_delete=models.CASCADE,
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="share_findings_exports",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    username = models.CharField(
+        "Username",
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="The user's name when the export was made, kept if the account is later removed.",
+    )
+    created = models.DateTimeField("Exported", auto_now_add=True)
+    row_count = models.PositiveIntegerField("Rows", default=0)
+
+    class Meta:
+        ordering = ["-created"]
+        verbose_name = "File share findings export"
+        verbose_name_plural = "File share findings exports"
+
+    def __str__(self):
+        return f"{self.project} - {self.username or 'unknown'} - {self.created:%Y-%m-%d %H:%M}"
 
 
 class ProjectRole(models.Model):

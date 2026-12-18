@@ -767,6 +767,8 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         raw_responses = instance.data_responses or {}
         workbook_data = instance.workbook_data or {}
         data["data_responses"] = self._format_data_responses(raw_responses, workbook_data)
+        self._apply_share_path_masking(data)
+        self._apply_dns_report_values(data)
         # Profile, Depth and Size values (spec 5.8). Present on every project.
         data.update(build_ca_report_context(instance))
         risk_rich_text_map = RiskScoreRangeMapping.get_risk_rich_text_map()
@@ -1054,6 +1056,9 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
                 "ia_risk_string",
                 "ga_risk_string",
                 "gl_risk_string",
+                "old_passwords_risk_string",
+                "disabled_accounts_risk_string",
+                "functionality_level_risk_string",
             ),
             "ad_attack_paths": tuple(
                 f"{metric_key}_risk_string" for metric_key in ATTACK_PATHS_METRIC_KEYS
@@ -1062,6 +1067,18 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             "endpoint": ("ood_risk_string", "wifi_risk_string"),
             "wireless": ("psk_risk", "open_risk", "rogue_risk", "hidden_risk"),
         }
+
+        # The scored options of the Profile, Depth and Size model keep a risk
+        # word per metric the same way (rolodex/scoring).
+        from ghostwriter.rolodex.scoring import registry as option_registry
+
+        for definition in option_registry.all_definitions():
+            if definition.score is None:
+                continue
+            section = definition.response_key or definition.workbook_key
+            risk_fields_by_section[section] = tuple(risk_fields_by_section.get(section, ())) + tuple(
+                f"{metric_key}_risk_string" for metric_key in definition.metric_keys
+            )
 
         for section, fields in risk_fields_by_section.items():
             section_data = data_responses.get(section)
@@ -1139,6 +1156,57 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             section.pop("entries", None)
 
         return section
+
+    @staticmethod
+    def _apply_dns_report_values(data):
+        """Add the DNS and email issue groups and the email record table to the DNS values."""
+
+        from ghostwriter.rolodex.dns_groups import build_dns_report_values
+
+        artifacts = data.get("data_artifacts")
+        workbook_data = data.get("workbook_data")
+        if not isinstance(workbook_data, dict):
+            return
+        dns_issues = artifacts.get("dns_issues") if isinstance(artifacts, dict) else None
+        dns = workbook_data.get("dns")
+        dns = dict(dns) if isinstance(dns, dict) else {}
+        dns.update(build_dns_report_values(dns_issues))
+        data["workbook_data"] = {**workbook_data, "dns": dns}
+
+    @staticmethod
+    def _apply_share_path_masking(data):
+        """Keep the full path of a file share finding out of everything a template can read.
+
+        The findings rows are replaced by the masked rows the report prints
+        (``workbook_data.shares.report_rows``); the other share files that
+        carry a path have it masked. The unmasked rows stay on the project
+        and leave only through the full-path export.
+        """
+
+        from ghostwriter.rolodex.share_paths import (
+            SHARE_PATH_ARTIFACT_KEYS,
+            build_share_report_rows,
+            mask_rows,
+        )
+
+        artifacts = data.get("data_artifacts")
+        if not isinstance(artifacts, dict):
+            return
+        if not any(key in artifacts for key in SHARE_PATH_ARTIFACT_KEYS):
+            return
+        findings = artifacts.get("shares_findings")
+        workbook_data = data.get("workbook_data")
+        if isinstance(workbook_data, dict):
+            shares = workbook_data.get("shares")
+            shares = dict(shares) if isinstance(shares, dict) else {}
+            shares["report_rows"] = build_share_report_rows(findings if isinstance(findings, list) else [])
+            data["workbook_data"] = {**workbook_data, "shares": shares}
+        masked = dict(artifacts)
+        masked.pop("shares_findings", None)
+        for key in SHARE_PATH_ARTIFACT_KEYS:
+            if key != "shares_findings" and isinstance(masked.get(key), list):
+                masked[key] = mask_rows(masked[key])
+        data["data_artifacts"] = masked
 
     @staticmethod
     def _collect_dns_responses(raw_responses, workbook_data):
@@ -1379,6 +1447,18 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
                 "ia_risk_string": "inactive_accounts",
                 "ga_risk_string": "generic_accounts",
                 "gl_risk_string": "generic_logins",
+                # Named in full, as the Profile, Depth and Size report
+                # template reads them (spec 5.8). The functionality level
+                # has no risk question yet, so its word stays empty until
+                # the automated hygiene scores fill it.
+                "old_passwords_risk_string": "old_passwords",
+                "disabled_accounts_risk_string": "disabled_accounts",
+                "functionality_level_risk_string": "functionality_level",
+            }
+            new_risk_fields = {
+                "old_passwords_risk_string",
+                "disabled_accounts_risk_string",
+                "functionality_level_risk_string",
             }
             risk_parts = {field: [] for field in risk_fields}
 
@@ -1423,7 +1503,10 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
                 summary[field] = "/".join(parts)
 
             for field, parts in risk_parts.items():
-                summary[field] = "/".join(parts)
+                if field in new_risk_fields and not any(parts):
+                    summary[field] = ""
+                else:
+                    summary[field] = "/".join(parts)
 
             if legacy_domains:
                 summary["old_domains_str"] = _format_domains(legacy_domains)
