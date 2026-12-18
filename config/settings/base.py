@@ -543,6 +543,17 @@ SCAN_PROCESSING_MAX_RETAINED_BYTES_GLOBAL = env.int(
 # file sizes (the default FileSystemStorage does); if it cannot, uploads are refused.
 SCAN_PROCESSING_MAX_PARKED_BYTES = env.int("SCAN_PROCESSING_MAX_PARKED_BYTES", default=0)
 
+# Files uploaded on a scoping option's card (shares, virtualization and backup,
+# Entra identity and the rest) are read inside the web request and their rows
+# are kept with the project, so their size is bounded in
+# ghostwriter/rolodex/option_uploads.py. The defaults there suit the files the
+# assessment tools write. To change one, name it here, for example
+# CA_OPTION_UPLOAD_LIMITS={"MAX_UPLOAD_ROWS": 200000}. Names: MAX_UPLOAD_BYTES,
+# MAX_UPLOAD_ROWS, MAX_CELL_CHARS, MAX_HEADER_CHARS, MAX_COLUMNS, MAX_TEXT_CHARS
+# (one file); MAX_PROJECT_ROWS, MAX_PROJECT_CHARS, MAX_SCOPES_PER_UPLOAD (all
+# of a project's option files together).
+CA_OPTION_UPLOAD_LIMITS = env.json("CA_OPTION_UPLOAD_LIMITS", default={})
+
 # SETTINGS
 # ------------------------------------------------------------------------------
 # All settings are stored in singleton models in the CommandCenter app

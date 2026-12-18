@@ -7420,8 +7420,12 @@
                 if (typeof unknownRows === 'number' && unknownRows > 0) {
                   const unknown = document.createElement('div');
                   unknown.className = 'small text-warning';
+                  // A row that does not say whether it is a finding is not
+                  // scored. A finding that leaves out what sets its level
+                  // is scored at the lowest level and counted here too.
                   unknown.textContent = unknownRows + (unknownRows === 1 ? ' row' : ' rows')
-                    + ' could not be read by the script and ' + (unknownRows === 1 ? 'is' : 'are') + ' not scored.';
+                    + ' could not be read in full. ' + (unknownRows === 1 ? 'It was' : 'They were')
+                    + ' not read as clean: check the file before relying on this score.';
                   group.appendChild(unknown);
                 }
                 metricsRow.appendChild(group);
@@ -7478,6 +7482,9 @@
                     parts.push((domain.virt_backup_hypervisors || 0) + ' hypervisors');
                     parts.push((domain.virt_backup_low_confidence || 0) + ' low-confidence matches to review before use');
                     parts.push('ESXi hosts joined to the domain: ' + (domain.virt_backup_esxi_joined || 'No'));
+                  }
+                  if (typeof domain.virt_backup_unknown === 'number' && domain.virt_backup_unknown > 0) {
+                    parts.push(domain.virt_backup_unknown + ' rows that could not be read and are left out of these counts');
                   }
                   info.textContent = parts.join('; ');
                 } else if (contextFile.hint) {
@@ -8655,9 +8662,30 @@
           }
           const entry = ((workbookState.external_internal_grades || {})[categoryKey] || {})[optionKey] || {};
           input.setAttribute('data-computed', '1');
+          // An override needs a reason. The box appears when the score is
+          // typed over, and for a stored override so its reason can be read
+          // and changed. The server refuses an override without one.
+          const reason = document.createElement('input');
+          reason.type = 'text';
+          reason.className = 'form-control form-control-sm mt-1 workbook-score-override-reason';
+          reason.maxLength = 2000;
+          reason.placeholder = 'Reason for the override (required)';
+          reason.setAttribute('aria-label', 'Reason for overriding the ' + optionKey + ' score');
+          reason.setAttribute('data-category', categoryKey);
+          reason.setAttribute('data-option', optionKey);
+          reason.value = entry.score_source === 'override' && entry.score_override_note
+            ? entry.score_override_note
+            : '';
+          reason.style.display = entry.score_source === 'override' ? '' : 'none';
+          reason.addEventListener('input', function() {
+            // A changed reason is a change to the override.
+            input.setAttribute('data-edited', '1');
+            input.removeAttribute('data-reset');
+          });
           input.addEventListener('input', function() {
             input.setAttribute('data-edited', '1');
             input.removeAttribute('data-reset');
+            reason.style.display = '';
           });
           const note = document.createElement('div');
           note.className = 'small text-muted mb-2 workbook-score-computed-note';
@@ -8666,6 +8694,7 @@
           if (entry.score_source === 'override') {
             text.textContent = 'Set by the assessor'
               + (entry.score_override_by ? ' (' + entry.score_override_by + ')' : '')
+              + (entry.score_override_at ? ' on ' + String(entry.score_override_at).slice(0, 10) : '')
               + '. Computed: ' + (computed === null ? 'not assessed' : computed) + '. ';
             note.appendChild(text);
             const reset = document.createElement('button');
@@ -8676,16 +8705,42 @@
               input.value = computed === null ? '' : computed;
               input.removeAttribute('data-edited');
               input.setAttribute('data-reset', '1');
+              reason.value = '';
+              reason.style.display = 'none';
               updateTotalsAndGrades();
             });
             note.appendChild(reset);
+            if (!entry.score_override_note) {
+              const missing = document.createElement('div');
+              missing.className = 'text-danger';
+              missing.textContent = 'No reason is recorded for this override. Give one below.';
+              note.appendChild(missing);
+            }
           } else {
             text.textContent = computed === null
               ? 'Computed from the uploaded evidence. Nothing has been assessed yet.'
-              : 'Computed from the uploaded evidence. Type a value to override it.';
+              : 'Computed from the uploaded evidence. Type a value to override it, with a reason.';
             note.appendChild(text);
           }
+          note.appendChild(reason);
           return note;
+        };
+
+        const collectScoreOverrideNotes = function() {
+          const notes = {};
+          document.querySelectorAll('.workbook-score-override-reason').forEach(function(reason) {
+            const category = reason.getAttribute('data-category');
+            const option = reason.getAttribute('data-option');
+            const input = document.getElementById('score-' + category + '-' + option);
+            if (!category || !option || !input || !input.hasAttribute('data-edited')) {
+              return;
+            }
+            if (!notes[category]) {
+              notes[category] = {};
+            }
+            notes[category][option] = reason.value;
+          });
+          return notes;
         };
 
         const collectScoreOverrideFlags = function(attribute) {
@@ -9155,7 +9210,13 @@
             body: JSON.stringify(payload || {})
           }).then(function(response) {
             if (!response.ok) {
-              throw new Error('Unable to update workbook data');
+              // A refused save says why (a missing override reason, another
+              // save still running). Nothing was stored.
+              return response.json().catch(function() { return {}; }).then(function(body) {
+                const refusal = new Error('Unable to update workbook data');
+                refusal.serverMessage = body && typeof body.error === 'string' ? body.error : '';
+                throw refusal;
+              });
             }
             return response.json();
           }).then(function(data) {
@@ -9165,7 +9226,7 @@
             handleWorkbookUpdateResponse(data, renderOptions);
           }).catch(function(error) {
             console.error(error);
-            alert('Unable to save workbook data.');
+            alert(error && error.serverMessage ? error.serverMessage : 'Unable to save workbook data.');
           });
         };
 
@@ -9201,6 +9262,7 @@
               scores: getScoresFromInputs(),
               score_overrides: collectScoreOverrideFlags('data-edited'),
               score_resets: collectScoreOverrideFlags('data-reset'),
+              score_override_notes: collectScoreOverrideNotes(),
             };
             runWithButtonLoading(saveScoringButton, 'Saving...', function() {
               return submitWorkbookUpdate(payload, function() {

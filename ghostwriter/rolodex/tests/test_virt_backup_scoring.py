@@ -17,8 +17,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 # Django Imports
+from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import Client, SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 # Ghostwriter Libraries
@@ -68,6 +69,10 @@ VULNS_COLUMNS = [
     "Obsolete",
 ]
 SIGNED = {"mgmt_plane": {"signed_off": True, "signed_off_by": "Test Assessor", "signed_off_date": "2026-12-01"}}
+# What the card framework writes when the box is ticked: the page cannot.
+STAMP = {"signed_off_stamp_by": "assessor.account", "signed_off_stamp_at": "2026-12-01T09:30:00+00:00"}
+# Stands for "the revision of the files as they are when the page posts": ``rebuild`` fills it in.
+CURRENT = "<the files as they stand>"
 CONSOLE = "Management console reachable"
 SHELL = "Interactive management shell reachable"
 IPMI = "IPMI reachable (authentication weaknesses are protocol-level)"
@@ -232,17 +237,27 @@ def rebuild(artifacts=None, area=None, context=None):
     artifacts = artifacts if artifacts is not None else {}
     context = context or make_context()
     area = deepcopy(area) if area else {}
+    block = area.get("mgmt_plane")
+    if isinstance(block, dict) and block.get("evidence_seen") == CURRENT:
+        block["evidence_seen"] = vb.evidence_revision(artifacts)
     area.update(vb.derive(deepcopy(area), artifacts, context))
     area.update(vb.late_derive(deepcopy(area), artifacts, context))
     return area, vb.score(area, artifacts, context)
 
 
-def signed(area=None):
-    """The given area values with block A signed off."""
+def signed(area=None, token=CURRENT, **changes):
+    """The given area values as a page posts them with block A signed off.
+
+    The page sends back the revision of the files it was showing
+    (``token``) and the framework stamps who ticked the box and when.
+    """
 
     merged = deepcopy(area or {})
     block = dict(merged.get("mgmt_plane") or {})
     block.update(SIGNED["mgmt_plane"])
+    block.update(STAMP)
+    block["evidence_seen"] = token
+    block.update(changes)
     merged["mgmt_plane"] = block
     return merged
 
@@ -443,6 +458,7 @@ class DefinitionTests(VirtBackupCase):
             },
             "coverage": {"esxi_cis_status": "Snapshot only", "audit_accounts_removal_requested": "yes"},
             "bk_02_score_override": 3,
+            "bk_02_score_override_note": "Tape copy confirmed on site",
         }
         express = option_cards.normalize_card_payload(DEFINITION, payload, {}, make_context("express"))
         full = option_cards.normalize_card_payload(DEFINITION, payload, {}, make_context())
@@ -675,7 +691,12 @@ class ManagementPlaneTests(VirtBackupCase):
         area, _result = rebuild(artifacts, signed())
         self.assertEqual(area["backup"]["bk_08_outcome"], "Does not meet")
         store(artifacts, vb.INVENTORY, inventory(asset(roles="Backup", DomainJoined="No")))
+        # The sign-off covered the file that was replaced: what it pre-filled goes with it.
         area, _result = rebuild(artifacts, area)
+        self.assertEqual(area["mgmt_plane"]["sign_off_given"], "No")
+        self.assertIsNone(area["backup"]["bk_08_outcome"])
+        self.assertIsNone(area["backup"]["bk_08_note"])
+        area, _result = rebuild(artifacts, signed(area))
         self.assertEqual(area["backup"]["bk_08_outcome"], "Meets")
         option_uploads.remove_upload(artifacts, vb.OPTION_ID, vb.INVENTORY)
         area, result = rebuild(artifacts, area)
@@ -840,7 +861,9 @@ class SignOffTests(VirtBackupCase):
             self.assertIsNone(result.aggregate, sign_off)
             for key in rules.MGMT_METRIC_KEYS:
                 self.assertIsNone(result.metric_scores[key])
-                self.assertIn("signs off", result.explanations[key])
+                self.assertEqual(
+                    result.explanations[key], "Not scored until the management-plane files are signed off."
+                )
             self.assertEqual(vb.cap(area, result, self.artifacts, make_context()), [])
             self.assertTrue(any("not scored until the assessor signs it off" in item for item in block["warnings"]))
             self.assertEqual(area["blocks_with_data"], ["Management plane"])
@@ -1016,7 +1039,7 @@ class VSphereTests(VirtBackupCase):
         self.assertIs(self.run_block()[0]["vsphere"]["default_admin_group"], False)
         area, _result = self.run_block({"VS-A2": "Not-Compliant"})
         self.assertIs(area["vsphere"]["default_admin_group"], True)
-        context = {"scoping": {}, "facts": {}}
+        context = {"scoping": {"internal": {"selected": True, "virt_backup": True}}, "facts": {}}
         refresh_cross_option_facts(context, {"virt_backup": area}, {})
         self.assertIs(context["facts"]["vsphere_default_admin_group"], True)
         # A host that is not joined makes the check Info: the group grants nothing there.
@@ -1148,14 +1171,15 @@ class VSphereParserTests(VirtBackupCase):
         # The snapshot by itself is not block B evidence.
         self.assertEqual(area["blocks_with_data"], [])
 
-    def test_unknown_check_ids_and_statuses_are_counted_and_not_scored(self):
-        text = vsphere_audit() + 'VX-99 Something new\tNot-Compliant\t"x"\t"y"\nVC-13 Root expiry\tBroken\t"x"\t"y"\n'
+    def test_unknown_check_ids_are_counted_and_not_scored(self):
+        text = vsphere_audit() + 'VX-99 Something new\tNot-Compliant\t"x"\t"y"\n\tCompliant\t"x"\t"y"\n'
         artifacts = {}
         store(artifacts, vb.VSPHERE_AUDIT, text)
         area, result = rebuild(artifacts)
         self.assertEqual(area["vsphere"]["vsphere_unrecognised_rows"], 2)
         self.assertEqual(result.metric_scores["vc_13"], 1)
         self.assertEqual(result.aggregate, 1.0)
+        self.assertTrue(any("2 rows of the results file did not name" in item for item in area["vsphere"]["warnings"]))
 
 
 # ---------------------------------------------------------------------------
@@ -1980,10 +2004,20 @@ class VirtBackupViewTests(TestCase):
             self.assertIsNone(self.grade()["score"])
             self.assertNotIn("virt_backup", self.project.cap or {})
 
+            # The three typed fields alone are not a sign-off: the page has to say which files it showed.
             response = self.save(deepcopy(SIGNED))
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()["workbook_data"]["virt_backup"]["mgmt_plane"]["sign_off_given"], "No")
+            self.assertIsNone(self.grade()["score"])
+
+            posted = deepcopy(SIGNED)
+            posted["mgmt_plane"]["evidence_seen"] = area["mgmt_plane"]["evidence_revision"]
+            response = self.save(posted)
             self.assertEqual(response.status_code, 200, response.content)
             area = response.json()["workbook_data"]["virt_backup"]
             self.assertEqual(area["mgmt_plane"]["sign_off_given"], "Yes")
+            self.assertEqual(area["mgmt_plane"]["signed_off_stamp_by"], self.user.username)
+            self.assertNotIn("evidence_seen", area["mgmt_plane"])
             self.assertEqual(area["backup"]["bk_08_outcome"], "Does not meet")
             grade = self.grade()
             self.assertEqual(grade["metric_scores"]["mgmt_known_exploited"], 5)
@@ -2063,3 +2097,1368 @@ class VirtBackupViewTests(TestCase):
             grade = self.grade()
             self.assertEqual(grade["metric_scores"]["bk_02"], 4)
             self.assertEqual(grade["score"], 5.0)
+
+
+# ---------------------------------------------------------------------------
+# CW-B04: the block A sign-off attests to specific files
+# ---------------------------------------------------------------------------
+
+EXPLOITED = "Virtualization or Backup Systems Have Vulnerabilities That Are Being Actively Exploited"
+JOINED = "Backup or Virtualization Management Systems Are Joined to the Production Domain"
+REACHABLE = (
+    "Management Interfaces of Virtualization, Backup and Storage Systems Are Reachable from General "
+    "Network Segments"
+)
+BLOCK_A_ENTRIES = {
+    issue
+    for issue, items in vb.VIRT_BACKUP_CAP_ITEMS.items()
+    if any(key in rules.MGMT_METRIC_KEYS for key in items)
+}
+
+
+def sign_off_rows():
+    """An inventory that scores, raises CAP entries and pre-fills BK-08 once it is signed off."""
+
+    return inventory(
+        asset(
+            roles="VirtMgmt",
+            KEVCount="1",
+            DomainJoined="Yes",
+            Obsolete="No",
+            CriticalCount="0",
+            ExploitableCount="0",
+        ),
+        asset(
+            "10.20.0.12",
+            roles="Backup",
+            KEVCount="0",
+            DomainJoined="Yes",
+            Obsolete="No",
+            CriticalCount="0",
+            ExploitableCount="0",
+        ),
+    )
+
+
+class EvidenceRevisionTests(VirtBackupCase):
+    def test_no_inventory_means_no_revision(self):
+        self.assertIsNone(vb.evidence_revision({}))
+        self.assertIsNone(vb.evidence_revision(None))
+        artifacts = {}
+        store(artifacts, vb.EXPOSURE, exposure(IPMI))
+        store(artifacts, vb.VULNS, vulns())
+        self.assertIsNone(vb.evidence_revision(artifacts))
+        self.assertIsNone(rebuild(artifacts)[0]["mgmt_plane"]["evidence_revision"])
+
+    def test_the_revision_is_a_digest_the_token_field_can_carry(self):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, sign_off_rows())
+        revision = vb.evidence_revision(artifacts)
+        self.assertRegex(revision, r"^[0-9a-f]{64}$")
+        self.assertEqual(revision, vb.evidence_revision(artifacts))
+        # The stored copy reads the same once it has been through the database.
+        self.assertEqual(revision, vb.evidence_revision(json.loads(json.dumps(artifacts))))
+        self.assertEqual(rebuild(artifacts)[0]["mgmt_plane"]["evidence_revision"], revision)
+
+    def test_adding_replacing_or_removing_any_of_the_three_files_changes_it(self):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, sign_off_rows())
+        seen = [vb.evidence_revision(artifacts)]
+        steps = (
+            lambda: store(artifacts, vb.EXPOSURE, exposure()),
+            lambda: store(artifacts, vb.VULNS, vulns()),
+            lambda: store(artifacts, vb.EXPOSURE, exposure(IPMI)),
+            lambda: store(artifacts, vb.VULNS, vulns({"IP": "10.20.0.11", "KEV": "No", "KEVRansomwareUse": ""})),
+            lambda: store(artifacts, vb.INVENTORY, inventory(asset())),
+            lambda: option_uploads.remove_upload(artifacts, vb.OPTION_ID, vb.EXPOSURE),
+            lambda: option_uploads.remove_upload(artifacts, vb.OPTION_ID, vb.VULNS),
+        )
+        for step in steps:
+            step()
+            seen.append(vb.evidence_revision(artifacts))
+        self.assertEqual(len(set(seen)), len(seen))
+
+    def test_the_same_file_uploaded_again_is_a_new_revision(self):
+        # The review's own case: header-only evidence stored twice.
+        for text in (inventory(), sign_off_rows()):
+            artifacts = {}
+            store(artifacts, vb.INVENTORY, text)
+            first = vb.evidence_revision(artifacts)
+            store(artifacts, vb.INVENTORY, text)
+            self.assertNotEqual(first, vb.evidence_revision(artifacts))
+
+    def test_the_upload_record_is_part_of_it(self):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, sign_off_rows())
+        first = vb.evidence_revision(artifacts)
+        record = artifacts[option_uploads.OPTION_UPLOAD_FILES_KEY][vb.OPTION_ID]["inventory"]
+        changes = (("file_name", "other.csv"), ("uploaded_at", "2027-01-01T00:00:00+00:00"), ("upload_id", "x"))
+        for field, value in changes:
+            changed = deepcopy(artifacts)
+            changed[option_uploads.OPTION_UPLOAD_FILES_KEY][vb.OPTION_ID]["inventory"][field] = value
+            self.assertNotEqual(first, vb.evidence_revision(changed), field)
+        self.assertTrue(record.get("upload_id"))
+        # Who uploaded it and how many rows it has say nothing the rows do not.
+        same = deepcopy(artifacts)
+        same[option_uploads.OPTION_UPLOAD_FILES_KEY][vb.OPTION_ID]["inventory"]["uploaded_by"] = "someone.else"
+        self.assertEqual(first, vb.evidence_revision(same))
+
+    def test_a_row_changed_in_place_changes_it(self):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, sign_off_rows())
+        first = vb.evidence_revision(artifacts)
+        artifacts["virt_backup"]["inventory"][0]["KEVCount"] = "0"
+        self.assertNotEqual(first, vb.evidence_revision(artifacts))
+
+    def test_nothing_of_the_other_blocks_is_in_it(self):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, sign_off_rows())
+        first = vb.evidence_revision(artifacts)
+        store(artifacts, vb.VSPHERE_AUDIT, vsphere_audit({"VS-A2": "Not-Compliant"}))
+        store(artifacts, vb.VSPHERE_HOSTS, vsphere_hosts({}), encoding="utf-16")
+        store(artifacts, vb.HYPERV_AUDIT, hyperv_audit({"hv1.test.invalid": {}}), encoding="utf-16")
+        artifacts["something_else"] = [{"a": 1}]
+        self.assertEqual(first, vb.evidence_revision(artifacts))
+
+
+class SignOffBindingTests(VirtBackupCase):
+    def setUp(self):
+        super().setUp()
+        self.artifacts = {}
+        store(self.artifacts, vb.INVENTORY, sign_off_rows())
+        store(self.artifacts, vb.EXPOSURE, exposure(IPMI))
+        store(self.artifacts, vb.VULNS, vulns())
+
+    def cap(self, area, result):
+        return vb.cap(area, result, self.artifacts, make_context())
+
+    def assert_signed(self, area, result):
+        block = area["mgmt_plane"]
+        self.assertEqual(block["sign_off_given"], "Yes")
+        self.assertIs(block["signed_off"], True)
+        self.assertEqual(block["signed_off_revision"], vb.evidence_revision(self.artifacts))
+        self.assertRegex(block["signed_off_seal"], r"^[0-9a-f]{64}$")
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 5)
+        self.assertEqual(result.metric_scores["mgmt_exposure"], 4)
+        self.assertEqual(result.extra["block_scores"]["mgmt_plane"], 5)
+        self.assertEqual(area["backup"]["bk_08_outcome"], "Does not meet")
+        self.assertEqual(result.metric_scores["bk_08"], 4)
+        self.assertEqual(set(self.cap(area, result)), {EXPLOITED, JOINED, REACHABLE})
+
+    def assert_not_signed(self, area, result):
+        block = area["mgmt_plane"]
+        self.assertEqual(block["sign_off_given"], "No")
+        self.assertIs(block["signed_off"], False)
+        self.assertIsNone(block["signed_off_revision"])
+        self.assertIsNone(block["signed_off_seal"])
+        self.assertIsNone(block["signed_off_stamp_by"])
+        self.assertIsNone(block["signed_off_stamp_at"])
+        self.assertNotIn("evidence_seen", block)
+        for key in rules.MGMT_METRIC_KEYS:
+            self.assertIsNone(result.metric_scores[key], key)
+        self.assertIsNone(result.extra["block_scores"]["mgmt_plane"])
+        self.assertIsNone(result.aggregate)
+        # The pre-fill that rested on the inventory is gone, and with it its score and entry.
+        self.assertIsNone(area["backup"]["bk_08_outcome"])
+        self.assertIsNone(area["backup"]["bk_08_prefill"])
+        self.assertIsNone(result.metric_scores["bk_08"])
+        self.assertEqual(self.cap(area, result), [])
+
+    def test_a_sign_off_is_bound_to_the_files_and_carries_who_and_when(self):
+        area, result = rebuild(self.artifacts, signed())
+        self.assert_signed(area, result)
+        block = area["mgmt_plane"]
+        self.assertEqual(block["evidence_revision"], block["signed_off_revision"])
+        self.assertEqual(
+            [
+                block[field]
+                for field in ("signed_off_by", "signed_off_date", "signed_off_stamp_by", "signed_off_stamp_at")
+            ],
+            ["Test Assessor", "2026-12-01", STAMP["signed_off_stamp_by"], STAMP["signed_off_stamp_at"]],
+        )
+        self.assertNotIn("evidence_seen", block)
+        self.assertEqual(block["sign_off_history"], [])
+        self.assertIsNone(block["sign_off_notice"])
+        # It stands on later rebuilds, which carry no token.
+        again, result = rebuild(self.artifacts, area)
+        self.assert_signed(again, result)
+        self.assertEqual(again["mgmt_plane"]["sign_off_history"], [])
+
+    def test_the_card_shows_the_account_and_posts_the_token(self):
+        sections = DEFINITION.card["sections"]
+        fields = [field for section in sections if section["type"] == "fields" for field in section["fields"]]
+        by_path = {field["path"]: field for field in fields}
+        self.assertIs(by_path["mgmt_plane.signed_off"]["stamp"], True)
+        self.assertEqual(
+            by_path["mgmt_plane.evidence_seen"],
+            {"path": "mgmt_plane.evidence_seen", "type": "token", "value_path": "mgmt_plane.evidence_revision"},
+        )
+        derived_only = (
+            "signed_off_revision",
+            "signed_off_seal",
+            "signed_off_stamp_by",
+            "signed_off_stamp_at",
+            "sign_off_history",
+            "sign_off_notice",
+        )
+        for derived in derived_only:
+            self.assertNotIn(f"mgmt_plane.{derived}", by_path)
+        items = {
+            item["path"]: item["label"]
+            for section in sections
+            if section["type"] == "metrics"
+            for item in section["items"]
+        }
+        self.assertEqual(items["mgmt_plane.signed_off_stamp_by"], "Signed off by (account)")
+        self.assertEqual(items["mgmt_plane.signed_off_stamp_at"], "Signed off at")
+
+    def test_the_page_cannot_write_the_revision_the_stamp_or_the_history(self):
+        revision = vb.evidence_revision(self.artifacts)
+        payload = {
+            "mgmt_plane": {
+                "signed_off": True,
+                "signed_off_by": "Test Assessor",
+                "signed_off_date": "2026-12-01",
+                "signed_off_revision": revision,
+                "signed_off_stamp_by": "someone.else",
+                "signed_off_stamp_at": "2020-01-01T00:00:00+00:00",
+                "sign_off_given": "Yes",
+                "evidence_revision": revision,
+                "sign_off_history": [{"reason": "made up"}],
+            }
+        }
+        user = SimpleNamespace(get_username=lambda: "the.account")
+        values = option_cards.normalize_card_payload(DEFINITION, payload, {}, make_context(), user)["mgmt_plane"]
+        for forged in ("signed_off_revision", "sign_off_given", "evidence_revision", "sign_off_history"):
+            self.assertNotIn(forged, values)
+        for forged in ("signed_off_revision", "signed_off_seal", "sign_off_given", "evidence_revision"):
+            self.assertNotIn(forged, values)
+        self.assertEqual(values["signed_off_stamp_by"], "the.account")
+        self.assertNotEqual(values["signed_off_stamp_at"], "2020-01-01T00:00:00+00:00")
+        # With no token the stored result is no sign-off, whatever was posted beside it.
+        area, result = rebuild(self.artifacts, {"mgmt_plane": values})
+        self.assert_not_signed(area, result)
+
+    def test_values_written_straight_into_the_workbook_are_not_a_sign_off(self):
+        # What an imported workbook file could hold: every field of a sign-off, the right revision included.
+        revision = vb.evidence_revision(self.artifacts)
+        forged = dict(SIGNED["mgmt_plane"], **STAMP)
+        forged.update({"signed_off_revision": revision, "sign_off_given": "Yes", "evidence_revision": revision})
+        for seal in (None, "", "0" * 64, revision):
+            with self.subTest(seal=seal):
+                block = dict(forged, signed_off_seal=seal)
+                result = vb.score({"mgmt_plane": block}, self.artifacts, make_context())
+                self.assertIsNone(result.metric_scores["mgmt_known_exploited"])
+                self.assertEqual(vb.cap({"mgmt_plane": block}, result, self.artifacts, make_context()), [])
+                area, result = rebuild(self.artifacts, {"mgmt_plane": block})
+                self.assert_not_signed(area, result)
+                entry = area["mgmt_plane"]["sign_off_history"][0]
+                self.assertIn("not what was recorded", entry["reason"])
+        # A seal lifted from a real sign-off does not carry over to other details or other files.
+        area, _result = rebuild(self.artifacts, signed())
+        real = area["mgmt_plane"]
+        self.assertRegex(real["signed_off_seal"], r"^[0-9a-f]{64}$")
+        for change in ({"signed_off_stamp_by": "someone.else"}, {"signed_off_stamp_at": "2020-01-01T00:00:00+00:00"}):
+            moved = deepcopy(area)
+            moved["mgmt_plane"].update(change)
+            self.assert_not_signed(*rebuild(self.artifacts, moved))
+        store(self.artifacts, vb.EXPOSURE, exposure())
+        moved = deepcopy(area)
+        moved["mgmt_plane"]["signed_off_revision"] = vb.evidence_revision(self.artifacts)
+        self.assert_not_signed(*rebuild(self.artifacts, moved))
+
+    def test_changing_the_name_or_the_date_after_signing_withdraws_it(self):
+        for change in ({"signed_off_by": "Another Assessor"}, {"signed_off_date": "2026-12-02"}):
+            with self.subTest(change=change):
+                area, result = rebuild(self.artifacts, signed())
+                self.assert_signed(area, result)
+                edited = deepcopy(area)
+                edited["mgmt_plane"].update(change)
+                area, result = rebuild(self.artifacts, edited)
+                self.assert_not_signed(area, result)
+                self.assertEqual(len(area["mgmt_plane"]["sign_off_history"]), 1)
+                self.assertTrue(any("sign-off was withdrawn" in item for item in area["mgmt_plane"]["warnings"]))
+                # Signing again with the new details is a new act, with its own stamp.
+                area, result = rebuild(self.artifacts, signed(area, **change))
+                self.assert_signed(area, result)
+
+    def test_a_sign_off_outlives_a_rotated_key_only_through_the_fallback(self):
+        area, result = rebuild(self.artifacts, signed())
+        seal = area["mgmt_plane"]["signed_off_seal"]
+        with override_settings(SECRET_KEY="a-new-key-for-this-test", SECRET_KEY_FALLBACKS=[settings.SECRET_KEY]):
+            kept, result = rebuild(self.artifacts, area)
+            self.assert_signed(kept, result)
+            # It is sealed again with the key in use.
+            self.assertNotEqual(kept["mgmt_plane"]["signed_off_seal"], seal)
+        with override_settings(SECRET_KEY="a-new-key-for-this-test", SECRET_KEY_FALLBACKS=[]):
+            self.assert_signed(*rebuild(self.artifacts, kept))
+            self.assert_not_signed(*rebuild(self.artifacts, area))
+
+    def test_replacing_any_of_the_three_files_withdraws_it_in_the_same_rebuild(self):
+        changes = {
+            "inventory replaced": lambda: store(self.artifacts, vb.INVENTORY, sign_off_rows()),
+            "exposure replaced": lambda: store(self.artifacts, vb.EXPOSURE, exposure(IPMI)),
+            "vulns replaced": lambda: store(self.artifacts, vb.VULNS, vulns()),
+            "exposure removed": lambda: option_uploads.remove_upload(self.artifacts, vb.OPTION_ID, vb.EXPOSURE),
+            "vulns removed": lambda: option_uploads.remove_upload(self.artifacts, vb.OPTION_ID, vb.VULNS),
+        }
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.setUp()
+                area, result = rebuild(self.artifacts, signed())
+                self.assert_signed(area, result)
+                old = area["mgmt_plane"]["signed_off_revision"]
+                change()
+                area, result = rebuild(self.artifacts, area)
+                self.assert_not_signed(area, result)
+                block = area["mgmt_plane"]
+                self.assertNotEqual(block["evidence_revision"], old)
+                # Nothing is left that reads as a sign-off; what was withdrawn is kept.
+                self.assertIsNone(block["signed_off_by"])
+                self.assertIsNone(block["signed_off_date"])
+                self.assertEqual(len(block["sign_off_history"]), 1)
+                entry = block["sign_off_history"][0]
+                self.assertEqual(
+                    (entry["signed_off_by"], entry["signed_off_date"], entry["account"], entry["signed_at"]),
+                    ("Test Assessor", "2026-12-01", STAMP["signed_off_stamp_by"], STAMP["signed_off_stamp_at"]),
+                )
+                self.assertEqual(entry["revision"], old)
+                self.assertIn("files changed", entry["reason"])
+                self.assertTrue(entry["withdrawn_at"])
+                self.assertTrue(any("sign-off was withdrawn" in item for item in block["warnings"]))
+                # The block's own figures are still shown.
+                self.assertEqual(block["kev_assets"], 1)
+                # The page that was open before the change cannot sign for the new files.
+                stale, result = rebuild(self.artifacts, signed(area, token=old))
+                self.assert_not_signed(stale, result)
+                self.assertTrue(
+                    any("not the ones the page was showing" in item for item in stale["mgmt_plane"]["warnings"])
+                )
+                self.assertEqual(len(stale["mgmt_plane"]["sign_off_history"]), 1)
+                # A new sign-off for the files as they stand does.
+                area, result = rebuild(self.artifacts, signed(stale))
+                self.assertEqual(area["mgmt_plane"]["sign_off_given"], "Yes")
+                self.assertEqual(area["mgmt_plane"]["signed_off_revision"], area["mgmt_plane"]["evidence_revision"])
+                self.assertEqual(result.metric_scores["mgmt_known_exploited"], 5)
+                self.assertEqual(area["backup"]["bk_08_outcome"], "Does not meet")
+                self.assertFalse(any("withdrawn" in item for item in area["mgmt_plane"]["warnings"]))
+                self.assertEqual(len(area["mgmt_plane"]["sign_off_history"]), 1)
+
+    def test_removing_the_inventory_withdraws_it_and_a_new_inventory_needs_a_new_sign_off(self):
+        area, result = rebuild(self.artifacts, signed())
+        old = area["mgmt_plane"]["signed_off_revision"]
+        option_uploads.remove_upload(self.artifacts, vb.OPTION_ID, vb.INVENTORY)
+        area, result = rebuild(self.artifacts, area)
+        self.assert_not_signed(area, result)
+        block = area["mgmt_plane"]
+        self.assertEqual(block["inventory_uploaded"], "No")
+        self.assertIsNone(block["evidence_revision"])
+        self.assertIn("inventory file was removed", block["sign_off_history"][0]["reason"])
+        self.assertTrue(any("sign-off was withdrawn" in item for item in block["warnings"]))
+        store(self.artifacts, vb.INVENTORY, sign_off_rows())
+        area, result = rebuild(self.artifacts, area)
+        self.assert_not_signed(area, result)
+        self.assertNotEqual(area["mgmt_plane"]["evidence_revision"], old)
+        stale, result = rebuild(self.artifacts, signed(area, token=old))
+        self.assert_not_signed(stale, result)
+        area, result = rebuild(self.artifacts, signed(stale))
+        self.assert_signed(area, result)
+
+    def test_a_post_with_no_token_or_a_token_for_other_files_cannot_sign(self):
+        for token in (None, "", "   ", "0" * 64, "not-a-token!", ["list"], vb.evidence_revision(self.artifacts)[:-1]):
+            with self.subTest(token=token):
+                area, result = rebuild(self.artifacts, signed(token=token))
+                self.assert_not_signed(area, result)
+                self.assertEqual(area["mgmt_plane"]["sign_off_history"], [])
+                self.assertTrue(any("was not recorded" in item for item in area["mgmt_plane"]["warnings"]))
+
+    def test_missing_name_date_or_stamp_is_no_sign_off(self):
+        for missing in ("signed_off_by", "signed_off_date", "signed_off_stamp_by", "signed_off_stamp_at"):
+            for blank in (None, "", "   "):
+                with self.subTest(missing=missing, blank=blank):
+                    area, result = rebuild(self.artifacts, signed(**{missing: blank}))
+                    self.assert_not_signed(area, result)
+        # The box itself has to be ticked: a word is not a tick.
+        for value in (False, None, "yes", 1):
+            area, result = rebuild(self.artifacts, signed(signed_off=value))
+            self.assert_not_signed(area, result)
+
+    def test_a_sign_off_stored_before_revisions_is_not_given_and_not_rewritten_as_reviewed(self):
+        area, result = rebuild(self.artifacts, deepcopy(SIGNED))
+        self.assert_not_signed(area, result)
+        block = area["mgmt_plane"]
+        self.assertEqual(len(block["sign_off_history"]), 1)
+        entry = block["sign_off_history"][0]
+        self.assertEqual((entry["signed_off_by"], entry["signed_off_date"]), ("Test Assessor", "2026-12-01"))
+        self.assertIsNone(entry["revision"])
+        self.assertIsNone(entry["account"])
+        self.assertIn("before a sign-off was tied to the files", entry["reason"])
+        self.assertIsNone(block["signed_off_by"])
+        self.assertTrue(any("sign off again" in item for item in block["warnings"]))
+        # Later rebuilds do not turn it into a sign-off, and do not record it twice.
+        area, result = rebuild(self.artifacts, area)
+        self.assert_not_signed(area, result)
+        self.assertEqual(len(area["mgmt_plane"]["sign_off_history"]), 1)
+        # Nor does the old page posting the same three fields again.
+        again = deepcopy(area)
+        again["mgmt_plane"].update(SIGNED["mgmt_plane"])
+        area, result = rebuild(self.artifacts, again)
+        self.assert_not_signed(area, result)
+
+    def test_a_values_flag_saying_yes_is_not_a_sign_off(self):
+        # A stored area that says "Yes" (as one written before this change does) opens nothing.
+        area, _result = rebuild(self.artifacts)
+        forged = deepcopy(area)
+        forged["mgmt_plane"].update(SIGNED["mgmt_plane"])
+        forged["mgmt_plane"]["sign_off_given"] = "Yes"
+        forged["mgmt_exposure_score_override"] = 6
+        result = vb.score(forged, self.artifacts, make_context())
+        for key in rules.MGMT_METRIC_KEYS:
+            self.assertIsNone(result.metric_scores[key], key)
+        self.assertEqual(vb.cap(forged, result, self.artifacts, make_context()), [])
+        # Nor is a revision that is not the one of the files, or one that is with no seal beside it.
+        forged["mgmt_plane"].update(STAMP)
+        for revision in ("0" * 64, vb.evidence_revision(self.artifacts)):
+            forged["mgmt_plane"]["signed_off_revision"] = revision
+            result = vb.score(forged, self.artifacts, make_context())
+            self.assertIsNone(result.metric_scores["mgmt_exposure"])
+            self.assertEqual(vb.cap(forged, result, self.artifacts, make_context()), [])
+
+    def test_a_sign_off_bound_to_other_files_is_withdrawn_not_moved(self):
+        bound = signed()
+        bound["mgmt_plane"]["signed_off_revision"] = "a" * 64
+        area, result = rebuild(self.artifacts, bound)
+        self.assert_not_signed(area, result)
+        self.assertEqual(area["mgmt_plane"]["sign_off_history"][0]["revision"], "a" * 64)
+
+    def test_the_other_blocks_do_not_touch_the_sign_off_and_score_without_it(self):
+        area, result = rebuild(self.artifacts, signed())
+        revision = area["mgmt_plane"]["signed_off_revision"]
+        store(self.artifacts, vb.VSPHERE_AUDIT, vsphere_audit({"VS-A2": "Not-Compliant"}))
+        store(self.artifacts, vb.VSPHERE_HOSTS, vsphere_hosts({"Version": "6.7.0"}), encoding="utf-16")
+        store(self.artifacts, vb.HYPERV_AUDIT, hyperv_audit({"hv1.test.invalid": {"HV-04": "Not-Compliant"}}))
+        area["backup"]["bk_02_outcome"] = "Does not meet"
+        area, result = rebuild(self.artifacts, area)
+        self.assertEqual(area["mgmt_plane"]["sign_off_given"], "Yes")
+        self.assertEqual(area["mgmt_plane"]["signed_off_revision"], revision)
+        self.assertEqual(area["mgmt_plane"]["evidence_revision"], revision)
+        self.assertEqual(area["mgmt_plane"]["sign_off_history"], [])
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 5)
+        self.assertEqual(result.extra["block_scores"]["mgmt_plane"], 5)
+        self.assertTrue(BLOCK_A_ENTRIES & set(self.cap(area, result)))
+        option_uploads.remove_upload(self.artifacts, vb.OPTION_ID, vb.VSPHERE_AUDIT)
+        area, result = rebuild(self.artifacts, area)
+        self.assertEqual(area["mgmt_plane"]["sign_off_given"], "Yes")
+        # Without a sign-off the other blocks still score.
+        area, result = rebuild(self.artifacts, {"backup": {"bk_02_outcome": "Does not meet"}})
+        self.assertEqual(area["mgmt_plane"]["sign_off_given"], "No")
+        self.assertEqual([result.metric_scores[key] for key in ("hv_04", "vs_eol", "bk_02")], [6, 5, 5])
+        self.assertEqual(result.extra["block_scores"], {"mgmt_plane": None, "vsphere": 5, "hyperv": 6, "backup": 5})
+        self.assertEqual(result.aggregate, 6.0)
+        # The unsupported-software entry is the ESXi hosts' here; nothing is raised for block A.
+        self.assertEqual(
+            self.cap(area, result),
+            [
+                "Backups Are Not Protected Against Deletion or Loss of the Primary Site",
+                "Broad Groups Hold Administrative Control of Hyper-V Hosts",
+                "Virtualization or Backup Systems Run Unsupported Software",
+            ],
+        )
+
+    def test_an_override_before_sign_off_is_held_and_applies_after(self):
+        typed = {
+            "mgmt_exposure_score_override": 6,
+            "mgmt_exposure_score_override_note": "Scanner sat in the user network",
+            "mgmt_obsolete_score_override": 5,
+            "mgmt_obsolete_score_override_note": "Confirmed with the client",
+        }
+        area, result = rebuild(self.artifacts, typed)
+        self.assert_not_signed(area, result)
+        self.assertEqual(result.extra["overrides_held"], ["mgmt_obsolete", "mgmt_exposure"])
+        self.assertEqual(
+            result.explanations["mgmt_exposure"], "Not scored until the management-plane files are signed off."
+        )
+        self.assertEqual(result.extra["items_scored"], 0)
+        self.assertTrue(any("2 overrides on block A" in item for item in area["mgmt_plane"]["warnings"]))
+        # The review's reproduction: hand-made values, no derive.
+        made_up = dict(typed, mgmt_plane={"inventory_uploaded": "Yes", "sign_off_given": "No"})
+        result = vb.score(made_up, self.artifacts, make_context())
+        self.assertIsNone(result.metric_scores["mgmt_exposure"])
+        self.assertEqual(vb.cap(made_up, result, self.artifacts, make_context()), [])
+        # After a valid sign-off the overrides work as before.
+        area, result = rebuild(self.artifacts, signed(area))
+        self.assertEqual((result.metric_scores["mgmt_exposure"], result.metric_scores["mgmt_obsolete"]), (6, 5))
+        self.assertNotIn("overrides_held", result.extra)
+        self.assertEqual(result.aggregate, 6.0)
+        raised = self.cap(area, result)
+        self.assertIn(REACHABLE, raised)
+        self.assertIn("Virtualization or Backup Systems Run Unsupported Software", raised)
+        # And are held again the moment the files change.
+        store(self.artifacts, vb.EXPOSURE, exposure())
+        area, result = rebuild(self.artifacts, area)
+        self.assert_not_signed(area, result)
+        self.assertEqual(result.extra["overrides_held"], ["mgmt_obsolete", "mgmt_exposure"])
+
+    def test_an_override_with_no_inventory_scores_nothing(self):
+        typed = {"mgmt_exposure_score_override": 6, "mgmt_exposure_score_override_note": "Seen on site"}
+        area, result = rebuild({}, signed(typed))
+        self.assertIsNone(result.metric_scores["mgmt_exposure"])
+        self.assertIsNone(result.aggregate)
+        self.assertEqual(result.extra["overrides_held"], ["mgmt_exposure"])
+        self.assertEqual(vb.cap(area, result, {}, make_context()), [])
+        self.assertEqual(area["mgmt_plane"]["sign_off_given"], "No")
+        self.assertIs(area["mgmt_plane"]["signed_off"], False)
+        # A metric nobody overrode is simply not assessed, as before.
+        self.assertNotIn("mgmt_obsolete", result.explanations)
+
+    def test_clearing_the_box_is_recorded_and_keeps_what_was_typed(self):
+        area, _result = rebuild(self.artifacts, signed())
+        cleared = deepcopy(area)
+        # What the framework stores when the box is unticked.
+        cleared["mgmt_plane"].update({"signed_off": False, "signed_off_stamp_by": None, "signed_off_stamp_at": None})
+        area, result = rebuild(self.artifacts, cleared)
+        self.assert_not_signed(area, result)
+        block = area["mgmt_plane"]
+        self.assertEqual((block["signed_off_by"], block["signed_off_date"]), ("Test Assessor", "2026-12-01"))
+        self.assertEqual(len(block["sign_off_history"]), 1)
+        self.assertIn("cleared", block["sign_off_history"][0]["reason"])
+        self.assertFalse(any("withdrawn" in item for item in block["warnings"]))
+        area, _result = rebuild(self.artifacts, area)
+        self.assertEqual(len(area["mgmt_plane"]["sign_off_history"]), 1)
+
+    def test_the_withdrawal_stays_on_the_card_until_a_new_sign_off(self):
+        area, _result = rebuild(self.artifacts, signed())
+        store(self.artifacts, vb.VULNS, vulns())
+        for _rebuilds in range(3):
+            area, _result = rebuild(self.artifacts, area)
+            self.assertTrue(any("sign-off was withdrawn" in item for item in area["mgmt_plane"]["warnings"]))
+        store(self.artifacts, vb.EXPOSURE, exposure())
+        area, _result = rebuild(self.artifacts, area)
+        self.assertTrue(any("sign-off was withdrawn" in item for item in area["mgmt_plane"]["warnings"]))
+        self.assertEqual(len(area["mgmt_plane"]["sign_off_history"]), 1)
+
+    def test_the_history_keeps_the_last_twenty(self):
+        area = {}
+        for _round in range(23):
+            area, _result = rebuild(self.artifacts, signed(area))
+            self.assertEqual(area["mgmt_plane"]["sign_off_given"], "Yes")
+            store(self.artifacts, vb.EXPOSURE, exposure(IPMI))
+            area, _result = rebuild(self.artifacts, area)
+        history = area["mgmt_plane"]["sign_off_history"]
+        self.assertEqual(len(history), 20)
+        self.assertEqual(len({entry["revision"] for entry in history}), 20)
+        # What comes back from storage is kept to short text.
+        area["mgmt_plane"]["sign_off_history"].append({"reason": "x" * 5000, "extra": {"nested": True}})
+        area, _result = rebuild(self.artifacts, area)
+        last = area["mgmt_plane"]["sign_off_history"][-1]
+        self.assertEqual(len(last["reason"]), 200)
+        self.assertNotIn("extra", last)
+
+    def test_a_header_only_set_of_files_is_a_valid_clean_result_once_signed(self):
+        artifacts = {}
+        for spec, text in ((vb.INVENTORY, inventory()), (vb.EXPOSURE, exposure()), (vb.VULNS, vulns())):
+            store(artifacts, spec, text)
+        area, result = rebuild(artifacts)
+        self.assertIsNone(result.aggregate)
+        area, result = rebuild(artifacts, signed(area))
+        self.assertEqual(result.aggregate, 1.0)
+        self.assertEqual(
+            [result.metric_scores[key] for key in rules.MGMT_METRIC_KEYS], [None, 1, 1, None, 1]
+        )
+        self.assertEqual(vb.cap(area, result, artifacts, make_context()), [])
+
+
+# ---------------------------------------------------------------------------
+# CW-B03: a blank, unknown, unparsed or unrecognised value is never a clean result
+# ---------------------------------------------------------------------------
+
+
+def refused(test, text, spec, encoding="utf-8"):
+    """Assert the upload path refuses ``text`` and return what it tells the analyst."""
+
+    with test.assertRaises(option_uploads.UploadError) as raised:
+        option_uploads.read_upload(upload_file(text, encoding=encoding), spec)
+    return str(raised.exception)
+
+
+class UploadRuleTests(VirtBackupCase):
+    def test_score_deciding_columns_of_the_script_files_carry_the_documented_words(self):
+        words = ("Compliant", "Not-Compliant", "Info", "Manual", "Unknown", "N/A")
+        self.assertEqual(vb.VSPHERE_AUDIT.cell_rules["Status"].choices, words)
+        self.assertEqual(vb.HYPERV_AUDIT.cell_rules["Status"].choices, words)
+        self.assertTrue(vb.HYPERV_AUDIT.cell_rules["Status"].required)
+        ids = vb.HYPERV_AUDIT.cell_rules["ID"].choices
+        self.assertEqual(len(ids), 22)
+        self.assertEqual(ids[:2], ("HV-00", "HV-00b"))
+        self.assertEqual(vb.HYPERV_VMS.cell_rules["Generation"].choices, ("1", "2"))
+        self.assertEqual(vb.HYPERV_VMS.cell_rules["SecureBoot"].choices, ("On", "Off", "N/A", "Unknown"))
+        for spec, column in (
+            (vb.VSPHERE_HOSTS, "Host"),
+            (vb.VSPHERE_HOSTS, "Version"),
+            (vb.VSPHERE_PERMISSIONS, "Principal"),
+            (vb.HYPERV_AUDIT, "Host"),
+            (vb.HYPERV_HOSTS, "Host"),
+        ):
+            self.assertTrue(spec.cell_rules[column].required, (spec.key, column))
+        for spec in DEFINITION.uploads:
+            listed = spec.required_headers + spec.optional_headers
+            for column in tuple(spec.cell_rules) + spec.free_text_headers:
+                self.assertIn(column, listed, (spec.key, column))
+        self.assertEqual(vb.VSPHERE_AUDIT.free_text_headers, ("Details", "Source"))
+        self.assertEqual(vb.HYPERV_AUDIT.free_text_headers, ("Details", "Source"))
+
+    def test_block_a_keeps_a_value_outside_the_documented_set_as_its_spec_says(self):
+        # Layers 1-2 spec 5.2: keep the row, count it, leave it out of scoring. So no rule refuses it.
+        for spec in (vb.INVENTORY, vb.EXPOSURE, vb.VULNS):
+            self.assertEqual(dict(spec.cell_rules), {}, spec.key)
+        parsed = option_uploads.read_upload(
+            upload_file(inventory(asset(Confidence="certain", DomainJoined="Maybe", KEVCount="many"))), vb.INVENTORY
+        )
+        self.assertEqual(len(parsed["rows"]), 1)
+
+    def test_a_column_named_twice_is_refused_in_every_file(self):
+        cases = (
+            (vb.INVENTORY, inventory(asset(DomainJoined="Yes")), "DomainJoined", ","),
+            (vb.EXPOSURE, exposure(IPMI), "Reason", ","),
+            (vb.VULNS, vulns({"IP": "10.20.0.11", "KEV": "Yes", "KEVRansomwareUse": "Known"}), "KEV", ","),
+            (vb.VSPHERE_HOSTS, vsphere_hosts({}), "Version", "\t"),
+            (vb.HYPERV_AUDIT, hyperv_audit({"hv1.test.invalid": {}}), "Status", "\t"),
+        )
+        for spec, text, column, delimiter in cases:
+            for spelling in (column, f" {column.upper()} ", column.lower()):
+                with self.subTest(spec=spec.key, spelling=spelling):
+                    lines = text.splitlines()
+                    position = lines[0].split(delimiter).index(column)
+                    doubled = [lines[0] + delimiter + spelling] + [
+                        line + delimiter + line.split(delimiter)[position] for line in lines[1:]
+                    ]
+                    message = refused(self, "\n".join(doubled) + "\n", spec)
+                    self.assertIn(column, message)
+        audit = vsphere_audit().replace("Check\tStatus\tDetails\tSource", "Check\tStatus\tDetails\tSource\t status ")
+        self.assertIn("Status", refused(self, audit, vb.VSPHERE_AUDIT))
+
+    def test_a_row_with_missing_or_extra_cells_is_refused(self):
+        text = inventory(asset(roles="VirtMgmt", DomainJoined="Yes", KEVCount="3"))
+        lines = text.splitlines()
+        short = lines[0] + "\n" + ",".join(lines[1].split(",")[:6]) + "\n"
+        message = refused(self, short, vb.INVENTORY)
+        self.assertIn("2", message)
+        for private in ("10.20.0.11", "VirtMgmt", "Test product"):
+            self.assertNotIn(private, message)
+        refused(self, lines[0] + "\n" + lines[1] + ",surplus\n", vb.INVENTORY)
+        hosts = vsphere_hosts({"Version": "6.7.0"}).splitlines()
+        refused(self, hosts[0] + "\n" + "\t".join(hosts[1].split("\t")[:1]) + "\n", vb.VSPHERE_HOSTS)
+        hyperv = hyperv_audit({"hv1.test.invalid": {"HV-04": "Not-Compliant"}}).splitlines()
+        refused(self, "\n".join(hyperv[:4] + ["\t".join(hyperv[4].split("\t")[:3])]) + "\n", vb.HYPERV_AUDIT)
+
+    def test_script_files_with_a_word_outside_the_documented_set_are_refused(self):
+        def hyperv_row(**changes):
+            row = {"Host": "hv1.test.invalid", "ID": "HV-04", "Check": "x", "Status": "Not-Compliant"}
+            row.update(changes)
+            return delimited(["Host", "ID", "Check", "Status", "Details", "Source"], [row], delimiter="\t")
+
+        option_uploads.read_upload(upload_file(hyperv_row()), vb.HYPERV_AUDIT)
+        for changes, column in (
+            ({"Status": "Failed"}, "Status"),
+            ({"Status": ""}, "Status"),
+            ({"Status": "Not Run"}, "Status"),
+            ({"ID": "HV-4"}, "ID"),
+            ({"ID": ""}, "ID"),
+            ({"ID": "HV-21"}, "ID"),
+            ({"Host": ""}, "Host"),
+        ):
+            with self.subTest(changes=changes):
+                message = refused(self, hyperv_row(**changes), vb.HYPERV_AUDIT)
+                self.assertIn(column, message)
+                self.assertNotIn("Failed", message)
+                self.assertNotIn("hv1.test.invalid", message)
+        whole = vsphere_audit({"VC-08": "Broken"})
+        message = refused(self, whole, vb.VSPHERE_AUDIT)
+        self.assertIn("Status", message)
+        self.assertNotIn("Broken", message)
+        refused(self, vsphere_hosts({"Version": ""}), vb.VSPHERE_HOSTS)
+        refused(self, vsphere_hosts({"Host": ""}), vb.VSPHERE_HOSTS)
+        vm_columns = ["Host", "VM", "Generation", "SecureBoot"]
+        good = {"Host": "hv1.test.invalid", "VM": "vm-a", "Generation": "2", "SecureBoot": "Off"}
+        option_uploads.read_upload(upload_file(delimited(vm_columns, [good], delimiter="\t")), vb.HYPERV_VMS)
+        for changes in ({"Generation": "3"}, {"SecureBoot": "Maybe"}, {"Host": ""}):
+            refused(self, delimited(vm_columns, [dict(good, **changes)], delimiter="\t"), vb.HYPERV_VMS)
+        # The words match whatever their case and spacing, as everywhere else.
+        option_uploads.read_upload(upload_file(hyperv_row(Status=" not-compliant ", ID="hv-04")), vb.HYPERV_AUDIT)
+
+    def test_a_refused_file_leaves_what_was_stored(self):
+        artifacts = {}
+        store(artifacts, vb.HYPERV_AUDIT, hyperv_audit({"hv1.test.invalid": {"HV-04": "Not-Compliant"}}))
+        before = deepcopy(artifacts)
+        bad = hyperv_audit({"hv1.test.invalid": {"HV-04": "Fine"}})
+        with self.assertRaises(option_uploads.UploadError):
+            store(artifacts, vb.HYPERV_AUDIT, bad)
+        self.assertEqual(artifacts, before)
+        self.assertEqual(rebuild(artifacts)[1].metric_scores["hv_04"], 6)
+
+    def test_header_only_files_are_valid_and_mean_what_their_spec_says(self):
+        artifacts = {}
+        store(artifacts, vb.VSPHERE_AUDIT, "Check\tStatus\tDetails\tSource\n")
+        store(artifacts, vb.VSPHERE_HOSTS, vsphere_hosts(), encoding="utf-16")
+        store(artifacts, vb.VSPHERE_PERMISSIONS, vsphere_permissions(), encoding="utf-16")
+        store(artifacts, vb.HYPERV_AUDIT, hyperv_audit({}), encoding="utf-16")
+        area, result = rebuild(artifacts)
+        # A results file with no row judged nothing: no check is assessed, none scores 1.
+        self.assertIsNone(result.aggregate)
+        self.assertEqual(area["vsphere"]["vsphere_uploaded"], "Yes")
+        self.assertEqual(area["vsphere"]["esxi_hosts"], 0)
+        self.assertEqual(area["hyperv"]["hyperv_hosts_assessed"], 0)
+        # An exposure file with no row is the review finding nothing reachable: that is a 1.
+        store(artifacts, vb.INVENTORY, inventory(asset()))
+        store(artifacts, vb.EXPOSURE, exposure())
+        area, result = rebuild(artifacts, signed())
+        self.assertEqual(result.metric_scores["mgmt_exposure"], 1)
+
+
+class ManagementPlaneCoverageTests(VirtBackupCase):
+    def run_block(self, rows, exposure_text=None, vulns_text=None):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, inventory(*rows))
+        if exposure_text is not None:
+            store(artifacts, vb.EXPOSURE, exposure_text)
+        if vulns_text is not None:
+            store(artifacts, vb.VULNS, vulns_text)
+        area, result = rebuild(artifacts, signed())
+        return area, result, vb.cap(area, result, artifacts, make_context())
+
+    def test_known_exploited_is_clean_only_when_every_system_was_checked(self):
+        for unchecked in ("", "Not Checked"):
+            rows = [asset(KEVCount="0"), asset("10.20.0.12", KEVCount=unchecked)]
+            area, result, raised = self.run_block(rows)
+            self.assertEqual(area["mgmt_plane"]["kev_checked"], "Yes")
+            self.assertEqual(area["mgmt_plane"]["kev_unchecked_assets"], 1)
+            self.assertIsNone(result.metric_scores["mgmt_known_exploited"], unchecked)
+            self.assertIn("mgmt_known_exploited", result.not_assessed)
+            self.assertIn("1 system was not checked", result.explanations["mgmt_known_exploited"])
+            self.assertEqual(raised, [])
+            self.assertTrue(any("Run for some systems only" in item for item in area["mgmt_plane"]["warnings"]))
+            # A finding on a system that was checked still scores, and says what was not covered.
+            rows.append(asset("10.20.0.13", KEVCount="2"))
+            area, result, raised = self.run_block(rows)
+            self.assertEqual(result.metric_scores["mgmt_known_exploited"], 5)
+            self.assertIn("1 system was not checked", result.explanations["mgmt_known_exploited"])
+            self.assertEqual(raised, [EXPLOITED])
+        # A low-confidence system is not scored, so it is not a gap either.
+        rows = [asset(KEVCount="0"), asset("10.20.0.12", KEVCount="", Confidence="low")]
+        self.assertEqual(self.run_block(rows)[1].metric_scores["mgmt_known_exploited"], 1)
+
+    def test_obsolete_and_exploitable_are_clean_only_with_a_value_on_every_system(self):
+        clean = asset(Obsolete="No", CriticalCount="0", ExploitableCount="0")
+        blank = asset("10.20.0.12")
+        area, result, raised = self.run_block([clean, blank])
+        self.assertEqual((area["mgmt_plane"]["obsolete_assets"], area["mgmt_plane"]["critical_assets"]), (0, 0))
+        self.assertIsNone(result.metric_scores["mgmt_obsolete"])
+        self.assertIsNone(result.metric_scores["mgmt_exploitable"])
+        self.assertEqual(raised, [])
+        self.assertEqual(self.run_block([clean])[1].metric_scores["mgmt_obsolete"], 1)
+        # One of the two counts missing is still a gap.
+        half = asset("10.20.0.12", Obsolete="No", CriticalCount="0")
+        area, result, _raised = self.run_block([clean, half])
+        self.assertEqual(result.metric_scores["mgmt_obsolete"], 1)
+        self.assertIsNone(result.metric_scores["mgmt_exploitable"])
+        self.assertIn("not given both counts", result.explanations["mgmt_exploitable"])
+        # Findings score from what was found.
+        found = asset("10.20.0.13", roles="OutOfBand", Obsolete="Yes", CriticalCount="2", ExploitableCount="0")
+        area, result, raised = self.run_block([clean, blank, found])
+        self.assertEqual((result.metric_scores["mgmt_obsolete"], result.metric_scores["mgmt_exploitable"]), (4, 3))
+        self.assertIn("1 system was not checked", result.explanations["mgmt_obsolete"])
+        self.assertEqual(len(raised), 2)
+
+    def test_the_vulnerabilities_file_does_not_turn_blank_counts_into_a_clean_result(self):
+        area, result, raised = self.run_block([asset(), asset("10.20.0.12", roles="Backup")], vulns_text=vulns())
+        self.assertEqual(area["mgmt_plane"]["vulns_checked"], "Yes")
+        self.assertIsNone(result.metric_scores["mgmt_obsolete"])
+        self.assertIsNone(result.metric_scores["mgmt_exploitable"])
+        self.assertIsNone(result.aggregate)
+        self.assertEqual(raised, [])
+
+    def test_domain_joined_is_clean_only_when_every_management_server_was_looked_up(self):
+        for unknown in ("Unknown", "Not Checked", ""):
+            not_looked_up = asset("10.20.0.12", roles="VirtMgmt", DomainJoined=unknown)
+            rows = [asset(roles="VirtMgmt", DomainJoined="No"), not_looked_up]
+            area, result, raised = self.run_block(rows)
+            self.assertEqual(area["mgmt_plane"]["domain_join_checked"], "Yes")
+            self.assertIsNone(result.metric_scores["mgmt_domain_joined"], unknown)
+            self.assertEqual(raised, [])
+            # The lookup running for some other system says nothing about this one.
+            rows = [asset(roles="Hypervisor", DomainJoined="No"), not_looked_up]
+            self.assertIsNone(self.run_block(rows)[1].metric_scores["mgmt_domain_joined"], unknown)
+            rows.append(asset("10.20.0.13", roles="VirtMgmt", DomainJoined="Yes"))
+            area, result, raised = self.run_block(rows)
+            self.assertEqual(result.metric_scores["mgmt_domain_joined"], 3)
+            self.assertIn("1 system was not looked up", result.explanations["mgmt_domain_joined"])
+            self.assertEqual(raised, [JOINED])
+        # No management server at all, with the lookup run: nothing joined, as the spec scores it.
+        self.assertEqual(self.run_block([asset(DomainJoined="No")])[1].metric_scores["mgmt_domain_joined"], 1)
+
+    def test_rows_left_out_as_unrecognised_never_carry_a_clean_result_alone(self):
+        clean = {"KEVCount": "0", "DomainJoined": "No", "Obsolete": "No", "CriticalCount": "0", "ExploitableCount": "0"}
+        rows = [
+            asset(**dict(clean, roles="Mainframe")),
+            asset("10.20.0.12", **dict(clean, Confidence="sure")),
+            asset("10.20.0.13", **dict(clean, KEVCount="-1")),
+            asset("10.20.0.14", **dict(clean, CriticalCount="1.5")),
+        ]
+        area, result, raised = self.run_block(rows, exposure_text=exposure("Printer reachable", ""))
+        block = area["mgmt_plane"]
+        self.assertEqual((block["assets_classified"], block["inventory_unrecognised_rows"]), (4, 4))
+        self.assertEqual(block["unrecognised_rows"], 6)
+        self.assertEqual(
+            [block[field] for field in ("domain_join_checked", "kev_checked", "vulns_checked")], ["No", "No", "No"]
+        )
+        for key in rules.MGMT_METRIC_KEYS:
+            self.assertIsNone(result.metric_scores[key], key)
+        self.assertIsNone(result.aggregate)
+        self.assertEqual(raised, [])
+        self.assertEqual(
+            result.explanations["mgmt_exposure"], "No exposure row gave a reason from the documented list."
+        )
+
+    def test_a_clean_result_beside_rows_left_out_says_so(self):
+        rows = [
+            asset(KEVCount="0", DomainJoined="No", Obsolete="No", CriticalCount="0", ExploitableCount="0"),
+            asset("10.20.0.12", roles="Mainframe", KEVCount="4"),
+        ]
+        area, result, _raised = self.run_block(rows, exposure_text=exposure(CONSOLE, "Printer reachable"))
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 1)
+        self.assertIn(
+            "1 inventory row with a value outside the documented set was left out",
+            result.explanations["mgmt_known_exploited"],
+        )
+        self.assertEqual(result.metric_scores["mgmt_exposure"], 2)
+        self.assertIn("1 row gave a reason outside the documented list", result.explanations["mgmt_exposure"])
+
+    def test_a_ransomware_row_is_never_dropped(self):
+        known = {"KEV": "Yes", "KEVRansomwareUse": "Known", "Severity": "Critical"}
+        # The inventory's own count was not run: the vulnerabilities file still shows it.
+        area, result, raised = self.run_block([asset(KEVCount="")], vulns_text=vulns(dict(known, IP="10.20.0.11")))
+        self.assertEqual(area["mgmt_plane"]["kev_checked"], "No")
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 6)
+        self.assertEqual(raised, [EXPLOITED])
+        # The inventory says none: the entry is raised with the score, not left behind.
+        area, result, raised = self.run_block([asset(KEVCount="0")], vulns_text=vulns(dict(known, IP="10.20.0.11")))
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 6)
+        self.assertEqual(raised, [EXPLOITED])
+        # A row with no address still counts as one system.
+        area, result, raised = self.run_block([asset(KEVCount="0")], vulns_text=vulns(dict(known, IP="")))
+        self.assertEqual(area["mgmt_plane"]["kev_ransomware_assets"], 1)
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 6)
+        # A row that only says the check was not run is not a finding.
+        unchecked = vulns({"IP": "10.20.0.11", "KEV": "Not Checked", "KEVRansomwareUse": "Not Checked"})
+        _area, result, _raised = self.run_block([asset(KEVCount="0")], vulns_text=unchecked)
+        self.assertEqual(result.metric_scores["mgmt_known_exploited"], 1)
+
+    def test_exposure_entries_follow_the_score(self):
+        area, result, raised = self.run_block([asset()], exposure_text=exposure(CONSOLE))
+        self.assertEqual((result.metric_scores["mgmt_exposure"], raised), (2, [REACHABLE]))
+        area, result, raised = self.run_block([asset()], exposure_text=exposure())
+        self.assertEqual((result.metric_scores["mgmt_exposure"], raised), (1, []))
+        area, result, raised = self.run_block([asset()], exposure_text=exposure("Printer reachable"))
+        self.assertEqual((result.metric_scores["mgmt_exposure"], raised), (None, []))
+        self.assertEqual(area["mgmt_plane"]["exposure_unrecognised_rows"], 1)
+
+    def test_bk_08_meets_is_not_pre_filled_beside_an_inventory_row_left_out(self):
+        rows = [asset(roles="Backup", DomainJoined="No")]
+        self.assertEqual(self.run_block(rows)[0]["backup"]["bk_08_outcome"], "Meets")
+        rows.append(asset("10.20.0.12", roles="Backup", DomainJoined="Joined"))
+        area, result, _raised = self.run_block(rows)
+        self.assertEqual(area["mgmt_plane"]["inventory_unrecognised_rows"], 1)
+        self.assertIsNone(area["backup"]["bk_08_outcome"])
+        self.assertIsNone(result.metric_scores["bk_08"])
+        # What the inventory does show as joined is still pre-filled.
+        rows.append(asset("10.20.0.13", roles="Backup", DomainJoined="Yes"))
+        self.assertEqual(self.run_block(rows)[0]["backup"]["bk_08_outcome"], "Does not meet")
+
+
+class ScriptFileCoverageTests(VirtBackupCase):
+    def vsphere(self, text, hosts=None):
+        artifacts = {}
+        parsed = store(artifacts, vb.VSPHERE_AUDIT, text)
+        if hosts is not None:
+            store(artifacts, vb.VSPHERE_HOSTS, vsphere_hosts(*hosts), encoding="utf-16")
+        area, result = rebuild(artifacts)
+        return parsed, area, result, vb.cap(area, result, artifacts, make_context())
+
+    def with_row(self, check_id, row):
+        lines = [row if line.startswith(f"{check_id} ") else line for line in vsphere_audit().splitlines()]
+        return "\n".join(lines) + "\n"
+
+    def test_a_status_cut_short_is_never_read_as_compliant(self):
+        for status in ("Compl", "Complian", 'Compliant"', "Not-Comp", "ompliant", "Compliant x", ""):
+            with self.subTest(status=status):
+                # The row ends early, so it is kept as not read whole and its cells are judged by nothing.
+                short = f"VC-08 Appliance SSH access disabled\t{status}"
+                parsed, area, result, raised = self.vsphere(self.with_row("VC-08", short))
+                self.assertEqual(parsed["unparsed"], 1)
+                self.assertIsNone(result.metric_scores["vc_08"])
+                self.assertIn("vc_08", result.not_assessed)
+                self.assertNotIn("vc_08", area["vsphere"]["status"])
+                self.assertEqual(area["vsphere"]["vsphere_unparsed_rows"], 1)
+                self.assertEqual(area["vsphere"]["vsphere_unrecognised_rows"], 1)
+                self.assertEqual(result.metric_scores["vc_09"], 1)
+                self.assertEqual(raised, [])
+        for status in ("Compl", "Not-Comp", "ompliant", "Compliant.", "", None):
+            self.assertIsNone(rules.canonical_status(status))
+
+    def test_compliant_on_a_row_not_read_whole_is_not_assessed(self):
+        broken = 'VC-09 Appliance bash shell access disabled\tCompliant\t"The server said: reset\t"vSphere API"'
+        parsed, area, result, raised = self.vsphere(self.with_row("VC-09", broken))
+        row = next(row for row in parsed["rows"] if row.get("_unparsed"))
+        self.assertEqual(row["Status"], "Compliant")
+        # The status is kept, as the spec says, and shown; it is not taken as a clean result.
+        self.assertEqual(area["vsphere"]["status"]["vc_09"], "Compliant")
+        self.assertEqual(area["vsphere"]["status_unverified"], ["vc_09"])
+        self.assertIsNone(result.metric_scores["vc_09"])
+        self.assertIn("vc_09", result.not_assessed)
+        self.assertIn("could not be read whole", result.explanations["vc_09"])
+        self.assertEqual(result.metric_scores["vc_08"], 1)
+        # A finding on such a row still counts.
+        broken = broken.replace("\tCompliant\t", "\tNot-Compliant\t")
+        parsed, area, result, raised = self.vsphere(self.with_row("VC-09", broken))
+        self.assertEqual(result.metric_scores["vc_09"], 3)
+        self.assertEqual(area["vsphere"]["status_unverified"], [])
+        self.assertEqual(raised, ["Shell Access to the vCenter Appliance Is Enabled"])
+
+    def test_details_broken_over_lines_do_not_refuse_the_file_or_invent_a_result(self):
+        details = 'host one: ok\nthe server said "stop\nVC-09 Appliance bash shell access disabled\tCompliant'
+        text = vsphere_audit({"VC-08": "Not-Compliant", "VC-09": "Unknown"}, only=("VC-08", "VC-09"), details=details)
+        parsed, area, result, raised = self.vsphere(text)
+        self.assertGreaterEqual(parsed["unparsed"], 1)
+        self.assertEqual(result.metric_scores["vc_08"], 3)
+        # The line inside the broken details reads like a row; it does not make VC-09 clean.
+        self.assertIsNone(result.metric_scores["vc_09"])
+        self.assertIn("vc_09", result.not_assessed)
+
+    def test_rows_that_disagree_about_a_check_are_not_read_as_compliant(self):
+        extra = 'VC-08 Appliance SSH access disabled\t{status}\t"x"\t"y"\n'
+        cases = (("Unknown", None), ("Manual", None), ("N/A", None), ("Not-Compliant", 3), ("Compliant", 1))
+        for status, expected in cases:
+            with self.subTest(status=status):
+                _parsed, area, result, _raised = self.vsphere(vsphere_audit() + extra.format(status=status))
+                self.assertEqual(result.metric_scores["vc_08"], expected)
+                self.assertEqual(area["vsphere"]["vsphere_conflicting_checks"], 0 if status == "Compliant" else 1)
+        _parsed, area, result, _raised = self.vsphere(vsphere_audit() + extra.format(status="Unknown"))
+        self.assertEqual(area["vsphere"]["status"]["vc_08"], "Unknown")
+        self.assertTrue(any("rows that disagree" in item for item in area["vsphere"]["warnings"]))
+
+    def test_vs_eol_is_clean_only_when_every_host_release_was_read(self):
+        hosts = [{"Version": "8.0.3"}, {"Version": "Unknown"}]
+        _parsed, area, result, raised = self.vsphere(vsphere_audit(), hosts=hosts)
+        self.assertEqual((area["vsphere"]["esxi_hosts"], area["vsphere"]["esxi_versions_read"]), (2, 1))
+        self.assertIsNone(result.metric_scores["vs_eol"])
+        self.assertIn("vs_eol", result.not_assessed)
+        self.assertIn("1 of 2 ESXi hosts could not be read", result.explanations["vs_eol"])
+        self.assertEqual(raised, [])
+        _parsed, _area, result, raised = self.vsphere(
+            vsphere_audit(), hosts=[{"Version": "6.7.0"}, {"Version": "Unknown"}, {"Version": "8.0.3"}]
+        )
+        self.assertEqual(result.metric_scores["vs_eol"], 5)
+        self.assertIn("1 more host could not be read", result.explanations["vs_eol"])
+        self.assertEqual(raised, ["Virtualization or Backup Systems Run Unsupported Software"])
+        hosts = [{"Version": "8.0.3"}, {"Version": "9.0.0"}]
+        _parsed, _area, result, _raised = self.vsphere(vsphere_audit(), hosts=hosts)
+        self.assertEqual(result.metric_scores["vs_eol"], 1)
+
+    def hyperv(self, hosts, hosts_file=None):
+        artifacts = {}
+        store(artifacts, vb.HYPERV_AUDIT, hyperv_audit(hosts), encoding="utf-16")
+        if hosts_file is not None:
+            store(artifacts, vb.HYPERV_HOSTS, hosts_file, encoding="utf-16")
+        area, result = rebuild(artifacts)
+        return area, result, vb.cap(area, result, artifacts, make_context())
+
+    def test_a_hyperv_check_nobody_answered_is_not_assessed_and_a_partial_answer_says_so(self):
+        every = {f"hv{number}.test.invalid": {"HV-19": "Unknown", "HV-08": "Manual"} for number in (1, 2)}
+        area, result, raised = self.hyperv(every)
+        self.assertIsNone(result.metric_scores["hv_19"])
+        self.assertIsNone(result.metric_scores["hv_08"])
+        self.assertEqual(raised, [])
+        # Spec 9.4: the check is judged on the hosts that answered. The explanation names the rest.
+        every["hv3.test.invalid"] = {}
+        area, result, raised = self.hyperv(every)
+        self.assertEqual(result.metric_scores["hv_19"], 1)
+        self.assertIn("2 hosts reported Unknown or Manual", result.explanations["hv_19"])
+        row = next(row for row in area["hyperv"]["checks"] if row["id"] == "HV-19")
+        self.assertEqual((row["hosts"], row["hosts_compliant"], row["hosts_no_answer"]), (0, 1, 2))
+        self.assertEqual(result.explanations["hv_04"], "HV-04 is Compliant.")
+        # A finding on one host is never hidden by the others.
+        every["hv4.test.invalid"] = {"HV-19": "Not-Compliant"}
+        area, result, raised = self.hyperv(every)
+        self.assertEqual(result.metric_scores["hv_19"], 4)
+        self.assertEqual(raised, ["Hyper-V Migration, Replica or Cluster Traffic Is Not Protected"])
+
+    def test_hosts_in_the_hosts_file_with_no_result_row_are_flagged(self):
+        hosts_file = delimited(
+            ["Host", "Reachable"],
+            [{"Host": f"HV{number}.test.invalid", "Reachable": "Yes"} for number in (1, 2, 3)],
+            delimiter="\t",
+        )
+        area, result, _raised = self.hyperv({"hv1.test.invalid": {}}, hosts_file=hosts_file)
+        self.assertEqual(area["hyperv"]["hyperv_hosts_missing"], 2)
+        self.assertTrue(any("2 hosts in the hosts file have no row" in item for item in area["hyperv"]["warnings"]))
+        self.assertNotIn("test.invalid", json.dumps(area))
+        area, _result, _raised = self.hyperv({"hv1.test.invalid": {}})
+        self.assertIsNone(area["hyperv"]["hyperv_hosts_missing"])
+
+
+class TypedBlockCoverageTests(VirtBackupCase):
+    def bk_15(self, **typed):
+        block = {"product_family": "Veeam", "analyzer_status": "Run"}
+        block.update(typed)
+        area, result = rebuild(area={"backup": block})
+        return result.metric_scores["bk_15"], vb.cap(area, result, {}, make_context()), area
+
+    def test_the_analyzer_scores_one_only_on_a_usable_count_of_nothing_failed(self):
+        self.assertEqual(self.bk_15(analyzer_failed=0, analyzer_total=30)[0], 1)
+        self.assertEqual(self.bk_15(analyzer_failed=0)[0], 1)
+        for failed in (None, "", "0", "none", 0.4, -1, True, False, [0], float("nan"), float("inf")):
+            with self.subTest(failed=failed):
+                score, raised, _area = self.bk_15(analyzer_failed=failed, analyzer_total=30)
+                self.assertIsNone(score)
+                self.assertEqual(raised, [])
+        # Nothing failed because nothing was checked.
+        score, raised, area = self.bk_15(analyzer_failed=0, analyzer_total=0)
+        self.assertIsNone(score)
+        self.assertTrue(any("no item checked" in item for item in area["backup"]["warnings"]))
+        score, raised, _area = self.bk_15(analyzer_failed=2.0, analyzer_total=30)
+        self.assertEqual(score, 3)
+        self.assertEqual(raised, ["The Backup Product's Security Analyzer Reports Unresolved Items"])
+
+    def test_an_outcome_that_is_not_one_of_the_five_is_not_assessed(self):
+        for outcome in ("", None, "meets", "Yes", "Met", 1, True, ["Meets"]):
+            with self.subTest(outcome=outcome):
+                area, result = rebuild(area=outcomes(bk_02=outcome, product_family="Veeam"))
+                self.assertIsNone(result.metric_scores["bk_02"])
+                self.assertIn("bk_02", result.not_assessed)
+                self.assertEqual(area["backup"]["backup_controls_met"], 0)
+                self.assertEqual(vb.cap(area, result, {}, make_context()), [])
+
+
+# ---------------------------------------------------------------------------
+# CW-B03 and CW-B04 through the project page
+# ---------------------------------------------------------------------------
+
+
+class SignOffViewTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = MgrFactory(password=PASSWORD)
+
+    def setUp(self):
+        patcher = mock.patch.object(vb, "_questionnaire_module", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        scope = registered(*vb.DEFINITIONS)
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+        self.client_auth = Client()
+        self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
+        self.project = ca_project()
+        self.url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+
+    def upload(self, key, text, encoding="utf-8", status=200):
+        data = {"option_upload": upload_file(text, encoding=encoding), "option": vb.OPTION_ID, "upload_key": key}
+        response = self.client_auth.post(self.url, data)
+        self.assertEqual(response.status_code, status, response.content)
+        return response
+
+    def post(self, payload):
+        return self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
+
+    def save(self, values, status=200):
+        response = self.post({"areas": {"virt_backup": values}})
+        self.assertEqual(response.status_code, status, response.content)
+        return response
+
+    def remove(self, key):
+        response = self.post({"remove_option_upload": {"option": vb.OPTION_ID, "upload_key": key}})
+        self.assertEqual(response.status_code, 200, response.content)
+        return response
+
+    def stored(self):
+        self.project.refresh_from_db()
+        return self.project.workbook_data["virt_backup"]
+
+    def block(self):
+        return self.stored()["mgmt_plane"]
+
+    def grade(self):
+        self.project.refresh_from_db()
+        return self.project.workbook_data["external_internal_grades"]["internal"]["virt_backup"]
+
+    def cap_map(self):
+        self.project.refresh_from_db()
+        return ((self.project.cap or {}).get("virt_backup") or {}).get("virt_backup_cap_map") or {}
+
+    def sign(self, token="current", **changes):
+        """Post the sign-off as the page does: the three fields and the token the card was drawn with."""
+
+        values = dict(SIGNED["mgmt_plane"])
+        if token == "current":
+            token = self.block().get("evidence_revision")
+        if token is not None:
+            values["evidence_seen"] = token
+        values.update(changes)
+        return self.save({"mgmt_plane": values})
+
+    def three_files(self):
+        self.upload("inventory", sign_off_rows())
+        self.upload("exposure", exposure(IPMI))
+        self.upload("vulns", vulns())
+
+    def assert_signed(self):
+        block = self.block()
+        self.assertEqual(block["sign_off_given"], "Yes")
+        self.assertEqual(block["signed_off_revision"], block["evidence_revision"])
+        self.assertEqual(block["signed_off_stamp_by"], self.user.username)
+        self.assertTrue(block["signed_off_stamp_at"])
+        self.assertNotIn("evidence_seen", block)
+        grade = self.grade()
+        self.assertEqual(grade["metric_scores"]["mgmt_known_exploited"], 5)
+        self.assertEqual(grade["metric_scores"]["mgmt_exposure"], 4)
+        self.assertEqual(grade["metric_scores"]["bk_08"], 4)
+        self.assertEqual(grade["details"]["block_scores"]["mgmt_plane"], 5)
+        self.assertEqual(grade["score"], 5.0)
+        self.assertEqual(self.stored()["backup"]["bk_08_outcome"], "Does not meet")
+        self.assertEqual(set(self.cap_map()), {EXPLOITED, JOINED, REACHABLE})
+
+    def assert_not_signed(self):
+        block = self.block()
+        self.assertEqual(block["sign_off_given"], "No")
+        self.assertIs(block["signed_off"], False)
+        self.assertIsNone(block["signed_off_revision"])
+        self.assertIsNone(block["signed_off_stamp_by"])
+        self.assertNotIn("evidence_seen", block)
+        grade = self.grade()
+        for key in rules.MGMT_METRIC_KEYS:
+            self.assertIsNone(grade["metric_scores"][key], key)
+        self.assertIsNone(grade["metric_scores"]["bk_08"])
+        self.assertIsNone(grade["details"]["block_scores"]["mgmt_plane"])
+        self.assertIsNone(grade["score"])
+        self.assertIsNone(self.stored()["backup"]["bk_08_outcome"])
+        self.assertEqual(self.cap_map(), {})
+
+    def test_each_file_change_withdraws_the_sign_off_until_it_is_given_again(self):
+        self.three_files()
+        self.assert_not_signed()
+        self.sign()
+        self.assert_signed()
+        changes = (
+            ("inventory replaced", lambda: self.upload("inventory", sign_off_rows())),
+            ("exposure replaced", lambda: self.upload("exposure", exposure(IPMI))),
+            ("vulns replaced", lambda: self.upload("vulns", vulns())),
+            ("exposure removed", lambda: (self.remove("exposure"), self.upload("exposure", exposure(IPMI)))),
+        )
+        for round_number, (name, change) in enumerate(changes, start=1):
+            with self.subTest(name):
+                old = self.block()["signed_off_revision"]
+                response = change()
+                response = response[-1] if isinstance(response, tuple) else response
+                # The response the page redraws from already shows it withdrawn.
+                self.assertEqual(response.json()["workbook_data"]["virt_backup"]["mgmt_plane"]["sign_off_given"], "No")
+                self.assert_not_signed()
+                block = self.block()
+                self.assertNotEqual(block["evidence_revision"], old)
+                self.assertEqual(len(block["sign_off_history"]), round_number)
+                entry = block["sign_off_history"][-1]
+                self.assertEqual((entry["signed_off_by"], entry["account"]), ("Test Assessor", self.user.username))
+                self.assertEqual(entry["revision"], old)
+                self.assertIsNone(block["signed_off_by"])
+                # The page that was open before the change posts the old token.
+                self.sign(token=old)
+                self.assert_not_signed()
+                # A post that names no files at all.
+                self.sign(token=None)
+                self.assert_not_signed()
+                self.assertEqual(len(self.block()["sign_off_history"]), round_number)
+                self.sign()
+                self.assert_signed()
+
+    def test_removing_and_re_uploading_the_inventory_needs_a_new_sign_off(self):
+        self.three_files()
+        self.sign()
+        self.assert_signed()
+        old = self.block()["signed_off_revision"]
+        self.remove("inventory")
+        self.assert_not_signed()
+        block = self.block()
+        self.assertEqual(block["inventory_uploaded"], "No")
+        self.assertIsNone(block["evidence_revision"])
+        self.assertIn("inventory file was removed", block["sign_off_history"][-1]["reason"])
+        # Nothing to sign off while it is away.
+        self.sign(token=old)
+        self.assert_not_signed()
+        self.upload("inventory", sign_off_rows())
+        self.assert_not_signed()
+        self.assertNotEqual(self.block()["evidence_revision"], old)
+        self.sign(token=old)
+        self.assert_not_signed()
+        self.sign()
+        self.assert_signed()
+
+    def test_vsphere_and_hyperv_files_and_typed_values_do_not_withdraw_block_a(self):
+        self.three_files()
+        self.sign()
+        revision = self.block()["signed_off_revision"]
+        self.upload("vsphere_audit", vsphere_audit({"VC-12": "Not-Compliant"}), encoding="utf-16")
+        self.upload("vsphere_hosts", vsphere_hosts({}), encoding="utf-16")
+        self.upload("hyperv_audit", hyperv_audit({"hv1.test.invalid": {}}), encoding="utf-16")
+        self.save({"backup": {"bk_11_outcome": "Does not meet"}, "coverage": {"esxi_cis_status": "N/A"}})
+        self.remove("vsphere_hosts")
+        block = self.block()
+        self.assertEqual(block["sign_off_given"], "Yes")
+        self.assertEqual((block["signed_off_revision"], block["evidence_revision"]), (revision, revision))
+        self.assertEqual(block["sign_off_history"], [])
+        grade = self.grade()
+        self.assertEqual((grade["metric_scores"]["mgmt_known_exploited"], grade["metric_scores"]["vc_12"]), (5, 2))
+        self.assertEqual(grade["details"]["block_scores"]["mgmt_plane"], 5)
+        self.assertTrue({EXPLOITED, JOINED, REACHABLE} <= set(self.cap_map()))
+
+    def test_an_override_posted_before_sign_off_changes_nothing_and_applies_after(self):
+        self.three_files()
+        self.save({"backup": {"bk_11_outcome": "Does not meet"}})
+        before = self.grade()
+        self.assertEqual(before["score"], 3.0)
+        cap_before = self.cap_map()
+        self.save(
+            {"mgmt_obsolete_score_override": 6, "mgmt_obsolete_score_override_note": "Confirmed with the client"}
+        )
+        self.assertEqual(self.stored()["mgmt_obsolete_score_override"], 6)
+        grade = self.grade()
+        self.assertEqual(grade["metric_scores"], before["metric_scores"])
+        self.assertIsNone(grade["metric_scores"]["mgmt_obsolete"])
+        self.assertEqual(grade["score"], 3.0)
+        self.assertIsNone(grade["details"]["block_scores"]["mgmt_plane"])
+        self.assertEqual(grade["details"]["overrides_held"], ["mgmt_obsolete"])
+        self.assertEqual(self.cap_map(), cap_before)
+        self.assertEqual(self.project.workbook_data["external_internal_grades"]["internal"]["total"], 3.0)
+        self.sign()
+        grade = self.grade()
+        self.assertEqual(grade["metric_scores"]["mgmt_obsolete"], 6)
+        self.assertEqual(grade["score"], 6.0)
+        self.assertNotIn("overrides_held", grade["details"])
+        self.assertIn("Virtualization or Backup Systems Run Unsupported Software", self.cap_map())
+
+    def test_missing_name_or_date_is_no_sign_off(self):
+        self.three_files()
+        incomplete = (
+            {"signed_off_by": ""},
+            {"signed_off_date": ""},
+            {"signed_off_date": "soon"},
+            {"signed_off": False},
+        )
+        for changes in incomplete:
+            self.sign(**changes)
+            self.assert_not_signed()
+        self.assertEqual(self.block()["sign_off_history"], [])
+        self.sign()
+        self.assert_signed()
+
+    def test_the_page_cannot_supply_the_revision_or_the_account(self):
+        self.three_files()
+        revision = self.block()["evidence_revision"]
+        self.sign(
+            token=None,
+            signed_off_revision=revision,
+            signed_off_stamp_by="someone.else",
+            signed_off_stamp_at="2020-01-01T00:00:00+00:00",
+            sign_off_given="Yes",
+            evidence_revision=revision,
+        )
+        self.assert_not_signed()
+        self.sign(signed_off_stamp_by="someone.else", signed_off_stamp_at="2020-01-01T00:00:00+00:00")
+        self.assert_signed()
+        self.assertNotEqual(self.block()["signed_off_stamp_at"], "2020-01-01T00:00:00+00:00")
+
+    def test_a_sign_off_written_into_the_workbook_without_the_card_is_not_given(self):
+        self.three_files()
+        self.sign()
+        self.assert_signed()
+        real = self.block()
+        self.upload("exposure", exposure(IPMI))
+        self.assert_not_signed()
+        # As an imported workbook file could: the old sign-off put back, pointed at the new files.
+        self.project.refresh_from_db()
+        workbook = deepcopy(self.project.workbook_data)
+        current = workbook["virt_backup"]["mgmt_plane"]["evidence_revision"]
+        workbook["virt_backup"]["mgmt_plane"] = dict(
+            real, signed_off_revision=current, evidence_revision=current, sign_off_given="Yes"
+        )
+        self.project.workbook_data = workbook
+        self.project.save()
+        self.save({"coverage": {"esxi_cis_status": "N/A"}})
+        self.assert_not_signed()
+        self.assertIn("not what was recorded", self.block()["sign_off_history"][-1]["reason"])
+        self.sign()
+        self.assert_signed()
+
+    def test_a_sign_off_stored_before_this_change_is_not_given(self):
+        self.project.workbook_data = dict(self.project.workbook_data or {}, virt_backup=deepcopy(SIGNED))
+        self.project.save()
+        self.three_files()
+        self.assert_not_signed()
+        block = self.block()
+        self.assertEqual(len(block["sign_off_history"]), 1)
+        self.assertEqual(block["sign_off_history"][0]["signed_off_by"], "Test Assessor")
+        self.assertIsNone(block["sign_off_history"][0]["revision"])
+        # Saving something else on the card does not turn it into one, nor does the old page's post.
+        self.save({"coverage": {"esxi_cis_status": "N/A"}})
+        self.assert_not_signed()
+        self.save(deepcopy(SIGNED))
+        self.assert_not_signed()
+        self.assertEqual(len(self.block()["sign_off_history"]), 1)
+        self.sign()
+        self.assert_signed()
+
+    def test_a_refused_file_changes_nothing(self):
+        self.three_files()
+        self.sign()
+        self.assert_signed()
+        self.upload("hyperv_audit", hyperv_audit({"hv1.test.invalid": {"HV-04": "Not-Compliant"}}), encoding="utf-16")
+        self.project.refresh_from_db()
+        before = (
+            deepcopy(self.project.workbook_data),
+            deepcopy(self.project.data_artifacts),
+            deepcopy(self.project.cap),
+        )
+        self.assertEqual(self.grade()["metric_scores"]["hv_04"], 6)
+        header = sign_off_rows().splitlines()[0]
+        refusals = (
+            ("inventory", sign_off_rows().replace(header, header + ",DomainJoined").replace("\n", ",No\n")),
+            ("inventory", header + "\n10.20.0.11,short\n"),
+            ("hyperv_audit", hyperv_audit({"hv1.test.invalid": {"HV-04": "Resolved"}})),
+            ("hyperv_audit", hyperv_audit({"": {}})),
+            ("vsphere_audit", vsphere_audit({"VC-08": "Passed"})),
+            ("vsphere_hosts", vsphere_hosts({"Version": ""})),
+        )
+        for key, text in refusals:
+            with self.subTest(key=key):
+                response = self.upload(key, text, status=400)
+                message = response.json()["error"]
+                for private in ("Resolved", "Passed", "10.20.0.11", "hv1.test.invalid"):
+                    self.assertNotIn(private, message)
+                self.project.refresh_from_db()
+                self.assertEqual(
+                    (self.project.workbook_data, self.project.data_artifacts, self.project.cap), before
+                )
+        self.assertEqual(self.block()["sign_off_given"], "Yes")
+        self.assertEqual(self.grade()["metric_scores"]["hv_04"], 6)
+
+    def test_incomplete_block_a_evidence_is_stored_as_not_assessed(self):
+        checked = asset(KEVCount="0", Obsolete="No", CriticalCount="0", ExploitableCount="0")
+        rows = inventory(checked, asset("10.20.0.12"))
+        self.upload("inventory", rows)
+        self.upload("vulns", vulns())
+        self.save({"mgmt_plane": dict(SIGNED["mgmt_plane"], evidence_seen=self.block()["evidence_revision"])})
+        self.assertEqual(self.block()["sign_off_given"], "Yes")
+        grade = self.grade()
+        for key in ("mgmt_known_exploited", "mgmt_obsolete", "mgmt_exploitable"):
+            self.assertIsNone(grade["metric_scores"][key], key)
+            self.assertIn(key, grade["not_assessed"])
+        self.assertIsNone(grade["score"])
+        self.assertEqual(self.cap_map(), {})

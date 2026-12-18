@@ -455,11 +455,17 @@ class OtherBenchmarkTests(SimpleTestCase):
         }
         self.assertEqual(
             benchmarks.derive_db_benchmark(area, {}, {}),
-            {"instance_count": 3, "pass_total": 101, "fail_total": 21, "checked": 122},
+            {"instance_count": 3, "pass_total": 101, "fail_total": 21, "checked": 122, "incomplete_count": 1},
         )
         self.assertEqual(
             benchmarks.derive_db_benchmark({"instances": []}, {}, {}),
-            {"instance_count": None, "pass_total": None, "fail_total": None, "checked": None},
+            {
+                "instance_count": None,
+                "pass_total": None,
+                "fail_total": None,
+                "checked": None,
+                "incomplete_count": None,
+            },
         )
         self.assertEqual(benchmarks.derive_db_benchmark({}, {}, {})["instance_count"], None)
         listed = benchmarks.DB_BENCHMARK_CARD["sections"][0]
@@ -768,7 +774,8 @@ class PskCrackTests(SimpleTestCase):
         values = wireless(psk=rows)
         network = values["psk_networks"][0]
         self.assertEqual((network["psk_captured"], network["psk_method"], network["psk_cracked"]), (None, None, None))
-        self.assertEqual(values["psk_recovered_count"], 0)
+        # No row holds a result the file uses: there is no "0 recovered" to report.
+        self.assertIsNone(values["psk_recovered_count"])
         self.assertNotIn("NotARealKey1!", json.dumps(values))
         self.assertTrue(any("cracking results file" in warning for warning in values["warnings"]))
 
@@ -778,6 +785,272 @@ class PskCrackTests(SimpleTestCase):
             self.assertIsNone(values["psk_recovered_count"])
         empty = wireless(psk=[])
         self.assertEqual((empty["psk_networks"], empty["psk_recovered_count"]), ([], 0))
+
+
+# ---------------------------------------------------------------------------
+# Review finding CW-B03: a blank or unreadable value is not a zero or a "no"
+# ---------------------------------------------------------------------------
+
+ROGUE_HEADER = (
+    "BSSID,SSID,Manufacturer,MaxSignal,RogueReason,Result,MatchRule,LeaseMAC,LeaseIP,LeaseHostName,"
+    "Scope,Server,LeaseState,LeaseExpiry\n"
+)
+PSK_HEADER = (
+    "SSID,Crypt,Capture,Method,Result,Tier,CandidatesTried,Seconds,RatePerSecond,KeyLength,KeyClasses,"
+    "TiersRun,TiersSkipped\n"
+)
+
+
+def rogue_line(result, reason="Strong signal"):
+    return f"AA:BB:CC:00:00:01,Lobby,Acme,-41,{reason},{result},,,,,,,,\n"
+
+
+def psk_line(result="Resisted", capture="handshake", method="listen", tried="1200", seconds="6"):
+    return f"Clinic-Staff,WPA2-PSK,{capture},{method},{result},1,{tried},{seconds},200.0,,,1,\n"
+
+
+def read(spec, text):
+    return option_uploads.read_upload(SimpleUploadedFile("upload.csv", text.encode()), spec)
+
+
+class RogueUnreadRowsTests(SimpleTestCase):
+    """A validation file is "performed, nothing found" only when its rows say so."""
+
+    counts = ("rogue_confirmed", "rogue_probable", "rogue_not_found")
+
+    def test_rows_that_are_all_not_found_are_a_validation_that_found_nothing(self):
+        values = wireless(
+            rogue=[rogue_row("AA:BB:CC:00:00:04", "Not found"), rogue_row("AA:BB:CC:00:00:05", "not found")]
+        )
+        self.assertEqual(values["rogue_validation"], "performed")
+        self.assertEqual([values[key] for key in self.counts], [0, 0, 2])
+        self.assertEqual(values["warnings"], [])
+
+    def test_rows_with_no_result_at_all_are_not_a_validation(self):
+        values = wireless(rogue=[rogue_row("AA:BB:CC:00:00:01", ""), rogue_row("AA:BB:CC:00:00:02", "Maybe")])
+        self.assertEqual(values["rogue_validation"], "not_performed")
+        self.assertEqual([values[key] for key in self.counts], [None, None, None])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("2 row(s) of the validation file", values["warnings"][0])
+        self.assertIn("not recorded as performed", values["warnings"][0])
+        self.assertNotIn("Maybe", values["warnings"][0])
+
+    def test_a_row_with_no_result_beside_not_validated_rows_is_not_a_validation_either(self):
+        # Before: one unreadable row turned "not possible" into "performed" with 0 confirmed.
+        values = wireless(
+            rogue=[rogue_row("AA:BB:CC:00:00:01", "Not validated"), rogue_row("AA:BB:CC:00:00:02", "")]
+        )
+        self.assertEqual(values["rogue_validation"], "not_possible")
+        self.assertEqual([values[key] for key in self.counts], [None, None, None])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("1 row(s) of the validation file", values["warnings"][0])
+
+    def test_a_confirmed_row_counts_beside_rows_that_cannot_be_read(self):
+        rows = [
+            rogue_row("AA:BB:CC:00:00:01", "Confirmed", LeaseIP="10.20.30.41"),
+            rogue_row("AA:BB:CC:00:00:02", ""),
+            rogue_row("AA:BB:CC:00:00:03", "Not validated"),
+        ]
+        values = wireless(rogue=rows)
+        self.assertEqual(values["rogue_validation"], "performed")
+        self.assertEqual([values[key] for key in self.counts], [1, 0, 0])
+        self.assertEqual([row["bssid"] for row in values["rogue_confirmed_rows"]], ["AA:BB:CC:00:00:01"])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("2 row(s)", values["warnings"][0])
+
+    def test_no_zero_is_reported_when_every_apparent_rogue_went_uncounted(self):
+        rows = [
+            rogue_row(
+                "AA:BB:CC:00:00:06", "Client equipment", ssid="Staff-Test", reason="Unapproved SSID on client gear"
+            ),
+            rogue_row("AA:BB:CC:00:00:02", "Maybe"),
+        ]
+        values = wireless(rogue=rows)
+        self.assertEqual(values["rogue_validation"], "performed")
+        self.assertEqual([values[key] for key in self.counts], [None, None, None])
+        self.assertEqual(values["undeclared_count"], 1)
+        self.assertEqual(len(values["warnings"]), 1)
+
+    def test_client_equipment_alone_is_a_validation_with_no_rogue(self):
+        rows = [
+            rogue_row(
+                "AA:BB:CC:00:00:06", "Client equipment", ssid="Staff-Test", reason="Unapproved SSID on client gear"
+            )
+        ]
+        values = wireless(rogue=rows)
+        self.assertEqual(values["rogue_validation"], "performed")
+        self.assertEqual([values[key] for key in self.counts], [0, 0, 0])
+        self.assertEqual(values["undeclared_count"], 1)
+
+    def test_an_undeclared_network_is_kept_when_its_result_cannot_be_read(self):
+        rows = [
+            rogue_row("AA:BB:CC:00:00:06", "", ssid="Staff-Test", reason="Unapproved SSID on client gear"),
+            rogue_row("AA:BB:CC:00:00:04", "Not found"),
+        ]
+        values = wireless(rogue=rows)
+        self.assertEqual(values["undeclared_count"], 1)
+        self.assertEqual(values["undeclared_networks"], [{"name": "Staff-Test", "facility": None}])
+        self.assertEqual([values[key] for key in self.counts], [0, 0, 1])
+
+    def test_the_file_is_refused_for_a_result_it_does_not_use(self):
+        spec = wireless_extra.ROGUE_VALIDATION
+        for result in ("Confirmed", "probable", "Not found", "Client equipment", "Not validated"):
+            self.assertEqual(len(read(spec, ROGUE_HEADER + rogue_line(result))["rows"]), 1)
+        self.assertEqual(read(spec, ROGUE_HEADER)["rows"], [])
+        for result in ("Maybe", ""):
+            with self.assertRaises(option_uploads.UploadError) as raised:
+                read(spec, ROGUE_HEADER + rogue_line(result))
+            self.assertIn("Result", str(raised.exception))
+            self.assertNotIn("Maybe", str(raised.exception))
+
+    def test_a_long_reason_is_cut_and_not_refused(self):
+        reason = "Unapproved SSID on client gear " + "x" * (option_uploads.MAX_CELL_CHARS + 10)
+        rows = read(wireless_extra.ROGUE_VALIDATION, ROGUE_HEADER + rogue_line("Client equipment", reason))["rows"]
+        self.assertTrue(wireless_extra.is_client_equipment(rows[0]))
+        self.assertLess(len(rows[0]["RogueReason"]), len(reason))
+
+
+class PskUnreadRowsTests(SimpleTestCase):
+    """A count of 0 recovered needs a row that says what happened to a network."""
+
+    def psk(self, rows):
+        return wireless(psk=rows, rogue_validation=False)
+
+    def test_resisted_networks_are_a_real_zero(self):
+        values = self.psk([{"SSID": "Clinic-Staff", "Capture": "pmkid", "Method": "request", "Result": "Resisted"}])
+        self.assertEqual(values["psk_recovered_count"], 0)
+        self.assertEqual(values["warnings"], [])
+
+    def test_a_run_that_did_not_finish_is_neither_recovered_nor_resisted(self):
+        rows = [{"SSID": "Clinic-Staff", "Capture": "handshake", "Method": "listen", "Result": "In progress"}]
+        values = self.psk(rows)
+        self.assertIsNone(values["psk_recovered_count"])
+        self.assertIsNone(values["psk_networks"][0]["psk_cracked"])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("not counted as resisted", values["warnings"][0])
+
+    def test_a_recovered_key_counts_beside_rows_with_no_result(self):
+        rows = [dict(PSK_ROWS[0]), {"SSID": "Clinic-Lab", "Capture": "handshake", "Method": "listen", "Result": ""}]
+        values = self.psk(rows)
+        self.assertEqual(values["psk_recovered_count"], 1)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("1 row(s) of the cracking results file", values["warnings"][0])
+
+    def test_a_resisted_network_beside_an_unfinished_one_is_a_zero_with_the_gap_reported(self):
+        rows = [
+            dict(PSK_ROWS[1]),
+            {"SSID": "Clinic-Lab", "Capture": "handshake", "Method": "listen", "Result": "In progress"},
+        ]
+        values = self.psk(rows)
+        self.assertEqual(values["psk_recovered_count"], 0)
+        self.assertEqual(len(values["warnings"]), 1)
+
+    def test_the_file_is_refused_for_a_word_or_a_number_it_does_not_use(self):
+        spec = wireless_extra.PSK_CRACK
+        self.assertEqual(read(spec, PSK_HEADER)["rows"], [])
+        for result in wireless_extra.PSK_RESULTS + (wireless_extra.PSK_IN_PROGRESS,):
+            self.assertEqual(len(read(spec, PSK_HEADER + psk_line(result=result))["rows"]), 1)
+        for capture in wireless_extra.PSK_CAPTURES + ("",):
+            read(spec, PSK_HEADER + psk_line(capture=capture))
+        for method in wireless_extra.PSK_METHODS + ("",):
+            read(spec, PSK_HEADER + psk_line(method=method))
+        read(spec, PSK_HEADER + psk_line(tried="", seconds=""))
+        for change, column in (
+            ({"result": "Cracked"}, "Result"),
+            ({"result": ""}, "Result"),
+            ({"capture": "NotARealKey1!"}, "Capture"),
+            ({"method": "typed"}, "Method"),
+            ({"tried": "many"}, "CandidatesTried"),
+            ({"seconds": "-5"}, "Seconds"),
+        ):
+            with self.assertRaises(option_uploads.UploadError) as raised:
+                read(spec, PSK_HEADER + psk_line(**change))
+            self.assertIn(column, str(raised.exception))
+            for word in ("Cracked", "NotARealKey1!", "typed", "many"):
+                self.assertNotIn(word, str(raised.exception))
+
+
+class TypedSumTests(SimpleTestCase):
+    """A blank is not a zero in a total, and only a "No" is a no."""
+
+    cloud = {"scoping": {"cloud": {"selected": True, "m365": True, "azure": True}}, "option_flags": {}}
+
+    def test_every_platform_typed_is_a_total_with_nothing_left_out(self):
+        area = {"platforms": {"m365": {"pass": 80, "fail": 20}, "azure": {"pass": 40, "fail": 0}}}
+        values = benchmarks.derive_cloud_benchmarks(area, {}, self.cloud)
+        self.assertEqual((values["pass"], values["fail"], values["checked"]), (120, 20, 140))
+        self.assertEqual(values["incomplete_platforms"], [])
+
+    def test_nothing_typed_names_no_platform_and_invents_no_total(self):
+        values = benchmarks.derive_cloud_benchmarks({}, {}, self.cloud)
+        self.assertEqual(values["incomplete_platforms"], [])
+        self.assertNotIn("pass", values)
+        self.assertNotIn("fail", values)
+        self.assertIsNone(values["checked"])
+
+    def test_a_platform_in_scope_with_no_counts_is_named_beside_the_sum(self):
+        area = {"platforms": {"m365": {"pass": 80, "fail": 20}}}
+        values = benchmarks.derive_cloud_benchmarks(area, {}, self.cloud)
+        self.assertEqual((values["pass"], values["fail"], values["checked"]), (80, 20, 100))
+        self.assertEqual(values["incomplete_platforms"], ["Azure"])
+
+    def test_passes_of_one_platform_and_fails_of_another_are_not_added_to_a_checked_total(self):
+        area = {"pass": 1, "fail": 2, "platforms": {"m365": {"pass": 80, "fail": 20}, "azure": {"pass": 40}}}
+        values = benchmarks.derive_cloud_benchmarks(area, {}, self.cloud)
+        self.assertEqual((values["pass"], values["fail"]), (120, 20))
+        self.assertIsNone(values["checked"])
+        self.assertEqual(values["incomplete_platforms"], ["Azure"])
+        # One side typed on one platform only: the other side's old total is not added to it.
+        area = {"pass": 77, "fail": 5, "platforms": {"m365": {"pass": 60}}}
+        one_side = benchmarks.derive_cloud_benchmarks(area, {}, self.cloud)
+        self.assertIsNone(one_side["checked"])
+        self.assertEqual(one_side["incomplete_platforms"], ["Microsoft 365", "Azure"])
+
+    def test_every_cloud_card_shows_the_platforms_left_out(self):
+        for definition in benchmarks.CLOUD_DEFINITIONS:
+            paths = [item["path"] for item in definition.card["sections"][1]["items"]]
+            self.assertIn("incomplete_platforms", paths)
+
+    def test_a_database_instance_with_one_count_is_not_added_to_a_checked_total(self):
+        area = {
+            "instances": [{"engine": "PostgreSQL", "pass": 60, "fail": 12}, {"engine": "MySQL", "pass": 41, "fail": ""}]
+        }
+        values = benchmarks.derive_db_benchmark(area, {}, {})
+        self.assertEqual((values["pass_total"], values["fail_total"]), (101, 12))
+        self.assertIsNone(values["checked"])
+        self.assertEqual(values["incomplete_count"], 1)
+
+    def test_complete_database_instances_leave_nothing_out(self):
+        area = {"instances": [{"engine": "PostgreSQL", "pass": 60, "fail": 0}]}
+        self.assertEqual(
+            benchmarks.derive_db_benchmark(area, {}, {}),
+            {"instance_count": 1, "pass_total": 60, "fail_total": 0, "checked": 60, "incomplete_count": 0},
+        )
+        paths = [item["path"] for item in benchmarks.DB_BENCHMARK_CARD["sections"][1]["items"]]
+        self.assertIn("incomplete_count", paths)
+
+    def test_an_answer_that_is_not_yes_or_no_does_not_count_a_domain_as_clean(self):
+        policies = [
+            {"domain_name": "corp.example.test", "admin_cracked": {"confirm": "Unknown"}, "lanman_stored": "n/a"},
+            {"domain_name": "lab.example.test", "admin_cracked": {"confirm": "Yes", "count": ""}},
+        ]
+        self.assertEqual(
+            typed_fields.password_counts(policies), {"admin_cracked_count": None, "lanman_count": None}
+        )
+        policies.append(
+            {"domain_name": "old.example.test", "admin_cracked": {"confirm": "Yes", "count": 2}, "lanman_stored": "Yes"}
+        )
+        self.assertEqual(typed_fields.password_counts(policies), {"admin_cracked_count": 1, "lanman_count": 1})
+        policies.append(
+            {"domain_name": "new.example.test", "admin_cracked": {"confirm": "No", "count": 0}, "lanman_stored": False}
+        )
+        self.assertEqual(typed_fields.password_counts(policies), {"admin_cracked_count": 1, "lanman_count": 1})
+        # A later row that cannot be read replaces the domain's earlier "No".
+        again = [
+            {"domain_name": "corp.example.test", "admin_cracked": {"confirm": "No"}, "lanman_stored": "No"},
+            {"domain_name": "corp.example.test", "admin_cracked": {"confirm": "?"}, "lanman_stored": "?"},
+        ]
+        self.assertEqual(typed_fields.password_counts(again), {"admin_cracked_count": None, "lanman_count": None})
 
 
 class CardAndRebuildTests(TestCase):

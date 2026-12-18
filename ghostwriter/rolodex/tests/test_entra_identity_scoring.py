@@ -312,7 +312,6 @@ class DefinitionTests(SimpleTestCase):
             [item["path"] for item in by_type["metrics"]["items"]],
             [
                 "baseline_not_compliant",
-                "baseline_unknown",
                 "privileged_synced_accounts",
                 "high_priv_apps",
                 "not_mfa_capable",
@@ -326,17 +325,18 @@ class DefinitionTests(SimpleTestCase):
 
     def test_utf16_tab_separated_files_are_read_to_the_columns_of_the_spec(self):
         stored = {}
-        files = {
-            BASELINE: baseline_rows({"EB-03": "Not-Compliant"}),
-            PRIVILEGED_ROLES: [role("Global Administrator", "admin@example.test")],
-            APP_PERMISSIONS: [app("Reporting", "Mail.Read")],
-            NOT_MFA_CAPABLE: no_mfa(2),
-        }
-        for spec, rows in files.items():
+        # A list of pairs: a spec that carries cell rules cannot be a dictionary key.
+        files = [
+            (BASELINE, baseline_rows({"EB-03": "Not-Compliant"})),
+            (PRIVILEGED_ROLES, [role("Global Administrator", "admin@example.test")]),
+            (APP_PERMISSIONS, [app("Reporting", "Mail.Read")]),
+            (NOT_MFA_CAPABLE, no_mfa(2)),
+        ]
+        for spec, rows in files:
             parsed = option_uploads.read_upload(tsv(spec, rows), spec)
             self.assertEqual(parsed["rows"], rows)
             option_uploads.store_upload(stored, "iam.entra_identity", spec, parsed, file_name=f"{spec.key}.csv")
-        self.assertEqual(sorted(stored["entra_identity"]), sorted(spec.key for spec in files))
+        self.assertEqual(sorted(stored["entra_identity"]), sorted(spec.key for spec, _ in files))
         self.assertEqual(scores_for(stored).metric_scores["mfa_admins"], 6)
 
     def test_file_with_a_column_missing_is_refused_by_name(self):
@@ -371,21 +371,43 @@ class BaselineScoringTests(SimpleTestCase):
                 self.assertTrue(result.explanations[KEY_BY_ID[check_id]])
 
     def test_security_defaults_is_never_scored_above_one(self):
-        for status in ("Info", "Compliant", "Not-Compliant", "Unknown"):
+        for status in ("Info", "Compliant", "Not-Compliant"):
             with self.subTest(status):
                 result = scores_for(artifacts_for({"EB-01": status}))
                 self.assertEqual(result.metric_scores["security_defaults"], 1)
+        # A check the tool could not read is not scored, this one included.
+        self.assertIsNone(scores_for(artifacts_for({"EB-01": "Unknown"})).metric_scores["security_defaults"])
 
-    def test_every_check_unknown_scores_one_and_is_counted(self):
+    def test_every_check_unknown_is_not_scored_not_counted_and_warned_about(self):
+        # Decided 2026-12-18: Unknown is neither a pass nor a count, it is a warning.
         artifacts = artifacts_for(default="Unknown")
         result = scores_for(artifacts)
-        self.assertEqual(result.metric_scores, {key: 1 for key in ENTRA_IDENTITY_CHECK_KEYS})
-        self.assertEqual(result.aggregate, 1.0)
+        self.assertEqual(result.metric_scores, {key: None for key in ENTRA_IDENTITY_CHECK_KEYS})
+        self.assertIsNone(result.aggregate)
+        self.assertEqual(result.not_assessed, list(ENTRA_IDENTITY_CHECK_KEYS))
         self.assertEqual(result.extra["unknown"], list(ENTRA_IDENTITY_CHECK_KEYS))
         values = derive({}, artifacts, context_for())
-        self.assertEqual(values["baseline_unknown"], 13)
+        self.assertIsNone(values["baseline_unknown"])
         self.assertEqual(values["baseline_not_compliant"], 0)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("EB-01", values["warnings"][0])
+        self.assertIn("EB-13", values["warnings"][0])
+        self.assertIn("not scored and not counted", values["warnings"][0])
         self.assertEqual(cap({}, result, artifacts, context_for()), [])
+
+    def test_one_unknown_check_does_not_score_and_the_rest_score_as_before(self):
+        artifacts = artifacts_for(dict(CLEAN, **{"EB-03": "Not-Compliant", "EB-05": "Unknown"}))
+        result = scores_for(artifacts)
+        key = KEY_BY_ID["EB-05"]
+        self.assertIsNone(result.metric_scores[key])
+        self.assertEqual(result.not_assessed, [key])
+        self.assertIn("not scored", result.explanations[key])
+        self.assertEqual(result.metric_scores["mfa_admins"], 6)
+        self.assertEqual(result.aggregate, 6.0)
+        warnings = derive({}, artifacts, context_for())["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("EB-05", warnings[0])
+        self.assertIn("It is not scored", warnings[0])
 
     def test_status_is_read_without_regard_to_case_and_spacing(self):
         statuses = {"EB-03": " not-compliant ", "EB-02": "NOT COMPLIANT", "EB-12": "n/a"}
@@ -710,16 +732,17 @@ class DeriveTests(SimpleTestCase):
         )
         values = derive({}, artifacts, context_for())
         self.assertEqual(values["baseline_not_compliant"], 3)
-        self.assertEqual(values["baseline_unknown"], 1)
+        self.assertIsNone(values["baseline_unknown"], "unknown checks are warned about, not counted")
         self.assertEqual(values["privileged_synced_accounts"], 2)
         self.assertEqual(values["high_priv_apps"], 3)
         self.assertEqual(values["not_mfa_capable"], 7)
-        self.assertEqual(values["warnings"], [])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("EB-05", values["warnings"][0])
 
     def test_count_of_a_detail_file_not_uploaded_is_none_not_zero(self):
         values = derive({}, artifacts_for(CLEAN, not_mfa_capable=[]), context_for())
         self.assertEqual(values["baseline_not_compliant"], 0)
-        self.assertEqual(values["baseline_unknown"], 0)
+        self.assertIsNone(values["baseline_unknown"])
         self.assertIsNone(values["privileged_synced_accounts"])
         self.assertIsNone(values["high_priv_apps"])
         self.assertEqual(values["not_mfa_capable"], 0)
@@ -941,10 +964,11 @@ class EntraIdentityViewTests(TestCase):
             self.assertNotIn("entra_identity", body["data_artifacts"])
             area = body["workbook_data"]["entra_identity"]
             self.assertEqual(area["baseline_not_compliant"], 2)
-            self.assertEqual(area["baseline_unknown"], 1)
+            self.assertIsNone(area["baseline_unknown"])
             self.assertIsNone(area["privileged_synced_accounts"])
             self.assertEqual(len(area["checks"]), 13)
-            self.assertEqual(len(area["warnings"]), 1)
+            self.assertEqual(len(area["warnings"]), 2)
+            self.assertTrue(any("EB-05" in warning and "Unknown" in warning for warning in area["warnings"]))
 
             self.project.refresh_from_db()
             grade = self.project.workbook_data["external_internal_grades"]["iam"]["entra_identity"]
@@ -957,7 +981,9 @@ class EntraIdentityViewTests(TestCase):
             self.assertEqual(response.status_code, 200, response.content)
             area = response.json()["workbook_data"]["entra_identity"]
             self.assertEqual(area["privileged_synced_accounts"], 1)
-            self.assertEqual(area["warnings"], [])
+            # The fallback warning is gone; the Unknown check is still warned about.
+            self.assertEqual(len(area["warnings"]), 1)
+            self.assertIn("EB-05", area["warnings"][0])
 
         self.project.refresh_from_db()
         self.assertEqual(len(self.project.data_artifacts["entra_identity"]["baseline"]), 13)
@@ -1008,3 +1034,293 @@ class ModuleSurfaceTests(SimpleTestCase):
                 "high_priv_apps": 4,
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# Review finding CW-B03: evidence that could not be read is neither a finding
+# nor a clean result.
+# ---------------------------------------------------------------------------
+
+
+def one_valid_row(spec):
+    """Return one row of ``spec``'s file that every cell rule accepts."""
+
+    return {
+        "baseline": lambda: baseline_rows({"EB-03": "Not-Compliant"})[2],
+        "privileged_roles": lambda: role("Global Administrator", "admin@example.test"),
+        "app_permissions": lambda: app("Reporting", "Mail.Read"),
+        "not_mfa_capable": lambda: no_mfa(1)[0],
+    }[spec.key]()
+
+
+class UnreadBaselineTests(SimpleTestCase):
+    """A status that is blank or misspelt is not the word ``Unknown`` and is not ``Compliant``."""
+
+    def test_blank_or_misspelt_status_is_not_assessed_and_is_not_counted_as_unknown(self):
+        for status in ("", "  ", "Unknwon", "Compliant?", "Yes", "Pass", "-"):
+            with self.subTest(status):
+                artifacts = artifacts_for({"EB-03": status})
+                result = scores_for(artifacts)
+                self.assertIsNone(result.metric_scores["mfa_admins"])
+                self.assertEqual(result.not_assessed, ["mfa_admins"])
+                self.assertEqual(result.extra["unknown"], [])
+                values = derive({}, artifacts, context_for())
+                self.assertIsNone(values["baseline_unknown"])
+                self.assertEqual(values["baseline_not_compliant"], 0)
+                self.assertEqual(values["check_status"]["mfa_admins"], "Invalid")
+                self.assertEqual(len(values["warnings"]), 1)
+                self.assertIn("EB-03", values["warnings"][0])
+
+    def test_every_status_blank_scores_nothing(self):
+        artifacts = artifacts_for(default="")
+        result = scores_for(artifacts)
+        self.assertEqual(result.metric_scores, {key: None for key in ENTRA_IDENTITY_CHECK_KEYS})
+        self.assertIsNone(result.aggregate)
+        self.assertIsNone(derive({}, artifacts, context_for())["baseline_unknown"])
+        self.assertEqual(cap({}, result, artifacts, context_for()), [])
+
+    def test_baseline_file_with_no_rows_scores_nothing(self):
+        artifacts = {"entra_identity": {"baseline": []}}
+        result = scores_for(artifacts)
+        self.assertEqual(result.metric_scores, {key: None for key in ENTRA_IDENTITY_CHECK_KEYS})
+        self.assertIsNone(result.aggregate)
+        values = derive({}, artifacts, context_for())
+        self.assertEqual(values["baseline_not_compliant"], 0)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("no row for EB-01", values["warnings"][0])
+
+    def test_failed_check_counts_beside_checks_that_could_not_be_read(self):
+        artifacts = artifacts_for({"EB-03": "Not-Compliant", "EB-04": "", "EB-05": "Unknown", "EB-02": "n.a."})
+        result = scores_for(artifacts)
+        self.assertEqual(result.metric_scores["mfa_admins"], 6)
+        self.assertIsNone(result.metric_scores["device_code_blocked"])
+        self.assertEqual(result.not_assessed, ["mfa_all_users", "legacy_auth_blocked", "device_code_blocked"])
+        self.assertEqual(result.aggregate, 6.0)
+        values = derive({}, artifacts, context_for())
+        self.assertIsNone(values["baseline_unknown"])
+        self.assertEqual(values["baseline_not_compliant"], 1)
+        self.assertEqual(cap({}, result, artifacts, context_for()), [CAP_TABLE[0][1]])
+
+
+class UnreadDetailFileTests(SimpleTestCase):
+    """A detail row that leaves out what a rule reads does not settle the rule in the tenant's favour."""
+
+    def test_mfa_rows_that_do_not_say_admin_or_not_use_the_fallback(self):
+        rows = no_mfa(4)
+        rows[1]["IsAdmin"] = ""
+        rows[2]["IsAdmin"] = "maybe"
+        artifacts = artifacts_for({"EB-06": "Not-Compliant"}, not_mfa_capable=rows)
+        result = scores_for(artifacts)
+        # Four accounts and no administrator would be 2; that is not what the rows say.
+        self.assertEqual(result.metric_scores["mfa_capable"], 3)
+        self.assertEqual(result.extra["fallback_used"], ["mfa_capable"])
+        self.assertNotIn("none of them", result.explanations["mfa_capable"])
+        warnings = derive({}, artifacts, context_for())["warnings"]
+        self.assertTrue(any("2 rows of the file of accounts not capable of MFA" in text for text in warnings))
+        self.assertNotIn("maybe", repr(warnings))
+
+    def test_mfa_rows_still_score_on_what_they_do_say(self):
+        rows = no_mfa(3, admins=1)
+        rows[2]["IsAdmin"] = ""
+        result = scores_for(artifacts_for({"EB-06": "Not-Compliant"}, not_mfa_capable=rows))
+        self.assertEqual(result.metric_scores["mfa_capable"], 5)
+        many = no_mfa(60)
+        many[0]["IsAdmin"] = ""
+        result = scores_for(artifacts_for({"EB-06": "Not-Compliant"}, not_mfa_capable=many))
+        self.assertEqual(result.metric_scores["mfa_capable"], 4)
+        self.assertNotIn("none of them", result.explanations["mfa_capable"])
+        self.assertEqual(result.extra["fallback_used"], [])
+
+    def test_synced_column_left_blank_is_not_read_as_not_synced(self):
+        rows = [
+            role("Global Administrator", "ga@example.test", synced=""),
+            role("Exchange Administrator", "exo@example.test", synced="-"),
+        ]
+        artifacts = artifacts_for({"EB-08": "Not-Compliant"}, privileged_roles=rows)
+        result = scores_for(artifacts)
+        self.assertEqual(result.metric_scores["privileged_synced"], 5)
+        self.assertEqual(result.extra["fallback_used"], ["privileged_synced"])
+        self.assertIn("do not say whether the account is synchronized", result.explanations["privileged_synced"])
+        values = derive({}, artifacts, context_for())
+        # No row says "not synchronized", so the count is not 0.
+        self.assertIsNone(values["privileged_synced_accounts"])
+        self.assertTrue(any("2 rows of the privileged roles file" in text for text in values["warnings"]))
+
+    def test_synced_account_counts_beside_rows_that_could_not_be_read(self):
+        rows = [
+            role("Global Administrator", "ga@example.test", synced=""),
+            role("Exchange Administrator", "exo@example.test", synced="True"),
+            role("Global Reader", "Auditors", principal_type="Group", synced="-"),
+        ]
+        artifacts = artifacts_for({"EB-08": "Not-Compliant"}, privileged_roles=rows)
+        result = scores_for(artifacts)
+        self.assertEqual(result.metric_scores["privileged_synced"], 5)
+        self.assertNotIn("none is a Global Administrator", result.explanations["privileged_synced"])
+        values = derive({}, artifacts, context_for())
+        self.assertEqual(values["privileged_synced_accounts"], 1)
+        self.assertTrue(any("1 row of the privileged roles file" in text for text in values["warnings"]))
+        self.assertEqual(cap({}, result, artifacts, context_for()), [CAP_TABLE[1][1]])
+
+    def test_explicit_not_synced_rows_still_count_zero(self):
+        rows = [role("Global Administrator", "ga@example.test"), role("Global Reader", "g", "Group", "-")]
+        values = derive({}, artifacts_for(CLEAN, privileged_roles=rows), context_for())
+        self.assertEqual(values["privileged_synced_accounts"], 0)
+        self.assertEqual(values["warnings"], [])
+        values = derive({}, artifacts_for(CLEAN, privileged_roles=[]), context_for())
+        self.assertEqual(values["privileged_synced_accounts"], 0)
+
+    def test_global_administrator_row_with_no_kind_of_holder_uses_the_fallback(self):
+        rows = [role("Global Administrator", "ga@example.test")]
+        rows.append(role("Global Administrator", "other@example.test", principal_type=""))
+        result = scores_for(artifacts_for({"EB-07": "Not-Compliant"}, privileged_roles=rows))
+        self.assertEqual(result.metric_scores["global_admin_count"], 3)
+        self.assertEqual(result.extra["fallback_used"], ["global_admin_count"])
+        self.assertNotIn("fewer than two", result.explanations["global_admin_count"])
+        nine = [role("Global Administrator", f"ga{index}@example.test") for index in range(9)] + rows[1:]
+        result = scores_for(artifacts_for({"EB-07": "Not-Compliant"}, privileged_roles=nine))
+        self.assertEqual(result.metric_scores["global_admin_count"], 4)
+
+    def test_application_not_known_to_be_disabled_is_scored_as_enabled(self):
+        for enabled in ("", "Unknown", "Off"):
+            with self.subTest(enabled):
+                rows = [app("Vendor", "Directory.ReadWrite.All", enabled=enabled)]
+                artifacts = artifacts_for({"EB-11": "Not-Compliant"}, app_permissions=rows)
+                self.assertEqual(scores_for(artifacts).metric_scores["high_priv_apps"], 5)
+                values = derive({}, artifacts, context_for())
+                self.assertEqual(values["high_priv_apps"], 1)
+                self.assertTrue(
+                    any("1 row of the application permissions file" in text for text in values["warnings"])
+                )
+        disabled = [app("Vendor", "Directory.ReadWrite.All", enabled="False")]
+        artifacts = artifacts_for({"EB-11": "Not-Compliant"}, app_permissions=disabled)
+        self.assertEqual(scores_for(artifacts).metric_scores["high_priv_apps"], 2)
+        self.assertEqual(derive({}, artifacts, context_for())["warnings"], [])
+
+    def test_application_with_no_owner_is_not_read_as_microsofts_own(self):
+        rows = [app("Vendor", "Mail.Read", owner="")]
+        artifacts = artifacts_for({"EB-11": "Not-Compliant"}, app_permissions=rows)
+        self.assertEqual(scores_for(artifacts).metric_scores["high_priv_apps"], 4)
+        self.assertEqual(derive({}, artifacts, context_for())["high_priv_apps"], 1)
+
+
+class CellRuleTests(SimpleTestCase):
+    """What ``read_upload`` refuses for the four files."""
+
+    def read(self, spec, row):
+        return option_uploads.read_upload(tsv(spec, [row]), spec)["rows"]
+
+    def test_rules_cover_the_columns_that_decide_a_score_a_count_or_an_entry(self):
+        self.assertEqual(
+            {spec.key: sorted(spec.cell_rules) for spec in entra_identity.UPLOADS},
+            {
+                "baseline": ["ID", "Status"],
+                "privileged_roles": ["OnPremSynced", "Principal", "PrincipalType", "Role"],
+                "app_permissions": ["Enabled", "Owner", "Permission"],
+                "not_mfa_capable": ["IsAdmin", "UserPrincipalName"],
+            },
+        )
+        self.assertEqual(
+            BASELINE.cell_rules["Status"].choices, ("Compliant", "Not-Compliant", "Unknown", "N/A", "Info")
+        )
+        self.assertEqual(BASELINE.cell_rules["ID"].choices, tuple(CHECK_NAMES))
+        self.assertEqual(BASELINE.free_text_headers, ("Check", "Detail"))
+        self.assertEqual(PRIVILEGED_ROLES.cell_rules["OnPremSynced"].choices, ("True", "False", "-"))
+        self.assertEqual(NOT_MFA_CAPABLE.cell_rules["IsAdmin"].choices, ("True", "False"))
+
+    def test_every_documented_word_is_accepted(self):
+        for spec in entra_identity.UPLOADS:
+            for column, rule in spec.cell_rules.items():
+                for word in rule.choices:
+                    with self.subTest(spec=spec.key, column=column, word=word):
+                        row = dict(one_valid_row(spec), **{column: word})
+                        self.assertEqual(self.read(spec, row), [row])
+        row = dict(one_valid_row(APP_PERMISSIONS), Enabled="")
+        self.assertEqual(self.read(APP_PERMISSIONS, row), [row])
+
+    def test_word_outside_the_list_or_a_required_blank_is_refused_for_every_rule(self):
+        for spec in entra_identity.UPLOADS:
+            for column, rule in spec.cell_rules.items():
+                cases = [""] if rule.required else []
+                if rule.kind == "choice":
+                    cases.append("Partially")
+                self.assertTrue(cases, (spec.key, column))
+                for value in cases:
+                    with self.subTest(spec=spec.key, column=column, value=value):
+                        with self.assertRaises(option_uploads.UploadError) as raised:
+                            self.read(spec, dict(one_valid_row(spec), **{column: value}))
+                        self.assertIn(column, str(raised.exception))
+                        self.assertNotIn("Partially", str(raised.exception))
+
+    def test_status_written_another_way_is_refused_at_upload(self):
+        for status in ("Non-Compliant", "Failed", "unknown?", "NA."):
+            with self.subTest(status):
+                with self.assertRaises(option_uploads.UploadError):
+                    self.read(BASELINE, dict(one_valid_row(BASELINE), Status=status))
+
+    def test_header_only_files_are_accepted(self):
+        for spec in entra_identity.UPLOADS:
+            upload = SimpleUploadedFile("f.csv", ("\t".join(spec.required_headers) + "\r\n").encode("utf-16"))
+            self.assertEqual(option_uploads.read_upload(upload, spec)["rows"], [])
+
+
+class RefusedUploadViewTests(TestCase):
+    """A refused file changes nothing: the earlier file, its score and its entries stay."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = MgrFactory(password=PASSWORD)
+
+    def setUp(self):
+        self.client_auth = Client()
+        self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
+        self.project = ca_project("Cloud-Native")
+        self.url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+
+    def upload(self, spec, rows):
+        return self.client_auth.post(
+            self.url, {"option_upload": tsv(spec, rows), "option": "iam.entra_identity", "upload_key": spec.key}
+        )
+
+    def test_baseline_with_a_blank_status_is_refused_and_the_earlier_result_stays(self):
+        with registered(*DEFINITIONS):
+            first = self.upload(BASELINE, baseline_rows(dict(CLEAN, **{"EB-03": "Not-Compliant"})))
+            self.assertEqual(first.status_code, 200, first.content)
+            self.project.refresh_from_db()
+            before = (
+                self.project.data_artifacts["entra_identity"],
+                self.project.workbook_data["entra_identity"],
+                self.project.workbook_data["external_internal_grades"]["iam"]["entra_identity"],
+                self.project.cap["entra_identity"],
+            )
+
+            # Every check "passes" only if a blank status is read as nothing wrong.
+            response = self.upload(BASELINE, baseline_rows(dict(CLEAN, **{"EB-03": ""})))
+            self.assertEqual(response.status_code, 400, response.content)
+            self.assertIn("Status", response.json()["error"])
+        self.project.refresh_from_db()
+        after = (
+            self.project.data_artifacts["entra_identity"],
+            self.project.workbook_data["entra_identity"],
+            self.project.workbook_data["external_internal_grades"]["iam"]["entra_identity"],
+            self.project.cap["entra_identity"],
+        )
+        self.assertEqual(after, before)
+        self.assertEqual(after[2]["metric_scores"]["mfa_admins"], 6)
+        self.assertIn(CAP_TABLE[0][1], after[3]["entra_identity_cap_map"])
+
+    def test_stored_rows_with_a_blank_status_are_not_assessed_end_to_end(self):
+        # Rows kept by an earlier version of the upload, before cells were checked.
+        rows = baseline_rows(dict(CLEAN, **{"EB-03": "", "EB-02": "Not-Compliant"}))
+        self.project.data_artifacts = {"entra_identity": {"baseline": rows}}
+        self.project.save()
+        with registered(*DEFINITIONS):
+            self.project.rebuild_data_artifacts()
+        self.project.refresh_from_db()
+        grade = self.project.workbook_data["external_internal_grades"]["iam"]["entra_identity"]
+        self.assertIsNone(grade["metric_scores"]["mfa_admins"])
+        self.assertEqual(grade["metric_scores"]["mfa_all_users"], 5)
+        self.assertEqual(grade["score"], 5.0)
+        self.assertEqual(
+            list(self.project.cap["entra_identity"]["entra_identity_cap_map"]), [CAP_TABLE[2][1]]
+        )
+        self.assertIsNone(self.project.workbook_data["entra_identity"]["baseline_unknown"])

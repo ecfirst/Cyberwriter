@@ -125,6 +125,11 @@ def derive_cloud_benchmarks(
 
     Shared by the five cloud options. The area's own ``pass`` and ``fail`` are
     replaced only by a sum of typed counts; with none typed they stay as they are.
+
+    A platform in scope with no count typed adds nothing to a sum, which is
+    then short of that platform and not a total with 0 for it. Those platforms
+    are named in ``incomplete_platforms`` once any platform holds a count, and
+    ``checked`` is left empty while the two sums cover different platforms.
     """
 
     stored = area.get("platforms")
@@ -156,12 +161,22 @@ def derive_cloud_benchmarks(
 
     updates: Dict[str, Any] = {"platforms": platforms, "benchmarks": benchmarks}
     totals = {"pass": area.get("pass"), "fail": area.get("fail")}
+    covered: Dict[str, List[str]] = {}
     for key in ("pass", "fail"):
+        covered[key] = [entry["platform"] for entry in benchmarks if entry[key] is not None]
         typed = [entry[key] for entry in benchmarks if entry[key] is not None]
         if typed:
             totals[key] = sum(typed)
             updates[key] = totals[key]
-    updates["checked"] = checked_total(totals["pass"], totals["fail"])
+    any_typed = bool(covered["pass"] or covered["fail"])
+    updates["incomplete_platforms"] = [
+        PLATFORM_LABELS[entry["platform"]]
+        for entry in benchmarks
+        if any_typed and (entry["pass"] is None or entry["fail"] is None)
+    ]
+    # Passes of one platform added to fails of another are not "settings checked".
+    same_platforms = covered["pass"] == covered["fail"]
+    updates["checked"] = checked_total(totals["pass"], totals["fail"]) if same_platforms else None
     return updates
 
 
@@ -183,19 +198,30 @@ def derive_system_configuration(
 def derive_db_benchmark(
     area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Dict[str, Any]:
-    """Count the typed instances and add up their passes and fails."""
+    """Count the typed instances and add up their passes and fails.
+
+    An instance with no count typed adds nothing to a total: the total is
+    short of it, not a total with 0 for it. ``incomplete_count`` says how many
+    instances lack a pass or a fail count, and ``checked`` is left empty while
+    an instance holds one of the two without the other.
+    """
 
     instances = area.get("instances")
     instances = [row for row in instances if isinstance(row, Mapping)] if isinstance(instances, list) else []
-    passes = [count for count in (typed_count(row.get("pass")) for row in instances) if count is not None]
-    fails = [count for count in (typed_count(row.get("fail")) for row in instances) if count is not None]
+    counts = [(typed_count(row.get("pass")), typed_count(row.get("fail"))) for row in instances]
+    passes = [passed for passed, _ in counts if passed is not None]
+    fails = [failed for _, failed in counts if failed is not None]
     pass_total = sum(passes) if passes else None
     fail_total = sum(fails) if fails else None
+    one_sided = any((passed is None) != (failed is None) for passed, failed in counts)
     return {
         "instance_count": len(instances) if instances else None,
         "pass_total": pass_total,
         "fail_total": fail_total,
-        "checked": checked_total(pass_total, fail_total),
+        "checked": None if one_sided else checked_total(pass_total, fail_total),
+        "incomplete_count": (
+            sum(1 for passed, failed in counts if passed is None or failed is None) if instances else None
+        ),
     }
 
 
@@ -235,6 +261,10 @@ def _cloud_card(platform: str) -> Dict[str, Any]:
                     {"path": f"{prefix}.cis_level_label", "label": "Level stated in the report"},
                     {"path": f"{prefix}.checked", "label": "Settings checked (pass plus fail)"},
                     {"path": f"{prefix}.failed_cis_refs_list", "label": "Failed CIS items read"},
+                    {
+                        "path": "incomplete_platforms",
+                        "label": "Platforms in scope with no pass or fail count (not in the totals)",
+                    },
                 ],
             },
         ],
@@ -293,6 +323,7 @@ DB_BENCHMARK_CARD: Dict[str, Any] = {
                 {"path": "pass_total", "label": "Passed"},
                 {"path": "fail_total", "label": "Failed"},
                 {"path": "checked", "label": "Settings checked (pass plus fail)"},
+                {"path": "incomplete_count", "label": "Instances with no pass or fail count (not in the totals)"},
             ],
         },
     ],

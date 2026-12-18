@@ -126,7 +126,7 @@ class AttackPathsNewMetricUploadTests(TestCase):
     def test_context_file_gives_counts_and_no_score(self):
         rows = (
             "Domain,Object,ObjectType,Role,Signals,Confidence,OperatingSystem,Enabled,PasswordLastSet,LastLogonDate\n"
-            f'"{DOMAIN_DN}",VCENTER01,Computer,Management,SPN,High,Windows Server 2022,True,2026-01-01,2026-12-01\n'
+            f'"{DOMAIN_DN}",VCENTER01,Computer,VirtMgmt,SPN,High,Windows Server 2022,True,2026-01-01,2026-12-01\n'
             f'"{DOMAIN_DN}",ESX01,Computer,Hypervisor,OS,Medium,VMware ESXi 8.0,True,2026-01-01,2026-12-01\n'
             f'"{DOMAIN_DN}",BKP-OLD,Computer,Backup,Name,Low,Windows Server 2016,True,2026-01-01,2026-12-01\n'
         )
@@ -303,10 +303,11 @@ class ShareFindingsExportTests(TestCase):
         samples = {
             "Host": "fs01",
             "Share": "Finance",
-            "RuleID": "P-SSN",
-            "Category": "PII",
-            "Severity": "High",
-            "MatchType": "Content",
+            "Stage": "content",
+            "RuleID": "C-PASSASSIGN",
+            "Category": "Credential",
+            "MatchCount": "3",
+            "SizeBytes": "2048",
             "Modified": "2026-01-02",
         }
         rows = []

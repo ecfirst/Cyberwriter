@@ -6,10 +6,14 @@ holders, application permissions, accounts that cannot use MFA). The baseline
 is per project and has nothing to do with an Active Directory domain, so it
 also works for a client that has none.
 
-A check scores above 1 only when its status is ``Not-Compliant``. ``Unknown``
-scores 1 and is counted, which is this option's own rule. Three checks read a
-detail file to decide how bad a failure is; without the file the check's
-fallback score is used and the card says so.
+A check scores above 1 only when its status is ``Not-Compliant``. A check the
+tool reports as ``Unknown`` is not scored and not counted: it is left not
+assessed, as a blank status or a word the tool does not write is, and the
+card warns which checks those are (decided 2026-12-18; the scoring spec's
+"``Unknown`` scores 1 and increments ``baseline_unknown``" no longer
+applies). Three checks read a detail file to
+decide how bad a failure is; without the file, or when its rows leave out
+what the rule reads, the check's fallback score is used and the card says so.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import finalize, is_true, norm
-from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore, UploadSpec
+from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, OptionScore, UploadSpec
 
 ARTIFACT_KEY = "entra_identity"
 
@@ -135,6 +139,15 @@ BASELINE = UploadSpec(
     file_hint="<client>_AD_Entra-Identity-Baseline.csv",
     required=True,
     help_text="The thirteen checks EB-01 to EB-13. Nothing is scored without this file.",
+    cell_rules={
+        "ID": CellRule("choice", tuple(check_id for check_id, _, _ in _CHECKS), required=True),
+        "Status": CellRule(
+            "choice",
+            (STATUS_COMPLIANT, STATUS_NOT_COMPLIANT, STATUS_UNKNOWN, STATUS_NA, STATUS_INFO),
+            required=True,
+        ),
+    },
+    free_text_headers=("Check", "Detail"),
 )
 PRIVILEGED_ROLES = UploadSpec(
     key="privileged_roles",
@@ -144,6 +157,14 @@ PRIVILEGED_ROLES = UploadSpec(
     required_headers=("Role", "Principal", "PrincipalType", "OnPremSynced", "AccountEnabled", "UserType"),
     file_hint="<client>_AD_Entra-Privileged-Roles.csv",
     help_text="Decides the scores of EB-07 and EB-08.",
+    cell_rules={
+        "Role": CellRule("text", required=True),
+        "Principal": CellRule("text", required=True),
+        # User, Group, ServicePrincipal, Other, or "User (via group '<name>')": not a closed list.
+        "PrincipalType": CellRule("text", required=True),
+        # True or False for a user, "-" for anything else.
+        "OnPremSynced": CellRule("choice", ("True", "False", "-"), required=True),
+    },
 )
 APP_PERMISSIONS = UploadSpec(
     key="app_permissions",
@@ -153,6 +174,17 @@ APP_PERMISSIONS = UploadSpec(
     required_headers=("Application", "AppId", "Owner", "Resource", "Permission", "Enabled"),
     file_hint="<client>_AD_Entra-App-Permissions.csv",
     help_text="Decides the score of EB-11.",
+    cell_rules={
+        "Owner": CellRule(
+            "choice",
+            ("Microsoft", "Tenant", "Third-party", "Tenant or third-party (tenant ID unavailable)"),
+            required=True,
+        ),
+        "Permission": CellRule("text", required=True),
+        # The spec lists True and False. IAM_Audit.ps1 also writes Unknown for an application it
+        # could not look up; such a row is scored as enabled and reported.
+        "Enabled": CellRule("choice", ("True", "False", "Unknown")),
+    },
 )
 NOT_MFA_CAPABLE = UploadSpec(
     key="not_mfa_capable",
@@ -162,6 +194,10 @@ NOT_MFA_CAPABLE = UploadSpec(
     required_headers=("UserPrincipalName", "IsAdmin", "MethodsRegistered"),
     file_hint="<client>_AD_Entra-Not-MFA-Capable.csv",
     help_text="Decides the score of EB-06.",
+    cell_rules={
+        "UserPrincipalName": CellRule("text", required=True),
+        "IsAdmin": CellRule("choice", ("True", "False"), required=True),
+    },
 )
 UPLOADS: Tuple[UploadSpec, ...] = (BASELINE, PRIVILEGED_ROLES, APP_PERMISSIONS, NOT_MFA_CAPABLE)
 
@@ -172,11 +208,16 @@ UPLOADS: Tuple[UploadSpec, ...] = (BASELINE, PRIVILEGED_ROLES, APP_PERMISSIONS, 
 
 _CHECK_ID_RE = re.compile(r"^EB-?0*(\d{1,2})$")
 _CIS_REF_RE = re.compile(r"^\d+(?:\.\d+)*$")
+# The five words, lower-cased with the spaces taken out, and the spellings of two of them
+# without their punctuation. Nothing else is a status: "Compliant?" is not "Compliant".
 _STATUS_WORDS: Dict[str, str] = {
     "compliant": STATUS_COMPLIANT,
+    "not-compliant": STATUS_NOT_COMPLIANT,
     "notcompliant": STATUS_NOT_COMPLIANT,
+    "non-compliant": STATUS_NOT_COMPLIANT,
     "noncompliant": STATUS_NOT_COMPLIANT,
     "unknown": STATUS_UNKNOWN,
+    "n/a": STATUS_NA,
     "na": STATUS_NA,
     "info": STATUS_INFO,
 }
@@ -200,7 +241,7 @@ def _check_id(value: Any) -> str:
 def _status(value: Any) -> str:
     """Return the tool's status word in its written form, or ``Invalid``."""
 
-    return _STATUS_WORDS.get(re.sub(r"[^a-z]", "", str(value or "").lower()), STATUS_INVALID)
+    return _STATUS_WORDS.get(norm(value), STATUS_INVALID)
 
 
 def _cis_ref(value: Any) -> str:
@@ -216,6 +257,52 @@ def _name(value: Any) -> str:
 
 def _is_user(row: Mapping[str, Any]) -> bool:
     return _name(row.get("PrincipalType")).startswith("user")
+
+
+_TRUE_WORDS = {"true", "yes", "y", "1"}
+_FALSE_WORDS = {"false", "no", "n", "0"}
+_OWNER_WORDS = {"microsoft", "tenant", "third-party", "tenantorthird-party(tenantidunavailable)"}
+
+
+def _is_false(value: Any) -> bool:
+    return norm(value) in _FALSE_WORDS
+
+
+def _admin_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row of the MFA file leaves out whether the account is an administrator."""
+
+    return norm(row.get("IsAdmin")) not in _TRUE_WORDS | _FALSE_WORDS
+
+
+def _synced_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row of the roles file leaves out whether the account is synchronized.
+
+    The tool writes True or False for a user and ``-`` for anything else. A
+    blank, another word, or ``-`` on a user's row says nothing.
+    """
+
+    value = norm(row.get("OnPremSynced"))
+    if value in _TRUE_WORDS | _FALSE_WORDS:
+        return False
+    return value != "-" or _is_user(row) or not _name(row.get("PrincipalType"))
+
+
+def _holder_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row of the roles file leaves out the role, who holds it or what kind of holder."""
+
+    return not (_name(row.get("Role")) and _name(row.get("Principal")) and _name(row.get("PrincipalType")))
+
+
+def _app_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row of the permissions file leaves out the owner or whether it is enabled."""
+
+    return (
+        norm(row.get("Owner")) not in _OWNER_WORDS or norm(row.get("Enabled")) not in _TRUE_WORDS | _FALSE_WORDS
+    )
+
+
+def _rows_word(count: int) -> str:
+    return _plural(count, "row", "rows")
 
 
 def _is_global_admin(row: Mapping[str, Any]) -> bool:
@@ -257,6 +344,21 @@ def score_mfa_capable(artifacts: Mapping[str, Any]) -> _Rule:
     if admins:
         return 5, f"{accounts} not registered for MFA, {admins} of them with an administrative role.", [], False
     score = 2 if total <= 10 else 3 if total <= 50 else 4
+    unread = sum(1 for row in rows if _admin_unread(row))
+    if unread:
+        # "None of them an administrator" is not something these rows say.
+        gap = f"{_rows_word(unread)} of the file of accounts not capable of MFA"
+        if score > ENTRA_IDENTITY_FALLBACK_SCORES["mfa_capable"]:
+            explanation = (
+                f"{accounts} not registered for MFA; {gap} do not say whether the account has an "
+                "administrative role."
+            )
+            return score, explanation, [], False
+        return _fallback(
+            "mfa_capable",
+            finding,
+            f"{gap[0].upper()}{gap[1:]} do not say whether the account has an administrative role",
+        )
     return score, f"{accounts} not registered for MFA, none of them with an administrative role.", [], False
 
 
@@ -266,12 +368,22 @@ def score_global_admin_count(artifacts: Mapping[str, Any]) -> _Rule:
     finding = "The number of Global Administrators is outside the recommended range"
     if not upload_present(artifacts, PRIVILEGED_ROLES):
         return _fallback("global_admin_count", finding, "The privileged roles file was not uploaded")
+    rows = upload_rows(artifacts, PRIVILEGED_ROLES)
     admins = {
         _name(row.get("Principal"))
-        for row in upload_rows(artifacts, PRIVILEGED_ROLES)
+        for row in rows
         if _is_global_admin(row) and _is_user(row) and _name(row.get("Principal"))
     }
     count = len(admins)
+    # A row with no role, holder or kind of holder may be one more Global Administrator.
+    unread = sum(1 for row in rows if _holder_unread(row) and (_is_global_admin(row) or not _name(row.get("Role"))))
+    if unread and count <= 8:
+        return _fallback(
+            "global_admin_count",
+            finding,
+            f"{_rows_word(unread)} of the privileged roles file do not give the role, the holder or the "
+            "kind of holder, so the Global Administrators cannot be counted",
+        )
     if 2 <= count <= 4:
         return _fallback(
             "global_admin_count",
@@ -292,8 +404,17 @@ def score_privileged_synced(artifacts: Mapping[str, Any]) -> _Rule:
     finding = "Privileged roles are held by accounts synchronized from on-premises Active Directory"
     if not upload_present(artifacts, PRIVILEGED_ROLES):
         return _fallback("privileged_synced", finding, "The privileged roles file was not uploaded")
-    synced = [row for row in upload_rows(artifacts, PRIVILEGED_ROLES) if is_true(row.get("OnPremSynced"))]
+    rows = upload_rows(artifacts, PRIVILEGED_ROLES)
+    synced = [row for row in rows if is_true(row.get("OnPremSynced"))]
+    unread = sum(1 for row in rows if _synced_unread(row))
     if not synced:
+        if unread:
+            return _fallback(
+                "privileged_synced",
+                finding,
+                f"{_rows_word(unread)} of the privileged roles file do not say whether the account is "
+                "synchronized, and no other row names a synchronized account",
+            )
         return _fallback(
             "privileged_synced", finding, "The privileged roles file lists no synchronized account"
         )
@@ -301,6 +422,13 @@ def score_privileged_synced(artifacts: Mapping[str, Any]) -> _Rule:
     holders = _plural(accounts, "synchronized account holds", "synchronized accounts hold")
     if any(_is_global_admin(row) for row in synced):
         return 6, f"{holders} a privileged role, including Global Administrator.", [], False
+    if unread:
+        # "None is a Global Administrator" is not something the unread rows say.
+        explanation = (
+            f"{holders} a privileged role; {_rows_word(unread)} of the file do not say whether the "
+            "account is synchronized."
+        )
+        return 5, explanation, [], False
     return 5, f"{holders} a privileged role; none is a Global Administrator.", [], False
 
 
@@ -338,7 +466,8 @@ def score_high_priv_apps(artifacts: Mapping[str, Any]) -> _Rule:
             finding,
             "The application permissions file lists no application outside Microsoft's own",
         )
-    enabled = [row for row in rows if norm(row.get("Enabled")) != "false"]
+    # Only a row that says it is disabled is left out: a blank or Unknown is scored as enabled.
+    enabled = [row for row in rows if not _is_false(row.get("Enabled"))]
     if not enabled:
         applications = _plural(_application_count(rows), "application holds", "applications hold")
         return (
@@ -389,8 +518,8 @@ _PASSING_EXPLANATIONS: Dict[str, str] = {
     STATUS_COMPLIANT: "The check is compliant.",
     STATUS_NA: "The check does not apply to this tenant.",
     STATUS_INFO: "The check reports information only.",
-    STATUS_UNKNOWN: "The tool could not read this check, so it scores 1 and is counted as unknown.",
 }
+_UNKNOWN_EXPLANATION = "The tool could not read this check, so it is not scored."
 
 
 def _score_check(
@@ -400,6 +529,9 @@ def _score_check(
 
     if status in (STATUS_INVALID, STATUS_MISSING):
         return None, "", [], False
+    if status == STATUS_UNKNOWN:
+        # Not read is not the same as compliant: nothing is scored from it.
+        return None, _UNKNOWN_EXPLANATION, [], False
     if key == _INFO_ONLY_CHECK:
         return 1, "The state of security defaults is recorded for information and is never scored.", [], False
     if status != STATUS_NOT_COMPLIANT:
@@ -480,6 +612,13 @@ def evaluate_baseline(artifacts: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     missing = [key for key in ENTRA_IDENTITY_CHECK_KEYS if statuses[key] == STATUS_MISSING]
     if missing:
         warnings.append(f"The baseline file has no row for {_id_list(missing)}: not assessed.")
+    unknown = [key for key in ENTRA_IDENTITY_CHECK_KEYS if statuses[key] == STATUS_UNKNOWN]
+    if unknown:
+        verb = "It is" if len(unknown) == 1 else "They are"
+        warnings.append(
+            f"The tool could not read {_id_list(unknown)} and reports Unknown. {verb} not scored and not "
+            "counted as compliant or as not compliant: check by hand before relying on the score."
+        )
     invalid = [key for key in ENTRA_IDENTITY_CHECK_KEYS if statuses[key] == STATUS_INVALID]
     if invalid:
         warnings.append(
@@ -487,21 +626,43 @@ def evaluate_baseline(artifacts: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
             "not assessed."
         )
 
+    # The detail files, whatever the checks say: what they count, and what their rows leave out.
     synced_accounts: Optional[int] = None
     if upload_present(artifacts, PRIVILEGED_ROLES):
+        role_rows = upload_rows(artifacts, PRIVILEGED_ROLES)
         synced_accounts = len(
-            {
-                _name(row.get("Principal"))
-                for row in upload_rows(artifacts, PRIVILEGED_ROLES)
-                if is_true(row.get("OnPremSynced"))
-            }
+            {_name(row.get("Principal")) for row in role_rows if is_true(row.get("OnPremSynced"))}
         )
+        unread = sum(1 for row in role_rows if _synced_unread(row))
+        if unread:
+            warnings.append(
+                f"{_rows_word(unread)} of the privileged roles file do not say whether the account is "
+                "synchronized. They are not counted among the synchronized accounts."
+            )
+            if not synced_accounts and unread >= len(role_rows):
+                # No row says "not synchronized": the count is unknown, not 0.
+                synced_accounts = None
     high_priv_apps: Optional[int] = None
     if upload_present(artifacts, APP_PERMISSIONS):
-        high_priv_apps = _application_count(_outside_microsoft(upload_rows(artifacts, APP_PERMISSIONS)))
+        app_rows = upload_rows(artifacts, APP_PERMISSIONS)
+        high_priv_apps = _application_count(_outside_microsoft(app_rows))
+        unread = sum(1 for row in app_rows if _app_unread(row))
+        if unread:
+            warnings.append(
+                f"{_rows_word(unread)} of the application permissions file do not give the owner or whether "
+                "the application is enabled. They are counted and scored as enabled applications outside "
+                "Microsoft's own."
+            )
     not_mfa_capable: Optional[int] = None
     if upload_present(artifacts, NOT_MFA_CAPABLE):
-        not_mfa_capable = len(upload_rows(artifacts, NOT_MFA_CAPABLE))
+        mfa_rows = upload_rows(artifacts, NOT_MFA_CAPABLE)
+        not_mfa_capable = len(mfa_rows)
+        unread = sum(1 for row in mfa_rows if _admin_unread(row))
+        if unread:
+            warnings.append(
+                f"{_rows_word(unread)} of the file of accounts not capable of MFA do not say whether the "
+                "account has an administrative role."
+            )
 
     return {
         "statuses": statuses,
@@ -512,7 +673,6 @@ def evaluate_baseline(artifacts: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         "warnings": warnings,
         "counts": {
             "baseline_not_compliant": sum(1 for value in statuses.values() if value == STATUS_NOT_COMPLIANT),
-            "baseline_unknown": sum(1 for value in statuses.values() if value == STATUS_UNKNOWN),
             "privileged_synced_accounts": synced_accounts,
             "high_priv_apps": high_priv_apps,
             "not_mfa_capable": not_mfa_capable,
@@ -522,11 +682,15 @@ def evaluate_baseline(artifacts: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
 
 _COUNT_KEYS: Tuple[str, ...] = (
     "baseline_not_compliant",
-    "baseline_unknown",
     "privileged_synced_accounts",
     "high_priv_apps",
     "not_mfa_capable",
 )
+
+
+# Unknown checks are no longer counted. The key is written blank so a count
+# stored by an earlier version does not stay in a project's workbook values.
+_RETIRED_UNKNOWN_COUNT = "baseline_unknown"
 
 
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -535,6 +699,7 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     result = evaluate_baseline(artifacts)
     if result is None:
         values: Dict[str, Any] = {key: None for key in _COUNT_KEYS}
+        values[_RETIRED_UNKNOWN_COUNT] = None
         values["checks"] = None
         values["check_status"] = None
         details = [spec for spec in UPLOADS if spec is not BASELINE and upload_present(artifacts, spec)]
@@ -546,6 +711,7 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
         return values
 
     values = dict(result["counts"])
+    values[_RETIRED_UNKNOWN_COUNT] = None
     # The file's own Check and Detail cells stay out: Detail can name accounts and policies.
     values["checks"] = [
         {
@@ -757,7 +923,6 @@ CARD: Dict[str, Any] = {
             "title": "Counts",
             "items": [
                 {"path": "baseline_not_compliant", "label": "Baseline checks not compliant"},
-                {"path": "baseline_unknown", "label": "Baseline checks the tool could not read"},
                 {
                     "path": "privileged_synced_accounts",
                     "label": "Synchronized accounts holding a privileged role",

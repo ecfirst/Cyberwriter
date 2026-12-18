@@ -71,6 +71,12 @@ def _is_yes(value: Any) -> bool:
     return norm(value) == "yes"
 
 
+def _is_no(value: Any) -> bool:
+    if isinstance(value, bool):
+        return not value
+    return norm(value) == "no"
+
+
 def password_counts(policies: Any) -> Dict[str, Optional[int]]:
     """Count the domains with an administrator password cracked, and with LANMAN hashes.
 
@@ -78,6 +84,10 @@ def password_counts(policies: Any) -> Dict[str, Optional[int]]:
     and ``lanman_list_string``: each policy's ``admin_cracked`` (``confirm``
     and ``count``) and ``lanman_stored``. A count is ``None`` when no domain
     holds an answer for it.
+
+    Only a "No" is a no. An answer that is neither yes nor no, and a "Yes"
+    with no number of passwords beside it, is no answer: the domain is left
+    out of the count and is not counted as clean.
     """
 
     admin: Dict[str, bool] = {}
@@ -94,11 +104,18 @@ def password_counts(policies: Any) -> Dict[str, Optional[int]]:
         else:
             confirm, count = policy.get("admin_cracked_confirm"), raw_admin
         if confirm not in (None, ""):
-            admin[domain] = _is_yes(confirm) and as_int(count) > 0
+            # The later row of a domain is the one in force, an unreadable one included.
+            admin.pop(domain, None)
+            if _is_yes(confirm) and as_int(count) > 0:
+                admin[domain] = True
+            elif _is_no(confirm):
+                admin[domain] = False
 
         stored = policy.get("lanman_stored")
         if stored not in (None, ""):
-            lanman[domain] = _is_yes(stored)
+            lanman.pop(domain, None)
+            if _is_yes(stored) or _is_no(stored):
+                lanman[domain] = _is_yes(stored)
 
     return {
         "admin_cracked_count": sum(1 for cracked in admin.values() if cracked) if admin else None,

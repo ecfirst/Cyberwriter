@@ -815,7 +815,8 @@ class DcLegacyProtocolsScoringTests(SimpleTestCase):
 
     def test_every_row_unknown(self):
         rows = _unread_dc_rows("DC01") + _unread_dc_rows("DC02") + _unread_dc_rows("DC03")
-        self.assertEqual(aap.score_dc_legacy_protocols(rows), 1)
+        # No domain controller could be read: not assessed, never a 1.
+        self.assertIsNone(aap.score_dc_legacy_protocols(rows))
         self.assertEqual(aap.count_dc_legacy_protocols(rows), 0)
         self.assertEqual(aap.unknown_count("dc_legacy_protocols", rows), 3)
 
@@ -881,6 +882,8 @@ class EntraConnectFootprintScoringTests(SimpleTestCase):
 
     def test_unknown_rows_are_counted_apart(self):
         rows = [_footprint_row("SeamlessSSO", "Unknown", "-", "AZUREADSSOACC")]
+        self.assertIsNone(aap.score_entra_connect_footprint(rows))
+        rows.append(_footprint_row("HybridJoinSCP"))
         self.assertEqual(aap.score_entra_connect_footprint(rows), 1)
         self.assertEqual(aap.unknown_count("entra_connect_footprint", rows), 1)
 
@@ -962,7 +965,7 @@ class EsxAdminsGroupScoringTests(SimpleTestCase):
             for name in ("ESX Admins", "ESXi Admins")
         ]
         rows.append(_esx_row(group="Account Operators", exists="Unknown", finding="Unknown"))
-        self.assertEqual(aap.score_esx_admins_group(rows), 1)
+        self.assertIsNone(aap.score_esx_admins_group(rows))
         self.assertEqual(aap.count_esx_admins_group(rows), 0)
         self.assertEqual(aap.unknown_count("esx_admins_group", rows), 3)
 
@@ -1106,6 +1109,7 @@ class VirtBackupInventoryCountsTests(SimpleTestCase):
                 "virt_backup_hypervisors": 2,
                 "virt_backup_low_confidence": 2,
                 "virt_backup_esxi_joined": "No",
+                "virt_backup_unknown": 0,
             },
         )
 
@@ -1126,6 +1130,7 @@ class VirtBackupInventoryCountsTests(SimpleTestCase):
                 "virt_backup_hypervisors": 0,
                 "virt_backup_low_confidence": 0,
                 "virt_backup_esxi_joined": "No",
+                "virt_backup_unknown": 0,
             },
         )
 
@@ -1261,7 +1266,7 @@ class NewMetricDomainScoringTests(SimpleTestCase):
 
     def test_override_can_raise_a_metric_whose_rows_are_unknown(self):
         files = {"esx_admins_group": [_esx_row(exists="Unknown", finding="Unknown")]}
-        self.assertEqual(self._score(files)["metric_scores"]["esx_admins_group"], 1)
+        self.assertIsNone(self._score(files)["metric_scores"]["esx_admins_group"])
         result = self._score(files, {"esx_admins_group_score_override": 5})
         self.assertEqual(result["metric_scores"]["esx_admins_group"], 5)
 
@@ -1366,3 +1371,384 @@ class NewMetricRollupTests(SimpleTestCase):
     def test_existing_callers_need_no_context(self):
         result = score_attack_paths({}, [{"domain": "corp.example.com"}])
         self.assertEqual(len(result["metric_scores"]), 20)
+
+
+# ---------------------------------------------------------------------------
+# Review finding CW-B03: a row that could not be read is neither a finding nor
+# a clean result. Each of the eight later metrics gets the same five cases: a
+# finding, an explicit "no finding", an empty file, a file of nothing but
+# unread rows, and unread rows beside a finding.
+# ---------------------------------------------------------------------------
+
+
+def _blank(row, *columns):
+    """Return ``row`` with ``columns`` emptied, as a short or damaged row is stored."""
+
+    row = dict(row)
+    for column in columns:
+        row[column] = ""
+    return row
+
+
+def _reword(row, **cells):
+    row = dict(row)
+    row.update(cells)
+    return row
+
+
+class UnreadRowsTests(SimpleTestCase):
+    """Per metric: (score function, count function, the five files)."""
+
+    def _check(self, metric, rows, score, count=None, unknown=None, **score_kwargs):
+        scorer = getattr(aap, f"score_{metric}")
+        self.assertEqual(scorer(rows, **score_kwargs), score, metric)
+        if count is not None:
+            self.assertEqual(aap.ATTACK_PATHS_COUNT_FUNCTIONS.get(metric, len)(rows), count, metric)
+        if unknown is not None:
+            self.assertEqual(aap.unknown_count(metric, rows), unknown, metric)
+
+    def test_every_later_metric_has_an_unknown_count(self):
+        self.assertEqual(
+            sorted(aap.ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS), sorted(aap.ATTACK_PATHS_NEW_METRIC_LABELS)
+        )
+        for metric in aap.ATTACK_PATHS_NEW_METRIC_LABELS:
+            self.assertEqual(aap.unknown_count(metric, []), 0)
+            self.assertEqual(aap.unknown_count(metric, None), 0)
+
+    def test_dcsync_rights(self):
+        positive = _dcsync_row()
+        negative = _dcsync_row(capable="No")
+        blank = _blank(_dcsync_row(), "DCSyncCapable")
+        misspelt = _reword(_dcsync_row(), DCSyncCapable="Y")
+        self._check("dcsync_rights", [positive], 6, count=1, unknown=0)
+        self._check("dcsync_rights", [negative], 2, count=0, unknown=0)
+        self._check("dcsync_rights", [], 1, count=0, unknown=0)
+        # A row that does not say whether the principal can DCSync is not "partial rights only".
+        self._check("dcsync_rights", [blank], None, count=0, unknown=1)
+        self._check("dcsync_rights", [blank, misspelt], None, count=0, unknown=2)
+        self._check("dcsync_rights", [blank, positive], 6, count=1, unknown=1)
+        self._check("dcsync_rights", [blank, negative], 2, count=0, unknown=1)
+
+    def test_tier0_acl_exposure(self):
+        positive = _acl_row(f"helpdesk ({_DOMAIN_SID}-1601)", "WriteDacl", target_type="AdminSDHolder")
+        operators = _acl_row("Account Operators (S-1-5-32-548)", "CreateChild", target_type="DCOU")
+        no_right = _blank(positive, "Right")
+        odd_right = _reword(positive, Right="FullControl")
+        no_principal = _blank(operators, "Principal")
+        no_property = _acl_row(f"jsmith ({_DOMAIN_SID}-1105)", "WriteProperty", applies_to="")
+        self._check("tier0_acl_exposure", [positive], 6, count=1, unknown=0)
+        self._check("tier0_acl_exposure", [operators], 2, count=1, unknown=0)
+        self._check("tier0_acl_exposure", [], 1, count=0, unknown=0)
+        # Every row is a finding, so an unread one is still counted and never scores 1.
+        for row in (no_right, odd_right, no_principal, no_property):
+            self._check("tier0_acl_exposure", [row], 4, count=1, unknown=1)
+        self._check("tier0_acl_exposure", [no_right, positive], 6, count=2, unknown=1)
+        owner = _acl_row(f"creator ({_DOMAIN_SID}-2000)", "Owner", target_type="")
+        self.assertEqual(aap.unknown_count("tier0_acl_exposure", [owner]), 1)
+
+    def test_domain_settings(self):
+        positive = _setting_row("MachineAccountQuota", "10", "Yes")
+        negative = _setting_row("MachineAccountQuota", "0", "No")
+        unknown = _setting_row("KrbtgtPasswordAgeDays", "-", "Unknown")
+        blank = _setting_row("KrbtgtPasswordAgeDays", "400", "")
+        misspelt = _setting_row("KrbtgtPasswordAgeDays", "400", "Yess")
+        self._check("domain_settings", [positive], 4, count=1, unknown=0)
+        self._check("domain_settings", [negative], 1, count=0, unknown=0)
+        self._check("domain_settings", [], 1, count=0, unknown=0)
+        self._check("domain_settings", [unknown, blank, misspelt], None, count=0, unknown=3)
+        self._check("domain_settings", [unknown, blank, positive], 4, count=1, unknown=2)
+        self._check("domain_settings", [blank, negative], 1, count=0, unknown=1)
+
+    def test_domain_settings_finding_without_its_age_is_counted_and_reported(self):
+        no_age = _setting_row("KrbtgtPasswordAgeDays", "N/A", "Yes")
+        self._check("domain_settings", [no_age], 3, count=1, unknown=1)
+        unnamed = _setting_row("", "5", "Yes")
+        self._check("domain_settings", [unnamed], 3, count=1, unknown=1)
+        # The quota needs no number: the finding itself is the score.
+        self._check("domain_settings", [_setting_row("MachineAccountQuota", "", "Yes")], 4, count=1, unknown=0)
+
+    def test_trusts(self):
+        positive = _trust_row("SID filtering disabled", "Outbound")
+        negative = _trust_row("-")
+        blank = _trust_row("")
+        self._check("trusts", [positive], 5, count=1, unknown=0)
+        self._check("trusts", [negative], 1, count=0, unknown=0)
+        self._check("trusts", [_trust_row("Info: no selective authentication")], 1, count=0, unknown=0)
+        self._check("trusts", [], 1, count=0, unknown=0)
+        self._check("trusts", [blank, blank], None, count=0, unknown=2)
+        self._check("trusts", [blank, positive], 5, count=1, unknown=1)
+        self._check("trusts", [blank, negative], 1, count=0, unknown=1)
+
+    def test_trust_finding_without_a_direction_takes_the_lower_tier_and_is_reported(self):
+        for direction in ("", "Disabled", "Sideways"):
+            rows = [_trust_row("SID filtering disabled", direction)]
+            self._check("trusts", rows, 3, count=1, unknown=1)
+        # RC4 and TGT delegation do not depend on the direction.
+        self._check("trusts", [_trust_row("RC4 only", "")], 3, count=1, unknown=0)
+        self._check("trusts", [_trust_row("Certificate trust broken")], 3, count=1, unknown=1)
+
+    def test_dc_legacy_protocols(self):
+        positive = _dc_rows("DC01", {"PrintSpooler": "Yes"})
+        negative = _dc_rows("DC02")
+        unread = _unread_dc_rows("DC03")
+        blank = [_blank(row, "Finding") for row in _dc_rows("DC04")]
+        misspelt = [_reword(row, Finding="Nope") for row in _dc_rows("DC05")]
+        self._check("dc_legacy_protocols", positive, 4, count=1, unknown=0)
+        self._check("dc_legacy_protocols", negative, 1, count=0, unknown=0)
+        self._check("dc_legacy_protocols", [], 1, count=0, unknown=0)
+        self._check("dc_legacy_protocols", unread, None, count=0, unknown=1)
+        # A blank or misspelt Finding is not a "No", whatever the read method says.
+        self._check("dc_legacy_protocols", blank + misspelt, None, count=0, unknown=2)
+        self._check("dc_legacy_protocols", unread + blank + positive, 4, count=1, unknown=2)
+        self._check("dc_legacy_protocols", unread + negative, 1, count=0, unknown=1)
+
+    def test_dc_legacy_protocols_needs_a_scored_setting_that_was_read(self):
+        # mDNS is never scored: a controller that answered for nothing else was not read.
+        rows = _dc_rows("DC01", {setting: "Unknown" for setting in _DC_SETTINGS if setting != "mDNS"})
+        self.assertEqual([row["Finding"] for row in rows if row["Setting"] == "mDNS"], ["Info"])
+        self._check("dc_legacy_protocols", rows, None, count=0, unknown=1)
+
+    def test_entra_connect_footprint(self):
+        positive = _footprint_row("SeamlessSSO", "Yes", "900", "AZUREADSSOACC")
+        negative = _footprint_row("SeamlessSSO", "No", "12", "AZUREADSSOACC")
+        blank = _footprint_row("SeamlessSSO", "", "900", "AZUREADSSOACC")
+        misspelt = _footprint_row("SeamlessSSO", "True", "900", "AZUREADSSOACC")
+        no_type = _footprint_row("", "Info")
+        self._check("entra_connect_footprint", [positive], 4, count=1, unknown=0)
+        self._check("entra_connect_footprint", [negative], 1, count=0, unknown=0)
+        self._check("entra_connect_footprint", [], 1, count=0, unknown=0)
+        self._check("entra_connect_footprint", [blank, misspelt, no_type], None, count=0, unknown=3)
+        self._check("entra_connect_footprint", [blank, positive], 4, count=1, unknown=1)
+        self._check("entra_connect_footprint", [blank, negative], 1, count=0, unknown=1)
+        # A flagged key with no readable age is a finding on the lower tier, and is reported.
+        no_age = _footprint_row("SeamlessSSO", "Yes", "N/A", "AZUREADSSOACC")
+        self._check("entra_connect_footprint", [no_age], 3, count=1, unknown=1)
+
+    def test_esx_admins_group(self):
+        positive = _esx_member_rows(1) + [_account_operators_row()]
+        negative = _esx_member_rows(1, finding="No") + [_account_operators_row()]
+        blank = [_blank(row, "Finding") for row in _esx_member_rows(2)]
+        misspelt = [_reword(row, Finding="Maybe") for row in _esx_member_rows(1)]
+        self._check("esx_admins_group", positive, 5, count=1, unknown=0)
+        self._check("esx_admins_group", negative, 1, count=0, unknown=0)
+        self._check("esx_admins_group", [], 1, count=0, unknown=0)
+        self._check("esx_admins_group", blank + misspelt, None, count=0, unknown=3)
+        self._check("esx_admins_group", blank + positive, 5, count=1, unknown=2)
+        self._check("esx_admins_group", blank + negative, 1, count=0, unknown=2)
+
+    def test_esx_admins_group_account_operators_row_is_not_evidence_for_a_one(self):
+        rows = [_blank(row, "Finding") for row in _esx_missing_rows("Info")] + [_account_operators_row()]
+        self._check("esx_admins_group", rows, None, count=0, unknown=3)
+
+    def test_esx_admins_group_flagged_row_that_does_not_say_whether_the_group_exists(self):
+        rows = [_esx_row(exists="", finding="Yes"), _account_operators_row()]
+        # Counted as the missing group, the lower of the two tiers, and reported.
+        self._check("esx_admins_group", rows, 4, count=1, unknown=1)
+        rows = _esx_missing_rows("Yes") + [_account_operators_row(member="")]
+        self._check("esx_admins_group", rows, 4, count=1, unknown=1)
+
+    def test_backup_account_risks(self):
+        positive = _backup_row("ServiceAccountMatch", "DomainAdmin")
+        negative = _backup_row("ServiceAccountMatch")
+        disabled = _backup_row("ServiceAccountMatch", "DomainAdmin", enabled="False")
+        unread = _backup_row("BackupOperators", "", enabled="Unknown")
+        blank = _backup_row("BackupOperators", "", enabled="")
+        self._check("backup_account_risks", [positive], 5, count=1, unknown=0)
+        self._check("backup_account_risks", [negative], 1, count=0, unknown=0)
+        self._check("backup_account_risks", [disabled], 1, count=0, unknown=0)
+        self._check("backup_account_risks", [], 1, count=0, unknown=0)
+        self._check("backup_account_risks", [unread, blank], None, count=0, unknown=2)
+        self._check("backup_account_risks", [unread, positive], 5, count=1, unknown=1)
+        self._check("backup_account_risks", [unread, negative], 1, count=0, unknown=1)
+
+    def test_backup_account_with_a_flag_or_source_the_table_does_not_know_is_reported(self):
+        odd_flag = _backup_row("ServiceAccountMatch", "DomainAdmin; Tier0Owner")
+        self._check("backup_account_risks", [odd_flag], 5, count=1, unknown=1)
+        only_odd = _backup_row("ServiceAccountMatch", "Tier0Owner")
+        self._check("backup_account_risks", [only_odd], None, count=0, unknown=1)
+        no_source = _backup_row("", "DomainAdmin")
+        self._check("backup_account_risks", [no_source], None, count=0, unknown=1)
+        # An account that could not be read still scores on the flags it does carry.
+        self._check(
+            "backup_account_risks", [_backup_row("BackupOperators", "BackupOperator", "Unknown")], 4, unknown=1
+        )
+
+    def test_inventory_counts_do_not_read_an_unread_row_as_nothing(self):
+        unread = [_inventory_row(object_type=""), _inventory_row(confidence="Certain")]
+        counts = aap.virt_backup_inventory_counts(unread)
+        self.assertEqual(
+            counts,
+            {
+                "virt_backup_computers": None,
+                "virt_backup_hypervisors": None,
+                "virt_backup_low_confidence": None,
+                "virt_backup_esxi_joined": None,
+                "virt_backup_unknown": 2,
+            },
+        )
+        mixed = aap.virt_backup_inventory_counts(unread + [_inventory_row()])
+        self.assertEqual(mixed["virt_backup_computers"], 1)
+        self.assertEqual(mixed["virt_backup_unknown"], 2)
+        self.assertEqual(mixed["virt_backup_esxi_joined"], "No")
+        esxi = aap.virt_backup_inventory_counts([_inventory_row(object_type="", os_name="VMware ESXi")])
+        self.assertIsNone(esxi["virt_backup_esxi_joined"])
+        self.assertEqual(
+            aap.virt_backup_inventory_counts([_inventory_row(os_name="VMware ESXi")])["virt_backup_esxi_joined"],
+            "Yes",
+        )
+
+
+class UnreadRowsDomainTests(SimpleTestCase):
+    """The same rule through the per-domain scorer, the roll-up and the derived values."""
+
+    domain = "corp.example.com"
+
+    def _score(self, files, domain_entry=None):
+        entry = {"domain": self.domain}
+        entry.update(domain_entry or {})
+        return score_attack_paths_domain({self.domain: files}, entry, None)
+
+    def test_file_of_unread_rows_is_not_assessed_and_left_out_of_the_aggregate(self):
+        files = {
+            "domain_settings": [_setting_row("MachineAccountQuota", "-", "Unknown")],
+            "dc_legacy_protocols": _unread_dc_rows("DC01"),
+            "trusts": [_trust_row("RC4 only")],
+        }
+        result = self._score(files)
+        self.assertIsNone(result["metric_scores"]["domain_settings"])
+        self.assertIsNone(result["metric_scores"]["dc_legacy_protocols"])
+        self.assertEqual(result["metric_scores"]["trusts"], 3)
+        self.assertEqual(result["aggregate"], 3.0)
+
+    def test_override_scores_a_metric_that_is_not_assessed(self):
+        files = {"domain_settings": [_setting_row("MachineAccountQuota", "", "")]}
+        self.assertIsNone(self._score(files)["metric_scores"]["domain_settings"])
+        result = self._score(files, {"domain_settings_score_override": 1})
+        self.assertEqual(result["metric_scores"]["domain_settings"], 1)
+
+    def test_rollup_takes_the_domain_that_was_read(self):
+        artifacts = {
+            "corp.example.com": {"dcsync_rights": [_blank(_dcsync_row(), "DCSyncCapable")]},
+            "child.example.com": {"dcsync_rights": [_dcsync_row(capable="No")]},
+        }
+        domains = [{"domain": "corp.example.com"}, {"domain": "child.example.com"}]
+        result = score_attack_paths(artifacts, domains, [])
+        self.assertIsNone(result["domains"]["corp.example.com"]["metric_scores"]["dcsync_rights"])
+        self.assertEqual(result["metric_scores"]["dcsync_rights"], 2)
+        only = score_attack_paths(artifacts, domains[:1], [])
+        self.assertIsNone(only["metric_scores"]["dcsync_rights"])
+
+    def test_twelve_older_metrics_are_scored_as_before(self):
+        files = {
+            "kerberoastable": [{"Privileged": ""}, {"Privileged": "maybe"}],
+            "ldap_bind_test": [{"AnonymousBind": "", "UnsignedBind": ""}],
+            "laps_coverage": [{"LegacyLAPS": "", "WindowsLAPS": ""}],
+        }
+        result = self._score(files)
+        self.assertEqual(result["metric_scores"]["kerberoastable"], 2)
+        self.assertEqual(result["metric_scores"]["ldap_bind_test"], 1)
+        self.assertEqual(result["metric_scores"]["laps_coverage"], 5)
+        self.assertEqual(aap.unknown_count("ldap_bind_test", files["ldap_bind_test"]), 0)
+
+    def test_derived_values_hold_an_unknown_count_for_every_later_metric(self):
+        values = aap.derived_domain_values(
+            {
+                "dcsync_rights": [_blank(_dcsync_row(), "DCSyncCapable"), _dcsync_row()],
+                "trusts": [],
+                "virt_backup_inventory": [_inventory_row(confidence="")],
+            }
+        )
+        self.assertEqual(values["dcsync_rights_unknown"], 1)
+        self.assertEqual(values["trusts_unknown"], 0)
+        self.assertIsNone(values["tier0_acl_exposure_unknown"])
+        self.assertEqual(values["virt_backup_unknown"], 1)
+        self.assertIsNone(values["virt_backup_computers"])
+        for metric in aap.ATTACK_PATHS_NEW_METRIC_LABELS:
+            self.assertIn(f"{metric}_unknown", aap.ATTACK_PATHS_DERIVED_DOMAIN_KEYS)
+        self.assertIn("virt_backup_unknown", aap.ATTACK_PATHS_DERIVED_DOMAIN_KEYS)
+        self.assertIsNone(aap.derived_domain_values(None)["virt_backup_unknown"])
+
+
+def _valid_rows_by_file():
+    """One row per file that every exported cell rule accepts."""
+
+    return {
+        "dcsync_rights": _dcsync_row(),
+        "tier0_acl_exposure": _acl_row(f"helpdesk ({_DOMAIN_SID}-1601)", "WriteDacl"),
+        "domain_settings": _setting_row("MachineAccountQuota", "10", "Yes"),
+        "trusts": _trust_row("RC4 only"),
+        "dc_legacy_protocols": _dc_rows("DC01")[0],
+        "entra_connect_footprint": _footprint_row("SyncAccount"),
+        "esx_admins_group": _esx_row(),
+        "backup_account_risks": _backup_row("BackupOperators", "BackupOperator"),
+        "virt_backup_inventory": _inventory_row(),
+    }
+
+
+class NewFileCellRuleTests(SimpleTestCase):
+    """``ATTACK_PATHS_NEW_CELL_RULES``: what the upload handler is to refuse."""
+
+    def _spec(self, key):
+        from ghostwriter.rolodex.scoring.types import UploadSpec
+
+        return UploadSpec(
+            key=key,
+            label=key,
+            artifact_key=key,
+            required_headers=tuple(aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP[key].values()),
+            cell_rules=aap.ATTACK_PATHS_NEW_CELL_RULES.get(key, {}),
+            free_text_headers=aap.ATTACK_PATHS_NEW_FREE_TEXT_HEADERS.get(key, ()),
+        )
+
+    def _read(self, key, row):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        from ghostwriter.rolodex import option_uploads
+
+        spec = self._spec(key)
+        lines = ["\t".join(spec.required_headers), "\t".join(row[header] for header in spec.required_headers)]
+        upload = SimpleUploadedFile(f"{key}.csv", ("\r\n".join(lines) + "\r\n").encode("utf-16"))
+        return option_uploads.read_upload(upload, spec)["rows"]
+
+    def test_rules_name_columns_of_their_file_and_cover_the_nine_files(self):
+        self.assertEqual(sorted(aap.ATTACK_PATHS_NEW_CELL_RULES), sorted(aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP))
+        for key, rules in aap.ATTACK_PATHS_NEW_CELL_RULES.items():
+            columns = set(aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP[key].values())
+            self.assertTrue(rules, key)
+            self.assertLessEqual(set(rules), columns, key)
+            self.assertLessEqual(set(aap.ATTACK_PATHS_NEW_FREE_TEXT_HEADERS.get(key, ())), columns, key)
+            for column, rule in rules.items():
+                self.assertIn(rule.kind, ("choice", "text"), (key, column))
+                self.assertEqual(bool(rule.choices), rule.kind == "choice", (key, column))
+
+    def test_finding_columns_list_the_four_words_of_the_specs(self):
+        for key in ("domain_settings", "dc_legacy_protocols", "entra_connect_footprint", "esx_admins_group"):
+            rule = aap.ATTACK_PATHS_NEW_CELL_RULES[key]["Finding"]
+            self.assertEqual(rule.choices, ("Yes", "No", "Info", "Unknown"))
+            self.assertTrue(rule.required)
+        self.assertEqual(
+            aap.ATTACK_PATHS_NEW_CELL_RULES["backup_account_risks"]["Enabled"].choices,
+            ("True", "False", "Unknown"),
+        )
+        self.assertEqual(
+            aap.ATTACK_PATHS_NEW_CELL_RULES["esx_admins_group"]["Exists"].choices, ("Yes", "No", "Unknown")
+        )
+
+    def test_a_valid_row_of_each_file_is_accepted(self):
+        for key, row in _valid_rows_by_file().items():
+            self.assertEqual(self._read(key, row), [row], key)
+
+    def test_a_word_outside_the_list_or_a_blank_is_refused_for_every_rule(self):
+        from ghostwriter.rolodex import option_uploads
+
+        for key, row in _valid_rows_by_file().items():
+            for column, rule in aap.ATTACK_PATHS_NEW_CELL_RULES[key].items():
+                cases = [""] if rule.required else []
+                if rule.kind == "choice":
+                    cases.append("Perhaps")
+                self.assertTrue(cases, (key, column))
+                for value in cases:
+                    with self.assertRaises(option_uploads.UploadError, msg=(key, column, value)) as raised:
+                        self._read(key, _reword(row, **{column: value}))
+                    self.assertIn(column, str(raised.exception))
+                    self.assertNotIn("Perhaps", str(raised.exception))

@@ -21,15 +21,19 @@ rubric's own philosophy that an attacker only needs the single easiest path.
 Twenty metrics are scored: the twelve of the rubric, six from the IAM_Audit
 ACL / identity checks and two from the virtualization and backup checks. The
 later eight read inventory files, so each has its own count rule
-(``ATTACK_PATHS_COUNT_FUNCTIONS``) and some have an "unknown" count
-(``unknown_count``). ``ATTACK_PATHS_CONTEXT_KEYS`` names the files that are
-stored for context and never scored.
+(``ATTACK_PATHS_COUNT_FUNCTIONS``) and an "unknown" count (``unknown_count``)
+of the rows that could not be read in full. One of the later eight whose
+file holds rows but no row that could be read is not assessed (``None``): it
+never scores 1 on rows that say nothing. ``ATTACK_PATHS_CONTEXT_KEYS`` names
+the files that are stored for context and never scored.
 """
 
 from __future__ import annotations
 
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+
+from ghostwriter.rolodex.scoring.types import CellRule
 
 _ESC_PATTERN = re.compile(r"ESC\s*(\d+)", re.IGNORECASE)
 
@@ -312,9 +316,20 @@ def score_adcs_ca_config(rows: Sequence[Mapping[str, Any]]) -> int:
 # has its own ``count_<metric>`` beside its scorer, the way ``laps_coverage``
 # does, and ``unknown_count`` gives the ``{metric}_unknown`` figure.
 #
-# Values the scripts write are compared trimmed and ignoring case. A value
-# outside the documented set never escalates: it lands on the lowest tier
-# the metric defines for a finding.
+# Values the scripts write are compared trimmed and ignoring case. Three
+# rules hold for every one of these metrics:
+#
+# * A row whose deciding cell is blank, or holds a word the spec does not
+#   list, is read the way an ``Unknown`` row is: it is not a finding and it is
+#   not a clean result. It is counted in ``{metric}_unknown``.
+# * A row that is a finding but leaves out what sets its tier (an age that is
+#   not a number, a trust with no direction) counts as a finding on the lowest
+#   tier the metric defines for it, never higher, and is counted in
+#   ``{metric}_unknown`` as well, so the gap is shown.
+# * A score of 1 needs a row that says so. A file that holds rows, none of
+#   them a finding and none of them a readable "no finding", is not assessed:
+#   the scorer returns ``None``. An empty file still scores 1, as the specs'
+#   tables say ("no rows").
 # ---------------------------------------------------------------------------
 
 
@@ -331,6 +346,12 @@ def _lower(row: Any, field: str) -> str:
 
 def _yes(row: Any, field: str) -> bool:
     return _lower(row, field) == "yes"
+
+
+_YES_NO = {"yes", "no"}
+# ``Finding`` in the inventory files: what was read, and of that what is not a finding.
+_FINDING_ANSWERS = {"yes", "no", "info"}
+_FINDING_CLEAR = {"no", "info"}
 
 
 def _split_tokens(value: str) -> List[str]:
@@ -417,7 +438,13 @@ def count_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> int:
     return len(_dcsync_capable_rows(rows)[0])
 
 
-def score_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> int:
+def unknown_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the rows that do not say whether the principal can DCSync (``DCSyncCapable`` not Yes or No)."""
+
+    return sum(1 for row in rows or [] if _lower(row, "DCSyncCapable") not in _YES_NO)
+
+
+def score_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
     if not rows:
         return 1
 
@@ -427,6 +454,9 @@ def score_dcsync_rights(rows: Sequence[Mapping[str, Any]]) -> int:
     # Two or more sync accounts usually means accounts left by earlier installs.
     if len(sync_accounts) >= 2:
         return 3
+    if unknown_dcsync_rights(rows) >= len(rows):
+        # No row says whether its principal can DCSync: 2 and 6 cannot be told apart.
+        return None
     return 2
 
 
@@ -508,6 +538,32 @@ def classify_tier0_right(right: Any, applies_to: Any = "", target_type: Any = ""
     return "indirect"
 
 
+_TIER0_RIGHTS = _TIER0_ALWAYS_DIRECT_RIGHTS | {"writeproperty", "self", "extendedright", "createchild", "owner"}
+# The rights whose class depends on what they apply to.
+_TIER0_RIGHTS_READ_WITH_APPLIES_TO = {"writeproperty", "self", "extendedright"}
+
+
+def _tier0_row_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row leaves out what its class is read from.
+
+    Such a row is still a finding (every row of the file is) and is scored
+    on the lowest class its principal can have.
+    """
+
+    right = _lower(row, "Right")
+    if not _cell(row, "Principal") or right not in _TIER0_RIGHTS:
+        return True
+    if right in _TIER0_RIGHTS_READ_WITH_APPLIES_TO and not _cell(row, "AppliesTo"):
+        return True
+    return right == "owner" and not _cell(row, "TargetType")
+
+
+def unknown_tier0_acl_exposure(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the rows with no principal, or a right the rule table cannot place."""
+
+    return sum(1 for row in rows or [] if _tier0_row_unread(row))
+
+
 def score_tier0_acl_exposure(rows: Sequence[Mapping[str, Any]]) -> int:
     """Score every row by who holds the right and what it allows, then take the worst."""
 
@@ -528,8 +584,20 @@ def _finding_yes_rows(rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, An
     return [row for row in rows or [] if _yes(row, "Finding")]
 
 
+def _finding_unread(row: Any) -> bool:
+    """Say whether ``Finding`` is ``Unknown``, blank or a word the specs do not list."""
+
+    return _lower(row, "Finding") not in _FINDING_ANSWERS
+
+
+def _finding_clear(row: Any) -> bool:
+    """Say whether a row was read and is not a finding (``No`` or ``Info``)."""
+
+    return _lower(row, "Finding") in _FINDING_CLEAR
+
+
 def _finding_unknown_rows(rows: Sequence[Mapping[str, Any]]) -> int:
-    return sum(1 for row in rows or [] if _lower(row, "Finding") == "unknown")
+    return sum(1 for row in rows or [] if _finding_unread(row))
 
 
 def count_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
@@ -538,9 +606,43 @@ def count_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
     return len(_finding_yes_rows(rows))
 
 
-def score_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
+# The settings whose finding has a score, and of those the ones scored on an age in days.
+_DOMAIN_SETTINGS_SCORED = {
+    "machineaccountquota",
+    "krbtgtpasswordagedays",
+    "rodckrbtgtpasswordagedays",
+    "administratorpasswordagedays",
+}
+_DOMAIN_SETTINGS_SCORED_ON_AGE = {"krbtgtpasswordagedays", "administratorpasswordagedays"}
+
+
+def _domain_setting_unread(row: Mapping[str, Any]) -> bool:
+    if _finding_unread(row):
+        return True
+    if not _yes(row, "Finding"):
+        return False
+    setting = _lower(row, "Setting")
+    if setting not in _DOMAIN_SETTINGS_SCORED:
+        return True
+    return setting in _DOMAIN_SETTINGS_SCORED_ON_AGE and _number(_cell(row, "Value")) is None
+
+
+def unknown_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the settings that could not be read.
+
+    That is a row whose ``Finding`` is not Yes, No or Info, and a flagged
+    row that does not give what its tier is read from (the setting's name,
+    or the age in days).
+    """
+
+    return sum(1 for row in rows or [] if _domain_setting_unread(row))
+
+
+def score_domain_settings(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
     yes_rows = _finding_yes_rows(rows)
     if not yes_rows:
+        if rows and not any(_finding_clear(row) for row in rows):
+            return None
         return 1
 
     # Domains whose built-in Administrator account is enabled.
@@ -578,7 +680,10 @@ def score_domain_settings(rows: Sequence[Mapping[str, Any]]) -> int:
 
 _TRUST_DIRECTION_TOKENS = {"sid filtering disabled", "forest trust treated as external"}
 _TRUST_TGT_DELEGATION_TOKEN = "tgt delegation enabled across the trust"
+_TRUST_RC4_TOKEN = "rc4 only"
 _TRUST_EXPOSED_DIRECTIONS = {"outbound", "bidirectional"}
+_TRUST_DIRECTIONS = _TRUST_EXPOSED_DIRECTIONS | {"inbound"}
+_TRUST_FINDING_TOKENS = _TRUST_DIRECTION_TOKENS | {_TRUST_TGT_DELEGATION_TOKEN, _TRUST_RC4_TOKEN}
 
 
 def _trust_finding_tokens(row: Mapping[str, Any]) -> List[str]:
@@ -614,13 +719,43 @@ def count_trusts(rows: Sequence[Mapping[str, Any]]) -> int:
     return sum(1 for row in rows or [] if _trust_finding_tokens(row))
 
 
-def score_trusts(rows: Sequence[Mapping[str, Any]]) -> int:
+def _trust_row_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a trust row leaves out its findings, or what a finding's tier is read from.
+
+    The script writes ``-`` for a trust with no finding, so a blank
+    ``Findings`` cell says nothing. A finding that depends on the direction
+    of the trust needs one of the three directions; a finding the table does
+    not name is scored on the lowest tier.
+    """
+
+    if not _cell(row, "Findings"):
+        return True
+    tokens = _trust_finding_tokens(row)
+    if any(token not in _TRUST_FINDING_TOKENS for token in tokens):
+        return True
+    return (
+        any(token in _TRUST_DIRECTION_TOKENS for token in tokens)
+        and _lower(row, "Direction") not in _TRUST_DIRECTIONS
+    )
+
+
+def unknown_trusts(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the trusts that could not be read in full."""
+
+    return sum(1 for row in rows or [] if _trust_row_unread(row))
+
+
+def score_trusts(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
     row_scores = [_trust_row_score(row) for row in rows or []]
     if not row_scores:
         return 1
     if sum(1 for score in row_scores if score >= 5) >= 2:
         return 6
-    return max(row_scores)
+    best = max(row_scores)
+    if best == 1 and not any(_cell(row, "Findings") for row in rows):
+        # Every row has a blank Findings cell: no trust was read as free of findings.
+        return None
+    return best
 
 
 # -- dc_legacy_protocols ----------------------------------------------------
@@ -633,6 +768,12 @@ _DC_LEGACY_SOME_ALL_SCORES: Dict[str, tuple] = {
 }
 _DC_LEGACY_FIXED_SCORES: Dict[str, int] = {"nolmhash": 5, "printspooler": 4}
 _DC_LEGACY_NEVER_SCORED = {"mdns"}
+_DC_LEGACY_SETTINGS = (
+    {"lmcompatibilitylevel"}
+    | set(_DC_LEGACY_SOME_ALL_SCORES)
+    | set(_DC_LEGACY_FIXED_SCORES)
+    | _DC_LEGACY_NEVER_SCORED
+)
 _LM_WEAK_LEVELS = {0, 1, 2}
 
 
@@ -650,21 +791,42 @@ def count_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> int:
     return len(_dc_legacy_finding_rows(rows))
 
 
+def _dc_legacy_row_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row gives no answer for its setting on its domain controller."""
+
+    if _lower(row, "ReadMethod") == "failed" or _finding_unread(row):
+        return True
+    # A flagged setting the table does not name is scored on the lowest tier.
+    return _yes(row, "Finding") and _lower(row, "Setting") not in _DC_LEGACY_SETTINGS
+
+
 def unknown_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> int:
-    """Count the domain controllers that could not be read (``ReadMethod = Failed``)."""
+    """Count the domain controllers with a setting that could not be read.
 
-    return len({_lower(row, "DC") for row in rows or [] if _lower(row, "ReadMethod") == "failed"})
+    That is a controller the script could not reach (``ReadMethod = Failed``)
+    and one with a row whose ``Finding`` is not Yes, No or Info.
+    """
+
+    return len({_lower(row, "DC") for row in rows or [] if _dc_legacy_row_unread(row)})
 
 
-def score_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> int:
+def score_dc_legacy_protocols(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
     findings = _dc_legacy_finding_rows(rows)
     if not findings:
-        return 1
+        # mDNS is never scored, so a row for it is no evidence for the metric.
+        answered = [
+            row
+            for row in rows or []
+            if _finding_clear(row)
+            and _lower(row, "ReadMethod") != "failed"
+            and _lower(row, "Setting") not in _DC_LEGACY_NEVER_SCORED
+        ]
+        return None if rows and not answered else 1
 
     # Per setting, the DCs that gave a readable answer: "all DCs" means these.
     readable: Dict[str, set] = {}
     for row in rows:
-        if _lower(row, "Finding") == "unknown" or _lower(row, "ReadMethod") == "failed":
+        if _finding_unread(row) or _lower(row, "ReadMethod") == "failed":
             continue
         readable.setdefault(_lower(row, "Setting"), set()).add(_lower(row, "DC"))
 
@@ -698,11 +860,36 @@ def count_entra_connect_footprint(rows: Sequence[Mapping[str, Any]]) -> int:
     return len(_finding_yes_rows(rows))
 
 
-def score_entra_connect_footprint(rows: Sequence[Mapping[str, Any]]) -> int:
+_FOOTPRINT_TYPES = {"syncaccount", "seamlesssso", "hybridjoinscp"}
+
+
+def _footprint_row_unread(row: Mapping[str, Any]) -> bool:
+    if _finding_unread(row) or _lower(row, "Type") not in _FOOTPRINT_TYPES:
+        return True
+    # A flagged Seamless SSO key is scored on its age.
+    return (
+        _yes(row, "Finding")
+        and _lower(row, "Type") == "seamlesssso"
+        and _number(_cell(row, "DaysSincePwdSet")) is None
+    )
+
+
+def unknown_entra_connect_footprint(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the rows that could not be read in full: the finding, the type, or a flagged key's age."""
+
+    return sum(1 for row in rows or [] if _footprint_row_unread(row))
+
+
+def score_entra_connect_footprint(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
     yes_rows = _finding_yes_rows(rows)
     if not yes_rows:
         sync_accounts = sum(1 for row in rows or [] if _lower(row, "Type") == "syncaccount")
-        return 2 if sync_accounts >= 2 else 1
+        if sync_accounts >= 2:
+            return 2
+        answered = [
+            row for row in rows or [] if _finding_clear(row) and _lower(row, "Type") in _FOOTPRINT_TYPES
+        ]
+        return None if rows and not answered else 1
 
     for row in yes_rows:
         if _lower(row, "Type") != "seamlesssso":
@@ -746,6 +933,27 @@ def _account_operators_has_members(rows: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
+def _esx_row_unread(row: Mapping[str, Any]) -> bool:
+    if _finding_unread(row):
+        return True
+    if _lower(row, "Group") == _ESX_ACCOUNT_OPERATORS:
+        # The row's members decide the tier of a missing group; a blank says nothing.
+        return not _cell(row, "Member")
+    # A flagged row is a member when the group exists and a missing group when it does not.
+    return _yes(row, "Finding") and _lower(row, "Exists") not in _YES_NO
+
+
+def unknown_esx_admins_group(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the rows that could not be read in full.
+
+    That is a row whose ``Finding`` is not Yes, No or Info, a flagged row
+    that does not say whether the group exists (it is counted as a missing
+    group, the lower tier), and an Account Operators row with no members cell.
+    """
+
+    return sum(1 for row in rows or [] if _esx_row_unread(row))
+
+
 def count_esx_admins_group(rows: Sequence[Mapping[str, Any]]) -> int:
     """Count the non-administrator members, plus one when the group is missing and that is a finding.
 
@@ -759,7 +967,7 @@ def count_esx_admins_group(rows: Sequence[Mapping[str, Any]]) -> int:
 
 def score_esx_admins_group(
     rows: Sequence[Mapping[str, Any]], vsphere_default_admin_group: bool = False
-) -> int:
+) -> Optional[int]:
     """Score the AD half of the ESX Admins question.
 
     ``vsphere_default_admin_group`` is the project's vSphere review saying a
@@ -775,7 +983,11 @@ def score_esx_admins_group(
     if missing_rows:
         # Account Operators members can create the missing group by default.
         return 5 if _account_operators_has_members(rows) else 4
-    return 1
+    # The Account Operators row is context: a 1 needs a row about one of the groups.
+    answered = [
+        row for row in rows or [] if _finding_clear(row) and _lower(row, "Group") != _ESX_ACCOUNT_OPERATORS
+    ]
+    return None if rows and not answered else 1
 
 
 # -- backup_account_risks ---------------------------------------------------
@@ -822,46 +1034,106 @@ def count_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> int:
     return sum(1 for row in _backup_scored_rows(rows) if _backup_row_score(row) >= 3)
 
 
+_BACKUP_SOURCES = {"backupoperators", "serviceaccountmatch"}
+_BACKUP_FLAGS = _ROASTABLE_FLAGS | {
+    "domainadmin",
+    "admincount",
+    "pwdneverexpires",
+    "oldpassword",
+    "unconstraineddelegation",
+    "backupoperator",
+}
+
+
+def _backup_row_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether an account's row could not be read in full.
+
+    ``Enabled`` must be True or False (the script writes ``Unknown`` for an
+    account it could not read), ``Source`` must name where the account came
+    from, and every flag must be one the rule table knows. A row with no
+    flags at all is a readable row: it is not a finding.
+    """
+
+    if _lower(row, "Enabled") not in {"true", "false"}:
+        return True
+    sources = _split_tokens(_cell(row, "Source"))
+    if not sources or any(source not in _BACKUP_SOURCES for source in sources):
+        return True
+    return any(flag not in _BACKUP_FLAGS for flag in _split_tokens(_cell(row, "Flags")))
+
+
 def unknown_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> int:
-    """Count the accounts that could not be read (``Enabled = Unknown``)."""
+    """Count the accounts that could not be read in full (``Enabled = Unknown`` among them)."""
 
-    return sum(1 for row in rows or [] if _lower(row, "Enabled") == "unknown")
+    return sum(1 for row in rows or [] if _backup_row_unread(row))
 
 
-def score_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> int:
-    return max([_backup_row_score(row) for row in _backup_scored_rows(rows)], default=1)
+def score_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    best = max([_backup_row_score(row) for row in _backup_scored_rows(rows)], default=1)
+    if best == 1 and rows and all(_backup_row_unread(row) for row in rows):
+        # Every account is one that could not be read: no row says "no flags".
+        return None
+    return best
 
 
 # -- virt_backup_inventory (context, never scored) --------------------------
 
 _ESXI_OS_PATTERN = re.compile(r"ESX|VMkernel", re.IGNORECASE)
+_INVENTORY_OBJECT_TYPES = {"computer", "user"}
+_INVENTORY_CONFIDENCES = {"high", "medium", "low"}
+
+
+def _inventory_row_unread(row: Mapping[str, Any]) -> bool:
+    """Say whether a row leaves out what it is counted by: the object type or the confidence."""
+
+    return (
+        _lower(row, "ObjectType") not in _INVENTORY_OBJECT_TYPES
+        or _lower(row, "Confidence") not in _INVENTORY_CONFIDENCES
+    )
 
 
 def virt_backup_inventory_counts(rows: Optional[Sequence[Mapping[str, Any]]]) -> Dict[str, Any]:
     """Return the counts kept on the domain entry for the virtualization and backup inventory.
 
     Low-confidence rows come from a name or description match alone, so they
-    are counted apart and never among the computers.
+    are counted apart and never among the computers. A row with no object
+    type or confidence the spec lists is counted in ``virt_backup_unknown``
+    and nowhere else; when no row could be read the counts are ``None``.
     """
 
-    computers = [row for row in rows or [] if _lower(row, "ObjectType") == "computer"]
+    rows = [row for row in rows or [] if isinstance(row, Mapping)]
+    computers = [row for row in rows if _lower(row, "ObjectType") == "computer"]
     confident = [row for row in computers if _lower(row, "Confidence") in {"high", "medium"}]
+    unread = [row for row in rows if _inventory_row_unread(row)]
+    # With rows and none of them readable there is nothing to count: not 0, not "No".
+    nothing_read = bool(rows) and len(unread) == len(rows)
+    esxi_joined: Optional[str] = "No"
+    if any(_ESXI_OS_PATTERN.search(_cell(row, "OperatingSystem")) for row in computers):
+        esxi_joined = "Yes"
+    elif any(
+        _lower(row, "ObjectType") not in _INVENTORY_OBJECT_TYPES
+        and _ESXI_OS_PATTERN.search(_cell(row, "OperatingSystem"))
+        for row in rows
+    ):
+        # An ESXi row that does not say it is a computer: neither answer is supported.
+        esxi_joined = None
+    elif nothing_read:
+        esxi_joined = None
     return {
-        "virt_backup_computers": len(confident),
-        "virt_backup_hypervisors": sum(1 for row in confident if _lower(row, "Role") == "hypervisor"),
-        "virt_backup_low_confidence": sum(
-            1 for row in rows or [] if _lower(row, "Confidence") == "low"
+        "virt_backup_computers": None if nothing_read else len(confident),
+        "virt_backup_hypervisors": (
+            None if nothing_read else sum(1 for row in confident if _lower(row, "Role") == "hypervisor")
         ),
-        "virt_backup_esxi_joined": (
-            "Yes"
-            if any(_ESXI_OS_PATTERN.search(_cell(row, "OperatingSystem")) for row in computers)
-            else "No"
+        "virt_backup_low_confidence": (
+            None if nothing_read else sum(1 for row in rows if _lower(row, "Confidence") == "low")
         ),
+        "virt_backup_esxi_joined": esxi_joined,
+        "virt_backup_unknown": len(unread),
     }
 
 
 # Metrics that don't need any cross-referenced context beyond their own rows.
-_SIMPLE_SCORE_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]] = {
+_SIMPLE_SCORE_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], Optional[int]]] = {
     "kerberoastable": score_kerberoastable,
     "asrep_roastable": score_asrep_roastable,
     "unconstrained_delegation": score_unconstrained_delegation,
@@ -929,22 +1201,29 @@ ATTACK_PATHS_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], 
     "backup_account_risks": count_backup_account_risks,
 }
 
-# The metrics whose file can hold rows the script could not read; each gets a
-# ``{metric}_unknown`` count beside its count.
+# The metrics whose file can hold rows that could not be read in full (the
+# script's own ``Unknown``, a blank, a word the spec does not list); each gets
+# a ``{metric}_unknown`` count beside its count. For ``dc_legacy_protocols``
+# the count is of domain controllers, as its spec says; for the rest, of rows.
 ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]] = {
-    "domain_settings": _finding_unknown_rows,
+    "dcsync_rights": unknown_dcsync_rights,
+    "tier0_acl_exposure": unknown_tier0_acl_exposure,
+    "domain_settings": unknown_domain_settings,
+    "trusts": unknown_trusts,
     "dc_legacy_protocols": unknown_dc_legacy_protocols,
-    "entra_connect_footprint": _finding_unknown_rows,
-    "esx_admins_group": _finding_unknown_rows,
+    "entra_connect_footprint": unknown_entra_connect_footprint,
+    "esx_admins_group": unknown_esx_admins_group,
     "backup_account_risks": unknown_backup_account_risks,
 }
 
 
 def unknown_count(metric: str, rows: Optional[Sequence[Mapping[str, Any]]]) -> int:
-    """Return the ``{metric}_unknown`` count: what the script could not read.
+    """Return the ``{metric}_unknown`` count: what could not be read in full.
 
-    Unknown rows never score and are never counted as findings. A metric
-    whose file has no "Unknown" value gives 0.
+    A row that does not say whether it is a finding never scores and is never
+    counted as one. A finding that leaves out what sets its tier is scored on
+    the lowest tier and counted here too. One of the twelve rubric metrics
+    gives 0: every row of those files is a finding.
     """
 
     count_fn = ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS.get(metric)
@@ -1061,7 +1340,9 @@ def score_attack_paths_domain(
     default admin group), at the top level or under ``facts``.
 
     A metric in ``ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE`` whose file was not
-    uploaded scores ``None`` and is left out of the aggregate.
+    uploaded scores ``None`` and is left out of the aggregate. So does one of
+    the eight later metrics whose file holds rows but none that could be
+    read: it is not assessed, and an override is how the assessor scores it.
     """
 
     domain_key = _domain_key(domain_entry)
@@ -1266,6 +1547,134 @@ ATTACK_PATHS_NEW_CSV_HEADER_MAP: Dict[str, Dict[str, str]] = {
         "passwordlastset": "PasswordLastSet",
         "lastlogondate": "LastLogonDate",
     },
+}
+
+# What a cell of each file may hold, for the upload handler to enforce the way
+# ``option_uploads.read_upload`` enforces ``UploadSpec.cell_rules``: a file
+# with a cell that breaks its column's rule is refused whole. Only the columns
+# that decide a score, a count or a CAP entry are listed, each with the words
+# its spec documents. A column whose values the spec leaves open has no
+# choice rule; the scorers above read an unexpected value there as unknown.
+#
+# Left out on purpose: ``Direction`` of the trusts file (the spec lists three
+# words, but the script writes what ``Get-ADTrust`` reports, which can also be
+# ``Disabled``) and ``ReadMethod`` of the DC legacy protocols file (only
+# ``Failed`` matters, and a row that could not be read has ``Finding =
+# Unknown`` as well).
+_YES_NO_RULE = CellRule("choice", ("Yes", "No"), required=True)
+_FINDING_RULE = CellRule("choice", ("Yes", "No", "Info", "Unknown"), required=True)
+_REQUIRED_TEXT = CellRule("text", required=True)
+
+ATTACK_PATHS_NEW_CELL_RULES: Dict[str, Dict[str, CellRule]] = {
+    "dcsync_rights": {
+        "Principal": _REQUIRED_TEXT,
+        "DCSyncCapable": _YES_NO_RULE,
+    },
+    "tier0_acl_exposure": {
+        "TargetType": CellRule(
+            "choice",
+            (
+                "DomainRoot",
+                "AdminSDHolder",
+                "DCOU",
+                "krbtgt",
+                "Administrator",
+                "PrivilegedGroup",
+                "PrivilegedUser",
+                "Tier0GPO",
+            ),
+            required=True,
+        ),
+        "Principal": _REQUIRED_TEXT,
+        "Right": CellRule(
+            "choice",
+            (
+                "GenericAll",
+                "GenericWrite",
+                "WriteDacl",
+                "WriteOwner",
+                "WriteProperty",
+                "Self",
+                "ExtendedRight",
+                "CreateChild",
+                "Owner",
+            ),
+            required=True,
+        ),
+        # ``-`` when the right applies to nothing in particular.
+        "AppliesTo": _REQUIRED_TEXT,
+    },
+    "domain_settings": {
+        "Setting": CellRule(
+            "choice",
+            (
+                "MachineAccountQuota",
+                "KrbtgtPasswordAgeDays",
+                "RODCKrbtgtPasswordAgeDays",
+                "AdministratorEnabled",
+                "AdministratorPasswordAgeDays",
+            ),
+            required=True,
+        ),
+        "Finding": _FINDING_RULE,
+    },
+    "trusts": {
+        "TrustPartner": _REQUIRED_TEXT,
+        # ``-`` for a trust with no finding.
+        "Findings": _REQUIRED_TEXT,
+    },
+    "dc_legacy_protocols": {
+        "DC": _REQUIRED_TEXT,
+        "Setting": CellRule(
+            "choice",
+            (
+                "LmCompatibilityLevel",
+                "NoLMHash",
+                "LLMNR",
+                "mDNS",
+                "NetBIOS-NS",
+                "LdapChannelBinding",
+                "PrintSpooler",
+            ),
+            required=True,
+        ),
+        "Finding": _FINDING_RULE,
+    },
+    "entra_connect_footprint": {
+        "Type": CellRule("choice", ("SyncAccount", "SeamlessSSO", "HybridJoinSCP"), required=True),
+        "Finding": _FINDING_RULE,
+    },
+    "esx_admins_group": {
+        "Group": CellRule(
+            "choice", ("ESX Admins", "ESXi Admins", "ESX Admin", "Account Operators"), required=True
+        ),
+        "Exists": CellRule("choice", ("Yes", "No", "Unknown"), required=True),
+        # ``-`` when there is none; ``(no members)`` on the Account Operators row.
+        "Member": _REQUIRED_TEXT,
+        "Finding": _FINDING_RULE,
+    },
+    "backup_account_risks": {
+        "Account": _REQUIRED_TEXT,
+        # ``BackupOperators``, ``ServiceAccountMatch`` or both: read token by token above.
+        "Source": _REQUIRED_TEXT,
+        "Enabled": CellRule("choice", ("True", "False", "Unknown"), required=True),
+    },
+    "virt_backup_inventory": {
+        "ObjectType": CellRule("choice", ("Computer", "User"), required=True),
+        "Role": CellRule("choice", ("Hypervisor", "VirtMgmt", "Backup", "Unknown"), required=True),
+        "Confidence": CellRule("choice", ("High", "Medium", "Low"), required=True),
+    },
+}
+
+# The columns of each file that hold prose. The handler may cut an over-long
+# cell there; anywhere else an over-long cell means the file is not what it
+# should be.
+ATTACK_PATHS_NEW_FREE_TEXT_HEADERS: Dict[str, tuple] = {
+    "dcsync_rights": ("Note",),
+    "domain_settings": ("Detail",),
+    "dc_legacy_protocols": ("Detail",),
+    "entra_connect_footprint": ("Detail",),
+    "esx_admins_group": ("Detail",),
 }
 
 # The files whose ``Domain`` column is a distinguished name and must go
@@ -1490,10 +1899,12 @@ def derived_domain_values(domain_artifacts: Optional[Mapping[str, Any]]) -> Dict
     """Return the values kept on a domain entry that come only from its uploaded files.
 
     The page does not post these, so they are worked out again on every
-    rebuild: the rows each new file could not read (``{metric}_unknown``),
-    the counts of the virtualization and backup inventory, and how many rows
-    the Entra Connect file holds (any row means the domain is synced to
-    Entra ID). A value is ``None`` while its file has not been uploaded.
+    rebuild: what each new file left unread (``{metric}_unknown``), the
+    counts of the virtualization and backup inventory, and how many rows the
+    Entra Connect file holds (any row means the domain is synced to
+    Entra ID). A value is ``None`` while its file has not been uploaded, and
+    an inventory count is ``None`` when the file holds no row that could be
+    read.
     """
 
     artifacts = domain_artifacts if isinstance(domain_artifacts, Mapping) else {}
@@ -1512,6 +1923,7 @@ def derived_domain_values(domain_artifacts: Optional[Mapping[str, Any]]) -> Dict
                 "virt_backup_hypervisors": None,
                 "virt_backup_low_confidence": None,
                 "virt_backup_esxi_joined": None,
+                "virt_backup_unknown": None,
             }
         )
 

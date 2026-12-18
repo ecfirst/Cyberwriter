@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import norm
 from ghostwriter.rolodex.scoring.context import option_flag
-from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
+from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
 
 OPTION_ID = "internal.nexpose"
 WORKBOOK_KEY = "internal_nexpose"
@@ -38,6 +38,9 @@ _ACCESS_KEYS = {
     "failed": "access_failed",
     "notassessed": "access_not_assessed",
 }
+# Rows of the access report whose status is none of the four. They are counted here and
+# in none of the four counts.
+ACCESS_UNREAD_KEY = "access_unread"
 
 # Typed on the card while validation by hand is in scope (5.8). No tool writes them yet.
 VALIDATED_COUNT_KEYS = ("validated_tested", "validated_exploitable")
@@ -57,6 +60,10 @@ SAMPLE_SELECTION = UploadSpec(
     file_hint="<site>_Sample-Selection.csv",
     scope="site",
     help_text="From nexpose_sampler.py. Needed when the internal scan covers a sample of hosts.",
+    cell_rules={
+        "IP": CellRule("text", required=True),
+        "Bucket": CellRule("choice", ("Required", "Risk-flagged", "Random"), required=True),
+    },
 )
 SAMPLE_SUMMARY = UploadSpec(
     key="sample_summary",
@@ -78,6 +85,13 @@ SAMPLE_EXCLUSIONS = UploadSpec(
     file_hint="<site>_Sample-Exclusions.csv",
     scope="site",
     help_text="Only written when hosts were excluded from the draw.",
+    # The sampler refuses an exclusion with no reason or with a type it does not know.
+    cell_rules={
+        "Host": CellRule("text", required=True),
+        "Reason": CellRule("text", required=True),
+        "Type": CellRule("choice", ("ClientExclusion", "ScopeExclusion", "AuthFailure", "Unreachable")),
+    },
+    free_text_headers=("Reason",),
 )
 ACCESS_REPORT = UploadSpec(
     key="access_report",
@@ -88,6 +102,10 @@ ACCESS_REPORT = UploadSpec(
     file_hint="<site>_Access-Report.csv",
     scope="site",
     help_text="From nexpose_accessreport.py, run after the credentialed scan.",
+    cell_rules={
+        "IP": CellRule("text", required=True),
+        "AccessStatus": CellRule("choice", ("Full", "Limited", "Failed", "Not Assessed"), required=True),
+    },
 )
 
 # The labelled lines of the summary, lower-cased. The sampler writes the first of each.
@@ -245,10 +263,22 @@ def _site_entry(site: str, selection: Any, summary: Any, exclusions: Any) -> Dic
     if isinstance(selection, list):
         rows = [row for row in selection if isinstance(row, Mapping)]
         entry["hosts_selected"] = len(rows)
-        for bucket in BUCKETS:
-            entry[bucket] = sum(1 for row in rows if bucket_of(row.get("Bucket")) == bucket)
+        # With rows and none of them naming a bucket, the three counts are unknown, not 0.
+        if not rows or unread_buckets(rows) < len(rows):
+            for bucket in BUCKETS:
+                entry[bucket] = sum(1 for row in rows if bucket_of(row.get("Bucket")) == bucket)
     entry.update(parse_sample_summary(summary))
     return entry
+
+
+def unread_buckets(rows: Any) -> int:
+    """Count the selected hosts whose row names none of the three buckets."""
+
+    return sum(
+        1
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, Mapping) and bucket_of(row.get("Bucket")) is None
+    )
 
 
 def build_sample(area: Mapping[str, Any], artifacts: Any) -> Dict[str, Any]:
@@ -287,15 +317,24 @@ def build_sample(area: Mapping[str, Any], artifacts: Any) -> Dict[str, Any]:
 
 
 def access_counts(artifacts: Any) -> Dict[str, Optional[int]]:
-    """Return the four access counts. Each is ``None`` when no access report is uploaded."""
+    """Return the four access counts, and the rows that carry none of the four statuses.
 
+    Each is ``None`` when no access report is uploaded. When the report holds
+    rows and none has a status, the four counts are ``None`` as well: there
+    is nothing to say "0 hosts failed" on.
+    """
+
+    keys = (*_ACCESS_KEYS.values(), ACCESS_UNREAD_KEY)
     if not upload_present(artifacts, ACCESS_REPORT):
-        return {key: None for key in _ACCESS_KEYS.values()}
-    counts: Dict[str, Optional[int]] = {key: 0 for key in _ACCESS_KEYS.values()}
-    for row in upload_rows(artifacts, ACCESS_REPORT):
-        key = _ACCESS_KEYS.get(norm(row.get("AccessStatus")))
-        if key:
-            counts[key] = (counts[key] or 0) + 1
+        return {key: None for key in keys}
+    rows = upload_rows(artifacts, ACCESS_REPORT)
+    counts: Dict[str, Optional[int]] = {key: 0 for key in keys}
+    for row in rows:
+        key = _ACCESS_KEYS.get(norm(row.get("AccessStatus")), ACCESS_UNREAD_KEY)
+        counts[key] = (counts[key] or 0) + 1
+    if rows and counts[ACCESS_UNREAD_KEY] == len(rows):
+        for key in _ACCESS_KEYS.values():
+            counts[key] = None
     return counts
 
 
@@ -319,6 +358,20 @@ def access_warning(counts: Mapping[str, Optional[int]]) -> Optional[str]:
     )
 
 
+def access_unread_warning(counts: Mapping[str, Optional[int]]) -> Optional[str]:
+    """Return a warning when rows of the access report carry none of the four statuses."""
+
+    unread = counts.get(ACCESS_UNREAD_KEY) or 0
+    if not unread:
+        return None
+    return (
+        f"{unread} {'row' if unread == 1 else 'rows'} of the credentialed access report "
+        f"{'carries' if unread == 1 else 'carry'} no status the report uses (Full, Limited, Failed, "
+        "Not Assessed). They are in none of the counts, so the share of hosts with full access may be "
+        "lower than shown."
+    )
+
+
 def _sample_warnings(sample: Mapping[str, Any], context: Mapping[str, Any]) -> List[str]:
     warnings: List[str] = []
     sites = sample.get("sites") or []
@@ -336,6 +389,22 @@ def _sample_warnings(sample: Mapping[str, Any], context: Mapping[str, Any]) -> L
             "The sample totals are left empty until every site has one."
         )
     return warnings
+
+
+def _bucket_warnings(artifacts: Any) -> List[str]:
+    """Name the sites whose selection file has hosts in none of the three buckets."""
+
+    unread = {
+        site: unread_buckets(rows) for site, rows in sorted(_scoped(artifacts, SAMPLE_SELECTION).items())
+    }
+    unread = {site: count for site, count in unread.items() if count}
+    if not unread:
+        return []
+    listed = ", ".join(f"{site} ({count})" for site, count in unread.items())
+    return [
+        "Selected hosts whose row names no bucket (Required, Risk-flagged or Random): " + listed + ". "
+        "They are counted as selected and in none of the three buckets."
+    ]
 
 
 def typed_validation(area: Any) -> Dict[str, Any]:
@@ -358,10 +427,10 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
 
     sample = build_sample(area, artifacts)
     counts = access_counts(artifacts)
-    warnings = _sample_warnings(sample, context)
-    warning = access_warning(counts)
-    if warning:
-        warnings.append(warning)
+    warnings = _sample_warnings(sample, context) + _bucket_warnings(artifacts)
+    for warning in (access_warning(counts), access_unread_warning(counts)):
+        if warning:
+            warnings.append(warning)
     values: Dict[str, Any] = {"sample": sample, "warnings": warnings}
     values.update(counts)
     values.update(typed_validation(area))
@@ -471,6 +540,7 @@ CARD: Dict[str, Any] = {
                 {"path": "access_limited", "label": "Limited"},
                 {"path": "access_failed", "label": "Failed"},
                 {"path": "access_not_assessed", "label": "Not assessed"},
+                {"path": ACCESS_UNREAD_KEY, "label": "Rows with no status (not counted)"},
             ],
         },
         {

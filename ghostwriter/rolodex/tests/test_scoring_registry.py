@@ -21,7 +21,7 @@ from ghostwriter.rolodex import option_cards, option_uploads
 from ghostwriter.rolodex.models import Project
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex.scoring.common import finalize
-from ghostwriter.rolodex.scoring.overrides import coerce_override, read_override_payload
+from ghostwriter.rolodex.scoring.overrides import OverrideError, coerce_override, read_override_payload
 from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
 from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_ca_remediation import answers_for
@@ -247,7 +247,9 @@ class OverrideTests(SimpleTestCase):
         )
         self.assertEqual(again["a_score_override_by"], "analyst")
         self.assertEqual(again["a_score_override_at"], first["a_score_override_at"])
+        self.assertNotIn("score_override_history", again, "an unchanged override adds nothing to the history")
         cleared = read_override_payload(("a",), {"a_score_override": None}, first, user)
+        history = cleared.pop("score_override_history")
         self.assertEqual(
             cleared,
             {
@@ -257,6 +259,10 @@ class OverrideTests(SimpleTestCase):
                 "a_score_override_at": None,
             },
         )
+        self.assertEqual([(entry["action"], entry["from"], entry["to"]) for entry in history], [
+            ("set", None, 4),
+            ("reset", 4, None),
+        ])
 
 
 class OptionCardTests(TestCase):
@@ -291,10 +297,15 @@ class OptionCardTests(TestCase):
             "instances": [{"engine": "PostgreSQL", "passed": 40, "junk": 1}, {"engine": "", "passed": None}, "x"],
             "open_shares_score_override": 3,
             "open_shares_score_override_note": "confirmed",
-            "extra_score_override": 9,
+            "extra_score_override": None,
         }
         with registered(standin()):
             values = option_cards.normalize_option_area_payload(project, "standin", payload, {}, None)
+            # A score outside 1 to 6 is refused, not read as "no override".
+            with self.assertRaises(OverrideError):
+                option_cards.normalize_option_area_payload(
+                    project, "standin", {"extra_score_override": 9, "extra_score_override_note": "x"}, {}, None
+                )
         self.assertEqual(
             values["block"], {"count": 12, "note": "two", "outcome": None, "when": None, "signed": True}
         )
@@ -424,12 +435,17 @@ class OptionUploadViewTests(TestCase):
             self.assertEqual(self.grade("internal", "snmp")["score"], 3.0)
 
             self.post_json(
-                {"scores": {"internal": {"shares": 2.0, "snmp": 3.0}}, "score_overrides": {"internal": ["shares"]}}
+                {
+                    "scores": {"internal": {"shares": 2.0, "snmp": 3.0}},
+                    "score_overrides": {"internal": ["shares"]},
+                    "score_override_notes": {"internal": {"shares": "Shares hold public leaflets only"}},
+                }
             )
             grade = self.grade()
             self.assertEqual((grade["score"], grade["score_source"]), (2.0, "override"))
             self.assertEqual(grade["computed_score"], 5.0)
             self.assertEqual(grade["score_override_by"], self.user.username)
+            self.assertEqual(grade["score_override_note"], "Shares hold public leaflets only")
 
             self.upload("Host,Share,Note\nfs1,Data,open\nfs2,Apps,open\n")
             grade = self.grade()
@@ -441,6 +457,7 @@ class OptionUploadViewTests(TestCase):
             grade = self.grade()
             self.assertEqual((grade["score"], grade["score_source"]), (5.0, "computed"))
             self.assertNotIn("score_override_by", grade)
+            self.assertNotIn("score_override_note", grade)
 
     def test_metric_override_is_saved_from_the_card_with_who_and_why(self):
         with registered(standin()):

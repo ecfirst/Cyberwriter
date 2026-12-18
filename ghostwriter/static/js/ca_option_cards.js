@@ -281,6 +281,19 @@
     return wrapper;
   }
 
+  // A token is posted back unseen: it carries what the card showed when it
+  // was drawn (the value at ``value_path``), so the server can tell a save
+  // made from a page that is out of date.
+  function tokenInput(field, area) {
+    var input = el('input');
+    input.type = 'hidden';
+    var seen = getPath(area, field.value_path);
+    input.value = seen === undefined || seen === null ? '' : String(seen);
+    input.setAttribute('data-oc-type', 'text');
+    input.setAttribute('data-oc-path', field.path);
+    return input;
+  }
+
   function fieldGroup(field, value) {
     var group = el('div', 'form-group mb-2');
     var input = buildInput(field, value);
@@ -303,6 +316,10 @@
   function renderFields(section, card, ctx) {
     var wrapper = sectionShell(section);
     (section.fields || []).forEach(function (field) {
+      if (field.type === 'token') {
+        wrapper.appendChild(tokenInput(field, ctx.area));
+        return;
+      }
       wrapper.appendChild(fieldGroup(field, getPath(ctx.area, field.path)));
     });
     return wrapper;
@@ -430,8 +447,23 @@
     var summary = 'Computed score: ' + display(grade.computed_score);
     if (grade.score_source === 'override') {
       summary += ' \u00b7 option score set by the assessor to ' + display(grade.score);
+      if (grade.score_override_by) { summary += ' (' + grade.score_override_by + ')'; }
     }
     wrapper.appendChild(el('p', 'mb-2', summary));
+    if (grade.score_source === 'override') {
+      wrapper.appendChild(el(
+        'p',
+        'small mb-2 ' + (grade.score_override_note ? 'text-muted' : 'text-danger'),
+        grade.score_override_note
+          ? 'Reason: ' + grade.score_override_note
+          : 'No reason is recorded for the option score override. Give one in the Scoring dialog.'
+      ));
+    }
+    wrapper.appendChild(el(
+      'p',
+      'small text-muted mb-2',
+      'An override needs a reason. A change without one is not saved.'
+    ));
     var holder = el('div', 'table-responsive');
     var table = el('table', 'table table-sm mb-0');
     var head = el('tr');
@@ -457,6 +489,11 @@
       if (by || at) {
         why.appendChild(el('div', 'text-muted', 'Override' + (by ? ' by ' + by : '') + (at ? ' on ' + String(at).slice(0, 10) : '')));
       }
+      var storedOverride = getPath(ctx.area, key + '_score_override');
+      var storedNote = getPath(ctx.area, key + '_score_override_note');
+      if (storedOverride !== undefined && storedOverride !== null && !storedNote) {
+        why.appendChild(el('div', 'text-danger', 'No reason is recorded for this override.'));
+      }
       row.appendChild(why);
       var overrideCell = el('td');
       var override = buildInput(
@@ -472,6 +509,11 @@
       var note = buildInput({type: 'text'}, getPath(ctx.area, key + '_score_override_note'));
       note.setAttribute('data-oc-path', key + '_score_override_note');
       note.setAttribute('aria-label', 'Reason for the override of ' + key);
+      note.maxLength = 2000;
+      // The reason is required as soon as there is an override to explain.
+      var syncRequired = function () { note.required = (override.value || '') !== ''; };
+      override.addEventListener('change', syncRequired);
+      syncRequired();
       noteCell.appendChild(note);
       row.appendChild(noteCell);
       body.appendChild(row);

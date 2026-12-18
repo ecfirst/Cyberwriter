@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 # Django Imports
 from django.core.files.storage import default_storage
+from django.db import transaction
 from django.utils import timezone
 
 # 3rd Party Libraries
@@ -22,6 +23,10 @@ from ghostwriter.rolodex.models import Project, ProjectDataFile
 
 # Using __name__ resolves to ghostwriter.rolodex.tasks
 logger = logging.getLogger(__name__)
+
+# A background rebuild may wait longer than a web request for the project's
+# data lock: nobody is waiting on its answer.
+TASK_DATA_LOCK_WAIT_SECONDS = 300
 
 channel_layer = get_channel_layer()
 
@@ -159,21 +164,16 @@ def process_project_data_upload(
         return {"status": "error", "reason": "data_file_missing"}
 
     try:
-        # project was fetched when this task started, which for a large
-        # scan can be a while before we get here (queue backlog, then the
-        # parse itself) -- refresh first so rebuild_data_artifacts()'s
-        # closing save() (models.py, self.save(update_fields=["data_artifacts",
-        # "data_responses", "cap", "workbook_data"])) doesn't clobber a
-        # concurrent edit made through the web UI while this task was
-        # queued/running with a stale in-memory copy of those four fields.
-        # This narrows the race window to the duration of the rebuild call
-        # itself -- the same exposure any other synchronous save already
-        # has -- rather than eliminating it outright (a save landing in the
-        # middle of the rebuild call can still be lost; closing that
-        # completely would need row-level locking around the whole
-        # read-modify-write).
-        project.refresh_from_db()
-        project.rebuild_data_artifacts(changed_file_ids={data_file.pk})
+        # The project was fetched when this task started, which for a large
+        # scan can be a while before we get here. The rebuild reads the
+        # project's stored data, works on it and saves it back whole, so it
+        # runs under the project's data lock (Project.lock_for_data_update):
+        # the lock reloads the project as stored now, and a change made
+        # through the web UI either lands before the rebuild starts or waits
+        # for it to finish. Neither undoes the other.
+        with transaction.atomic():
+            project.lock_for_data_update(wait_seconds=TASK_DATA_LOCK_WAIT_SECONDS)
+            project.rebuild_data_artifacts(changed_file_ids={data_file.pk})
         project.refresh_from_db(fields=["workbook_data", "data_artifacts"])
     except Exception:
         logger.exception(
@@ -196,18 +196,27 @@ def process_project_data_upload(
     finally:
         # Clear the "Processing..." marker regardless of outcome, so a
         # failure doesn't leave the upload card stuck.
-        artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
-        processing = artifacts.get("processing_uploads")
-        if isinstance(processing, dict) and upload_field in processing:
-            artifacts = dict(artifacts)
-            processing = dict(processing)
-            processing.pop(upload_field, None)
-            if processing:
-                artifacts["processing_uploads"] = processing
-            else:
-                artifacts.pop("processing_uploads", None)
-            project.data_artifacts = artifacts
-            project.save(update_fields=["data_artifacts"])
+        try:
+            with transaction.atomic():
+                project.lock_for_data_update(wait_seconds=TASK_DATA_LOCK_WAIT_SECONDS)
+                artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
+                processing = artifacts.get("processing_uploads")
+                if isinstance(processing, dict) and upload_field in processing:
+                    artifacts = dict(artifacts)
+                    processing = dict(processing)
+                    processing.pop(upload_field, None)
+                    if processing:
+                        artifacts["processing_uploads"] = processing
+                    else:
+                        artifacts.pop("processing_uploads", None)
+                    project.data_artifacts = artifacts
+                    project.save(update_fields=["data_artifacts"])
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Could not clear the processing marker for project ID=%s, upload_field=%s",
+                project_id,
+                upload_field,
+            )
 
     metrics_key = metadata.get("metrics_key")
     artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}

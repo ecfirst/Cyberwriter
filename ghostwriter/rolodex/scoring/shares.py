@@ -8,17 +8,31 @@ A path inside a share can hold a person's name, so nothing built here holds
 one: the counts, explanations, warnings and CAP texts carry numbers, and at
 most a host and a share name. The paths stay in the uploaded rows and reach a
 document only through :mod:`ghostwriter.rolodex.share_paths`.
+
+A share is counted three ways: the regular user was shown to have the access
+(positive), was shown not to have it (tested and refused), or the row does
+not say (blank, not tested, an error, a DFS referral). Only the first two are
+answers. A metric scores 1 only when every share it depends on was answered;
+with a positive it is scored from the positives and the coverage notes say
+how many shares could not be judged; otherwise it is not assessed.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import as_int, finalize, norm
 from ghostwriter.rolodex.scoring.context import option_flag
-from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore, UploadSpec
-from ghostwriter.rolodex.share_paths import EXPORT_NOTICE
+from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, OptionScore, UploadSpec
+from ghostwriter.rolodex.share_paths import (
+    EXPORT_NOTICE,
+    SHARE_COLUMN_WORDS,
+    SHARE_RULE_IDS,
+    display_host,
+    display_share,
+)
 
 OPTION_ID = "internal.shares"
 CONTENT_SAMPLING_FLAG = "content_sampling"
@@ -26,6 +40,18 @@ CONTENT_SAMPLING_FLAG = "content_sampling"
 # ---------------------------------------------------------------------------
 # Uploads
 # ---------------------------------------------------------------------------
+
+# What each column may hold: the words ``cifs_verify.py`` writes (section 4 of
+# the scoring spec), whole numbers for the counts, and a value in every cell
+# the tool always fills. A file with any other cell is refused when it is read.
+
+
+def _word(column: str, required: bool = False) -> CellRule:
+    return CellRule(kind="choice", choices=SHARE_COLUMN_WORDS[column], required=required)
+
+
+_NAME = CellRule(kind="text", required=True)
+_COUNT = CellRule(kind="count")
 
 SHARES_UPLOAD = UploadSpec(
     key="shares",
@@ -36,6 +62,21 @@ SHARES_UPLOAD = UploadSpec(
     file_hint="cifs-discovery_shares.csv",
     required=True,
     help_text="One row per share: what a regular domain user can read and write.",
+    cell_rules={
+        "Host": _NAME,
+        "Share": _NAME,
+        "ShareClass": _word("ShareClass", required=True),
+        "Type": _word("Type", required=True),
+        "Tested": _word("Tested", required=True),
+        # Blank on a share that was not tested.
+        "RegularRead": _word("RegularRead"),
+        "RegularWrite": _word("RegularWrite", required=True),
+        "EnumeratedAs": _word("EnumeratedAs"),
+        "RegularEntries": _COUNT,
+        "AdminEntries": _COUNT,
+        "Expected": _word("Expected"),
+    },
+    free_text_headers=("Remark", "Notes"),
 )
 # The ``Snippet`` column is not named, so it is dropped when the file is read
 # and never stored.
@@ -49,6 +90,17 @@ FINDINGS_UPLOAD = UploadSpec(
     comprehensive_only=True,
     flag=CONTENT_SAMPLING_FLAG,
     help_text="One row per file per rule. The snippet column is not kept.",
+    cell_rules={
+        "Host": _NAME,
+        "Share": _NAME,
+        "Path": _NAME,
+        "Stage": _word("Stage", required=True),
+        "Category": _word("Category", required=True),
+        "RuleID": CellRule(kind="choice", choices=SHARE_RULE_IDS, required=True),
+        "MatchCount": CellRule(kind="count", required=True),
+        "SizeBytes": CellRule(kind="number"),
+        "Modified": CellRule(kind="date"),
+    },
 )
 SUMMARY_UPLOAD = UploadSpec(
     key="summary",
@@ -69,6 +121,19 @@ SUMMARY_UPLOAD = UploadSpec(
     comprehensive_only=True,
     flag=CONTENT_SAMPLING_FLAG,
     help_text="One row per sampled share, with whether a limit cut it short.",
+    cell_rules={
+        "Host": _NAME,
+        "Share": _NAME,
+        "Truncated": _word("Truncated", required=True),
+        "EntriesListed": _COUNT,
+        "FilesOpened": _COUNT,
+        "CredentialFindings": _COUNT,
+        "PHIFindings": _COUNT,
+        "PIIFindings": _COUNT,
+        "SensitiveFileFindings": _COUNT,
+        "AccessDeniedDirs": _COUNT,
+        "Seconds": CellRule(kind="number"),
+    },
 )
 ERRORS_UPLOAD = UploadSpec(
     key="errors",
@@ -77,6 +142,9 @@ ERRORS_UPLOAD = UploadSpec(
     required_headers=("Host", "Share", "Stage", "Error"),
     file_hint="cifs-discovery_errors.csv",
     help_text="Hosts that could not be reached and shares that could not be listed or read.",
+    # ``Share`` is blank on an error that concerns the whole host.
+    cell_rules={"Host": _NAME, "Stage": _word("ErrorStage", required=True)},
+    free_text_headers=("Error",),
 )
 CLEANUP_UPLOAD = UploadSpec(
     key="cleanup",
@@ -85,6 +153,7 @@ CLEANUP_UPLOAD = UploadSpec(
     required_headers=("Host", "Share", "Path"),
     file_hint="cifs-discovery_cleanup.csv",
     help_text="Written only when a write-test file could not be deleted.",
+    cell_rules={"Host": _NAME, "Share": _NAME, "Path": _NAME},
 )
 SHARES_UPLOADS: Tuple[UploadSpec, ...] = (
     SHARES_UPLOAD,
@@ -244,30 +313,101 @@ def content_sampling_in_scope(context: Mapping[str, Any]) -> bool:
     return bool(option_flag(context, OPTION_ID, CONTENT_SAMPLING_FLAG))
 
 
-def _inventory_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+_POSITIVE = "positive"
+_NEGATIVE = "negative"
+_UNKNOWN = "unknown"
+_TYPE_WORDS = frozenset(norm(word) for word in SHARE_COLUMN_WORDS["Type"])
+_CLASS_WORDS = frozenset(norm(word) for word in SHARE_COLUMN_WORDS["ShareClass"])
+_STAGE_WORDS = frozenset(norm(word) for word in SHARE_COLUMN_WORDS["Stage"])
+_CATEGORY_WORDS = frozenset(norm(word) for word in SHARE_COLUMN_WORDS["Category"])
+_ERROR_STAGE_WORDS = frozenset(norm(word) for word in SHARE_COLUMN_WORDS["ErrorStage"])
+_TRUNCATED_WORDS = frozenset(norm(word) for word in SHARE_COLUMN_WORDS["Truncated"])
+Tally = Dict[str, int]
+# A metric's score (``None`` when it is not assessed) and the sentence explaining it.
+Scored = Tuple[Optional[int], str]
+
+
+def _read_state(row: Mapping[str, Any]) -> str:
+    """Return what a row says about read access: shown, refused when tested, or not known.
+
+    A blank, ``Manual`` (a DFS referral), ``Error`` and a ``No`` on a row
+    that was not tested are all "not known": none of them is a clean result.
+    """
+
+    read = norm(row.get("RegularRead"))
+    if read == "yes":
+        return _POSITIVE
+    if read == "no" and norm(row.get("Tested")) == "yes":
+        return _NEGATIVE
+    return _UNKNOWN
+
+
+def _write_state(row: Mapping[str, Any], *, explicit: bool = False) -> str:
+    """Return what a row says about write access.
+
+    The tool write-tests only a share the regular user can list, so a share
+    that was tested and refused the listing counts as not writable unless
+    ``explicit`` asks for a written ``Yes`` or ``No``. ``Not Tested`` on any
+    other row, and a blank, are "not known".
+    """
+
+    write = norm(row.get("RegularWrite"))
+    if write == "yes":
+        return _POSITIVE
+    if write == "no":
+        return _NEGATIVE
+    if not explicit and _read_state(row) == _NEGATIVE:
+        return _NEGATIVE
+    return _UNKNOWN
+
+
+def _tally(states: Iterable[str], unknown: int = 0) -> Tally:
+    tally: Tally = {_POSITIVE: 0, _NEGATIVE: 0, _UNKNOWN: unknown}
+    for state in states:
+        tally[state] += 1
+    return tally
+
+
+def _inventory_metrics(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Return the inventory counts and, beside them, how many shares each metric could judge."""
+
     disk = [row for row in rows if norm(row.get("Type")) == "disk"]
     standard = [row for row in disk if norm(row.get("ShareClass")) == "standard"]
     admin = [row for row in disk if norm(row.get("ShareClass")) == "admin"]
     system = [row for row in disk if _name(row.get("Share")) in _SYSTEM_SHARE_NAMES]
+    # A row whose type or class is not a word the tool writes may be a share of any kind.
+    untyped = [row for row in rows if norm(row.get("Type")) not in _TYPE_WORDS]
+    unclassed = [row for row in disk if norm(row.get("ShareClass")) not in _CLASS_WORDS]
+    unread = len(untyped) + len(unclassed)
+    untyped_system = sum(1 for row in untyped if _name(row.get("Share")) in _SYSTEM_SHARE_NAMES)
 
-    readable = [row for row in standard if norm(row.get("RegularRead")) == "yes"]
-    admin_readable = [row for row in admin if norm(row.get("RegularRead")) == "yes"]
-    return {
+    readable = [row for row in standard if _read_state(row) == _POSITIVE]
+    admin_readable = [row for row in admin if _read_state(row) == _POSITIVE]
+    metrics = {
         "hosts_enumerated": len({_name(row.get("Host")) for row in rows}),
         "total_shares": len(disk),
         "readable_shares": len(readable),
         "readable_hosts": len({_name(row.get("Host")) for row in readable}),
         "write_tested": _yes_no(any(norm(row.get("RegularWrite")) in ("yes", "no") for row in rows)),
-        "writable_shares": sum(1 for row in standard if norm(row.get("RegularWrite")) == "yes"),
+        "writable_shares": sum(1 for row in standard if _write_state(row) == _POSITIVE),
         "admin_shares_readable": len(admin_readable),
         "admin_share_hosts": len({_name(row.get("Host")) for row in admin_readable}),
-        "system_shares_writable": sum(1 for row in system if norm(row.get("RegularWrite")) == "yes"),
+        "system_shares_writable": sum(1 for row in system if _write_state(row) == _POSITIVE),
         "manual_shares": sum(1 for row in disk if norm(row.get("RegularRead")) == "manual"),
         "admin_shares_tested": _yes_no(any(norm(row.get("Tested")) == "yes" for row in admin)),
         "system_shares_write_tested": _yes_no(
             any(norm(row.get("RegularWrite")) in ("yes", "no") for row in system)
         ),
     }
+    coverage = {
+        "inventory_unread": unread,
+        "read": _tally((_read_state(row) for row in standard), unread),
+        "write": _tally((_write_state(row) for row in standard), unread),
+        "admin": _tally((_read_state(row) for row in admin), unread),
+        # SYSVOL and NETLOGON are readable by design, so only a written answer counts.
+        "system": _tally((_write_state(row, explicit=True) for row in system), untyped_system),
+    }
+    return metrics, coverage
 
 
 def _file_key(row: Mapping[str, Any]) -> FileKey:
@@ -276,26 +416,29 @@ def _file_key(row: Mapping[str, Any]) -> FileKey:
     return (_name(row.get("Host")), _name(row.get("Share")), _name(row.get("Path")))
 
 
-def _credential_content_files(rows: List[Dict[str, Any]], skip_rule: Optional[str] = None) -> Set[FileKey]:
+def _credential_content_files(rows: Iterable[Mapping[str, Any]]) -> Set[FileKey]:
     return {
         _file_key(row)
         for row in rows
-        if norm(row.get("Category")) == "credential"
-        and norm(row.get("Stage")) == "content"
-        and (skip_rule is None or norm(row.get("RuleID")) != skip_rule)
+        if norm(row.get("Category")) == "credential" and norm(row.get("Stage")) == "content"
     }
 
 
-def _finding_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _finding_metrics(rows: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
+    """Return the findings counts and the number of rows whose stage or category could not be read."""
+
     credential_content = _credential_content_files(rows)
     credential_filename: Set[FileKey] = set()
     regulated: Set[FileKey] = set()
     sensitive: Set[FileKey] = set()
     regulated_matches = 0
+    unread = 0
     for row in rows:
         category = norm(row.get("Category"))
         stage = norm(row.get("Stage"))
-        if stage == "content" and category in ("phi", "pii"):
+        if stage not in _STAGE_WORDS or category not in _CATEGORY_WORDS:
+            unread += 1
+        elif stage == "content" and category in ("phi", "pii"):
             regulated.add(_file_key(row))
             # A row is at least one match, whatever its count cell holds.
             regulated_matches += max(as_int(row.get("MatchCount"), 1), 1)
@@ -303,13 +446,14 @@ def _finding_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             credential_filename.add(_file_key(row))
         elif stage == "filename" and category in ("sensitivefile", "phi"):
             sensitive.add(_file_key(row))
-    return {
+    metrics = {
         "credential_content_files": len(credential_content),
         "credential_filename_files": len(credential_filename - credential_content),
         "regulated_content_files": len(regulated),
         "regulated_match_total": regulated_matches,
         "sensitive_filename_files": len(sensitive),
     }
+    return metrics, unread
 
 
 def _cleanup_shares(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -317,14 +461,49 @@ def _cleanup_shares(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     shares: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for row in rows:
-        host = str(row.get("Host") or "").strip()
-        share = str(row.get("Share") or "").strip()
-        entry = shares.setdefault((_name(host), _name(share)), {"host": host, "share": share, "files": 0})
+        # A cell that is not a host or share name is not copied into the workbook.
+        entry = shares.setdefault(
+            (_name(row.get("Host")), _name(row.get("Share"))),
+            {"host": display_host(row.get("Host")), "share": display_share(row.get("Share")), "files": 0},
+        )
         entry["files"] += 1
     return [shares[key] for key in sorted(shares)]
 
 
-def _warnings(metrics: Mapping[str, Any], uploaded: Mapping[str, bool], sampling_in_scope: bool) -> List[str]:
+_NOT_JUDGED = "(not tested, an error or a DFS referral)"
+
+
+def _not_judged(tally: Tally, access: str, one: str, many: str) -> Optional[str]:
+    """Return how many of a metric's shares gave no answer, or ``None`` when every share answered.
+
+    ``access`` is ``Read`` or ``Write``. The words carry numbers only.
+    """
+
+    unknown = tally[_UNKNOWN]
+    if not unknown:
+        return None
+    shares = _count(sum(tally.values()), one, many)
+    return f"{access} access could not be judged for {unknown} of {shares} {_NOT_JUDGED}"
+
+
+def _coverage_note(tally: Tally, access: str, one: str, many: str, metric: str) -> Optional[str]:
+    """Return the coverage note for shares a metric could not judge, or ``None`` when it judged them all."""
+
+    lead = _not_judged(tally, access, one, many)
+    if lead is None:
+        return None
+    able = "readable" if access == "Read" else "writable"
+    if tally[_POSITIVE]:
+        return f"{lead}. The count of those found {able} covers the rest."
+    return f"{lead} and none was found {able}, so {metric} not scored."
+
+
+def _warnings(
+    metrics: Mapping[str, Any],
+    uploaded: Mapping[str, bool],
+    sampling_in_scope: bool,
+    coverage: Mapping[str, Any],
+) -> List[str]:
     """The coverage notes shown beside the score, so a low number is not read as clean."""
 
     notes: List[str] = []
@@ -358,17 +537,58 @@ def _warnings(metrics: Mapping[str, Any], uploaded: Mapping[str, bool], sampling
             f"{_count(manual, 'share is a DFS referral and needs', 'shares are DFS referrals and need')} "
             "manual verification."
         )
-    if metrics.get("hosts_enumerated") and metrics.get("admin_shares_tested") == "No":
+    unread = coverage.get("inventory_unread") or 0
+    if unread:
+        notes.append(
+            f"{_count(unread, 'row of the share inventory has', 'rows of the share inventory have')} a share "
+            "type or class that could not be read, so the access recorded there is not counted."
+        )
+    error_stages_unread = coverage.get("error_stages_unread") or 0
+    if error_stages_unread:
+        notes.append(
+            f"{_count(error_stages_unread, 'row of the errors file has', 'rows of the errors file have')} a "
+            "stage that could not be read and is not counted."
+        )
+    judged: List[Optional[str]] = [
+        _coverage_note(coverage["read"], "Read", "standard share", "standard shares", "readable shares are")
+    ]
+    admin_untested = metrics.get("admin_shares_tested") == "No" and not metrics.get("admin_shares_readable")
+    if metrics.get("hosts_enumerated") and admin_untested:
         notes.append("No administrative share was tested, so administrative share access is not scored.")
+    else:
+        judged.append(
+            _coverage_note(
+                coverage["admin"],
+                "Read",
+                "administrative share",
+                "administrative shares",
+                "administrative share access is",
+            )
+        )
     if metrics.get("write_tested") == "No":
         notes.append(
             "Write access was not tested, so writable shares and write access to SYSVOL and NETLOGON are "
             "not scored."
         )
-    elif metrics.get("system_shares_write_tested") == "No":
-        notes.append(
-            "No SYSVOL or NETLOGON share was write-tested, so write access to them is not scored."
+    else:
+        judged.append(
+            _coverage_note(coverage["write"], "Write", "standard share", "standard shares", "writable shares are")
         )
+        if metrics.get("system_shares_write_tested") == "No":
+            notes.append(
+                "No SYSVOL or NETLOGON share was write-tested, so write access to them is not scored."
+            )
+        else:
+            judged.append(
+                _coverage_note(
+                    coverage["system"],
+                    "Write",
+                    "SYSVOL or NETLOGON share",
+                    "SYSVOL or NETLOGON shares",
+                    "write access to SYSVOL and NETLOGON is",
+                )
+            )
+    notes.extend(note for note in judged if note)
 
     if not sampling_in_scope:
         notes.append("File contents were not sampled: content sampling is not in this project's scope.")
@@ -383,12 +603,23 @@ def _warnings(metrics: Mapping[str, Any], uploaded: Mapping[str, bool], sampling
                 "The findings file has not been uploaded, so credentials, regulated data and sensitive file "
                 "names are not scored."
             )
+        findings_unread = coverage.get("findings_unread") or 0
+        if findings_unread:
+            notes.append(
+                f"{_count(findings_unread, 'row of the findings file has', 'rows of the findings file have')} "
+                "a stage or category that could not be read and is not counted, so a metric with no other "
+                "finding is not scored."
+            )
         if not uploaded["summary"]:
             notes.append(
                 "The sampling summary has not been uploaded, so it is not known how many shares were cut short."
             )
         elif metrics.get("shares_sampled") == 0:
             notes.append("The sampling summary lists no sampled share.")
+        truncation_unread = coverage.get("truncation_unread") or 0
+        if truncation_unread:
+            shares = _count(truncation_unread, "sampled share was", "sampled shares were")
+            notes.append(f"It is not known whether {shares} cut short.")
         truncated = metrics.get("shares_truncated") or 0
         if truncated:
             notes.append(
@@ -399,12 +630,31 @@ def _warnings(metrics: Mapping[str, Any], uploaded: Mapping[str, bool], sampling
     return notes
 
 
+def _no_coverage() -> Dict[str, Any]:
+    return {
+        "inventory_unread": 0,
+        "read": _tally(()),
+        "write": _tally(()),
+        "admin": _tally(()),
+        "system": _tally(()),
+        "findings_unread": 0,
+        "truncation_unread": 0,
+        "error_stages_unread": 0,
+    }
+
+
 def shares_metrics(artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
     """Return the workbook values of the File Shares area, worked out from the uploaded rows.
 
     A count whose file is not uploaded is ``None``, never 0. Nothing returned
     holds a path.
     """
+
+    return _analyse(artifacts, context)[0]
+
+
+def _analyse(artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Return the workbook values and, for the scorer, what each metric could and could not judge."""
 
     sampling_in_scope = content_sampling_in_scope(context)
     uploaded = {
@@ -416,21 +666,27 @@ def shares_metrics(artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> 
     }
     metrics: Dict[str, Any] = dict(_NOTHING_UPLOADED)
     metrics["cleanup_shares"] = []
+    coverage = _no_coverage()
 
     if uploaded["shares"]:
-        metrics.update(_inventory_metrics(upload_rows(artifacts, SHARES_UPLOAD)))
+        inventory, judged = _inventory_metrics(upload_rows(artifacts, SHARES_UPLOAD))
+        metrics.update(inventory)
+        coverage.update(judged)
     if uploaded["errors"]:
         stages = [norm(row.get("Stage")) for row in upload_rows(artifacts, ERRORS_UPLOAD)]
         metrics["hosts_unreachable"] = stages.count("reachability")
         metrics["enumerate_errors"] = stages.count("enumerate")
+        coverage["error_stages_unread"] = sum(1 for stage in stages if stage not in _ERROR_STAGE_WORDS)
 
     metrics["sampled"] = _yes_no(uploaded["findings"] or uploaded["summary"])
     if uploaded["summary"]:
-        summary_rows = upload_rows(artifacts, SUMMARY_UPLOAD)
-        metrics["shares_sampled"] = len(summary_rows)
-        metrics["shares_truncated"] = sum(1 for row in summary_rows if norm(row.get("Truncated")) == "yes")
+        truncated = [norm(row.get("Truncated")) for row in upload_rows(artifacts, SUMMARY_UPLOAD)]
+        metrics["shares_sampled"] = len(truncated)
+        metrics["shares_truncated"] = truncated.count("yes")
+        coverage["truncation_unread"] = sum(1 for word in truncated if word not in _TRUNCATED_WORDS)
     if uploaded["findings"]:
-        metrics.update(_finding_metrics(upload_rows(artifacts, FINDINGS_UPLOAD)))
+        findings, coverage["findings_unread"] = _finding_metrics(upload_rows(artifacts, FINDINGS_UPLOAD))
+        metrics.update(findings)
 
     # The tool writes the cleanup file only when it left a file behind, so
     # with the inventory uploaded and no cleanup file there is nothing to remove.
@@ -442,8 +698,8 @@ def shares_metrics(artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> 
         metrics["cleanup_files"] = 0
     metrics["cleanup_action_required"] = bool(metrics["cleanup_files"])
 
-    metrics["warnings"] = _warnings(metrics, uploaded, sampling_in_scope)
-    return metrics
+    metrics["warnings"] = _warnings(metrics, uploaded, sampling_in_scope, coverage)
+    return metrics, coverage
 
 
 def derive_shares(
@@ -472,11 +728,23 @@ _FINDING_COUNT_KEYS = (
 )
 
 
-def _score_admin_share_access(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
-    if metrics["admin_shares_tested"] != "Yes":
-        return None, "No administrative share was tested."
+def _unanswered(tally: Tally, access: str, one: str, many: str) -> Optional[str]:
+    """Return why a metric with no positive cannot be scored 1, or ``None`` when every share answered."""
+
+    lead = _not_judged(tally, access, one, many)
+    if lead is None:
+        return None
+    return f"{lead}, and none was found {'readable' if access == 'Read' else 'writable'}."
+
+
+def _score_admin_share_access(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     readable = metrics["admin_shares_readable"]
     if readable == 0:
+        if metrics["admin_shares_tested"] != "Yes":
+            return None, "No administrative share was tested."
+        gap = _unanswered(coverage["admin"], "Read", "administrative share", "administrative shares")
+        if gap:
+            return None, gap
         return 1, "A regular domain user cannot read any administrative share."
     hosts = max(metrics["admin_share_hosts"], 1)
     return (
@@ -486,23 +754,29 @@ def _score_admin_share_access(metrics: Mapping[str, Any]) -> Tuple[Optional[int]
     )
 
 
-def _score_system_share_write(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+def _score_system_share_write(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     if metrics["write_tested"] != "Yes":
         return None, _NOT_WRITE_TESTED
     if metrics["system_shares_write_tested"] != "Yes":
         return None, "No SYSVOL or NETLOGON share was write-tested."
     writable = metrics["system_shares_writable"]
     if writable == 0:
+        gap = _unanswered(coverage["system"], "Write", "SYSVOL or NETLOGON share", "SYSVOL or NETLOGON shares")
+        if gap:
+            return None, gap
         return 1, "A regular domain user cannot write to SYSVOL or NETLOGON."
     shares = _count(writable, "SYSVOL or NETLOGON share", "SYSVOL or NETLOGON shares")
     return 6, f"A regular domain user can write to {shares}."
 
 
-def _score_writable_shares(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+def _score_writable_shares(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     if metrics["write_tested"] != "Yes":
         return None, _NOT_WRITE_TESTED
     writable = metrics["writable_shares"]
     if writable == 0:
+        gap = _unanswered(coverage["write"], "Write", "standard share", "standard shares")
+        if gap:
+            return None, gap
         return 1, "A regular domain user cannot write to any standard share."
     return (
         5 if writable >= 10 else 4,
@@ -510,9 +784,12 @@ def _score_writable_shares(metrics: Mapping[str, Any]) -> Tuple[Optional[int], s
     )
 
 
-def _score_readable_shares(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+def _score_readable_shares(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     readable = metrics["readable_shares"]
     if readable == 0:
+        gap = _unanswered(coverage["read"], "Read", "standard share", "standard shares")
+        if gap:
+            return None, gap
         return 1, "A regular domain user cannot read any standard share."
     return (
         3 if readable > 10 else 2,
@@ -533,17 +810,35 @@ def _sampling_gap(metrics: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def _score_exposed_credentials(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+def _findings_unread(coverage: Mapping[str, Any]) -> Optional[str]:
+    """Return why a sampled metric with no finding cannot be scored 1, or ``None`` when every row was read."""
+
+    unread = coverage["findings_unread"]
+    if not unread:
+        return None
+    return (
+        f"{_count(unread, 'row of the findings file has', 'rows of the findings file have')} a stage or "
+        "category that could not be read, and no other finding counts here."
+    )
+
+
+def _score_exposed_credentials(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     files = metrics["credential_content_files"]
     if files == 0:
+        gap = _findings_unread(coverage)
+        if gap:
+            return None, gap
         return 1, "No credentials were found in the content of the sampled files."
     return 5, f"Credentials were found in the content of {_count(files, 'file', 'files')}."
 
 
-def _score_exposed_regulated_data(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+def _score_exposed_regulated_data(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     files = metrics["regulated_content_files"]
     matches = metrics["regulated_match_total"]
     if files == 0:
+        gap = _findings_unread(coverage)
+        if gap:
+            return None, gap
         return 1, "No health or personal information patterns were found in the content of the sampled files."
     return (
         5 if files >= 3 or matches >= 10 else 4,
@@ -552,7 +847,7 @@ def _score_exposed_regulated_data(metrics: Mapping[str, Any]) -> Tuple[Optional[
     )
 
 
-def _score_sensitive_filenames(metrics: Mapping[str, Any]) -> Tuple[Optional[int], str]:
+def _score_sensitive_filenames(metrics: Mapping[str, Any], coverage: Mapping[str, Any]) -> Scored:
     credential = metrics["credential_filename_files"]
     sensitive = metrics["sensitive_filename_files"]
     if credential > 0:
@@ -570,6 +865,9 @@ def _score_sensitive_filenames(metrics: Mapping[str, Any]) -> Tuple[Optional[int
             f"{_count(sensitive, 'file has', 'files have')} a sensitive name (backups, disk images, mail "
             "archives or health-related names). None was opened.",
         )
+    gap = _findings_unread(coverage)
+    if gap:
+        return None, gap
     return 1, "No file was flagged by its name alone."
 
 
@@ -579,10 +877,12 @@ def score_shares(
     """Score the seven File Shares metrics from the uploaded rows.
 
     A metric that was not tested is not assessed: it has no score and is left
-    out of the aggregate. The assessor's overrides, read from ``area``, win.
+    out of the aggregate. So is a metric with nothing found whose shares (or
+    findings rows) did not all give an answer: "not known" is never a 1. The
+    assessor's overrides, read from ``area``, win.
     """
 
-    metrics = shares_metrics(artifacts, context)
+    metrics, coverage = _analyse(artifacts, context)
     scores: Dict[str, Optional[int]] = {}
     notes: Dict[str, str] = {}
 
@@ -591,10 +891,10 @@ def score_shares(
         inventory = {key: (None, reason) for key in SHARES_METRIC_KEYS}
     else:
         inventory = {
-            "admin_share_access": _score_admin_share_access(metrics),
-            "system_share_write": _score_system_share_write(metrics),
-            "writable_shares": _score_writable_shares(metrics),
-            "readable_shares": _score_readable_shares(metrics),
+            "admin_share_access": _score_admin_share_access(metrics, coverage),
+            "system_share_write": _score_system_share_write(metrics, coverage),
+            "writable_shares": _score_writable_shares(metrics, coverage),
+            "readable_shares": _score_readable_shares(metrics, coverage),
         }
 
     gap = _sampling_gap(metrics)
@@ -604,9 +904,9 @@ def score_shares(
         }
     else:
         sampled = {
-            "exposed_credentials": _score_exposed_credentials(metrics),
-            "exposed_regulated_data": _score_exposed_regulated_data(metrics),
-            "sensitive_filenames": _score_sensitive_filenames(metrics),
+            "exposed_credentials": _score_exposed_credentials(metrics, coverage),
+            "exposed_regulated_data": _score_exposed_regulated_data(metrics, coverage),
+            "sensitive_filenames": _score_sensitive_filenames(metrics, coverage),
         }
 
     for key in SHARES_METRIC_KEYS:
@@ -621,6 +921,41 @@ def score_shares(
 # CAP
 # ---------------------------------------------------------------------------
 
+# The cross-option fact naming the Active Directory domains (lower case) for
+# which the AD Attack Paths Group Policy Preferences password entry is raised
+# on this rebuild, with AD Attack Paths in the project's scope.
+GPP_CAP_DOMAINS_FACT = "gpp_passwords_cap_domains"
+_PATH_SEPARATOR_RE = re.compile(r"[\\/]+")
+
+
+def _gpp_cap_domains(context: Mapping[str, Any]) -> Set[str]:
+    facts = context.get("facts") if isinstance(context.get("facts"), Mapping) else {}
+    listed = facts.get(GPP_CAP_DOMAINS_FACT)
+    if not isinstance(listed, (list, tuple, set, frozenset)):
+        return set()
+    return {name.strip().rstrip(".").casefold() for name in listed if isinstance(name, str) and name.strip()}
+
+
+def _gpp_policy_domain(row: Mapping[str, Any]) -> Optional[str]:
+    """Return the domain whose Group Policy folder holds a finding's file, or ``None``.
+
+    Group Policy Preferences files live under ``SYSVOL\\<domain>\\Policies``.
+    A file in any other share, outside a ``Policies`` folder, or on a path
+    that steps through ``.`` or ``..`` is tied to no domain.
+    """
+
+    share = _name(row.get("Share"))
+    if share not in _SYSTEM_SHARE_NAMES:
+        return None
+    raw = str(row.get("Path") or "").strip()
+    parts = [part.strip() for part in _PATH_SEPARATOR_RE.split(raw) if part.strip()]
+    # A path written in full starts with its host and share.
+    if raw.startswith(("\\\\", "//")) and len(parts) >= 2 and parts[1].casefold() == share:
+        parts = parts[2:]
+    if len(parts) < 3 or parts[1].casefold() != "policies" or any(part in (".", "..") for part in parts):
+        return None
+    return parts[0].rstrip(".").casefold()
+
 
 def cap_shares(
     area: Mapping[str, Any],
@@ -631,8 +966,12 @@ def cap_shares(
     """Return the CAP issues to raise, worst first. Each is raised from a count, not from a score.
 
     A Group Policy Preferences password in a file is the issue the AD Attack
-    Paths ``gpp_passwords`` metric already raises. When that one is raised,
-    the credentials entry is raised only if some other credential was found.
+    Paths ``gpp_passwords`` metric already raises. A ``C-CPASSWORD`` finding
+    is left to that entry only when the entry is really raised for the same
+    domain: the file sits under ``SYSVOL\\<domain>\\Policies`` and
+    ``<domain>`` is in the ``gpp_passwords_cap_domains`` fact. Any other
+    credential, and any such finding that cannot be tied to a listed domain,
+    raises the credentials entry here.
     """
 
     metrics = shares_metrics(artifacts, context)
@@ -641,10 +980,14 @@ def cap_shares(
         return (metrics.get(key) or 0) > 0
 
     credentials = _positive("credential_content_files")
-    facts = context.get("facts") if isinstance(context.get("facts"), Mapping) else {}
-    if credentials and facts.get("gpp_passwords_raised"):
-        findings = upload_rows(artifacts, FINDINGS_UPLOAD)
-        credentials = bool(_credential_content_files(findings, skip_rule=_GPP_RULE))
+    domains = _gpp_cap_domains(context)
+    if credentials and domains:
+        findings = [
+            row
+            for row in upload_rows(artifacts, FINDINGS_UPLOAD)
+            if not (norm(row.get("RuleID")) == _GPP_RULE and _gpp_policy_domain(row) in domains)
+        ]
+        credentials = bool(_credential_content_files(findings))
 
     raised = {
         CAP_SYSTEM_WRITABLE: _positive("system_shares_writable"),

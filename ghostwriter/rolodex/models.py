@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.contrib.auth import get_user_model
-from django.db import models, router, transaction
+from django.db import OperationalError, connections, models, router, transaction
 from django.urls import reverse
 from django.db.models import Q
 
@@ -807,6 +807,15 @@ CA_PROTECTED_FIELDS = frozenset({"project_type", "project_type_id", "ca_scope"})
 
 class FirewallArtifactsError(Exception):
     """The stored firewall results are out of date and could not be read again."""
+
+
+# How long a request waits for another change to the same project's data to
+# finish before it is told to try again.
+PROJECT_DATA_LOCK_WAIT_SECONDS = 25
+
+
+class ProjectBusyError(Exception):
+    """Another request is still changing this project's data."""
 
 
 class ProjectQuerySet(models.QuerySet):
@@ -1635,8 +1644,61 @@ class Project(models.Model):
 
         super().save(**kwargs)
 
+    def lock_for_data_update(self, wait_seconds: Optional[int] = None) -> None:
+        """Take this project's row lock and reload the project as it is stored now.
+
+        The uploaded evidence, the workbook values and everything derived
+        from them are kept in a few JSON fields that are read, changed and
+        saved back whole. Two requests doing that at once would each start
+        from the same stored values, and the later save would undo the
+        earlier one. Every path that changes those fields calls this first:
+        the second caller waits here, then works from what the first one
+        saved. The lock is held until the surrounding transaction ends, so
+        this must be called inside one (a web request is; a background task
+        opens its own).
+
+        Raises :class:`ProjectBusyError` when the lock is not free within
+        ``wait_seconds``, and the project's ``DoesNotExist`` when it has
+        been deleted.
+        """
+
+        using = router.db_for_write(type(self), instance=self)
+        connection = connections[using]
+        if not connection.in_atomic_block:
+            raise transaction.TransactionManagementError(
+                "lock_for_data_update() must be called inside a transaction."
+            )
+        wait = PROJECT_DATA_LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds
+        timed = connection.vendor == "postgresql" and wait and wait > 0
+        try:
+            # A savepoint, so that a lock that cannot be had leaves the
+            # request's own transaction usable for the answer.
+            with transaction.atomic(using=using):
+                if timed:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = %s", [f"{int(wait)}s"])
+                locked = (
+                    type(self)
+                    ._base_manager.using(using)
+                    .select_for_update()
+                    .filter(pk=self.pk)
+                    .values_list("pk", flat=True)
+                    .first()
+                )
+                if timed:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = DEFAULT")
+        except OperationalError as exc:
+            raise ProjectBusyError("The project's data is being changed by another request.") from exc
+        if locked is None:
+            raise type(self).DoesNotExist("The project no longer exists.")
+        self.refresh_from_db(using=using)
+
     def rebuild_data_artifacts(self, *, changed_file_ids: Optional[Set[int]] = None) -> None:
         """Rebuild supporting data artifacts derived from uploaded files.
+
+        The caller holds the project's data lock (:meth:`lock_for_data_update`),
+        taken before it read the values it changed.
 
         ``changed_file_ids`` is forwarded to
         ``data_parsers.build_project_artifacts`` -- see its docstring for
@@ -1678,6 +1740,7 @@ class Project(models.Model):
         from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY
         from ghostwriter.rolodex.scoring import registry as option_registry
         from ghostwriter.rolodex.scoring.apply import apply_option_scorers, derive_option_data
+        from ghostwriter.rolodex.scoring.context import set_attack_path_cap_facts
 
         existing_artifacts = dict(self.data_artifacts or {})
         artifacts = build_project_artifacts(self, changed_file_ids=changed_file_ids)
@@ -2387,6 +2450,8 @@ class Project(models.Model):
             attack_paths_cap_section["ad_attack_paths_cap_map"] = attack_paths_cap_map
         else:
             attack_paths_cap_section.pop("ad_attack_paths_cap_map", None)
+        # What other options may rely on this action plan already saying.
+        set_attack_path_cap_facts(option_context, attack_paths_cap_map)
 
         if attack_paths_cap_section:
             existing_cap["ad_attack_paths"] = attack_paths_cap_section

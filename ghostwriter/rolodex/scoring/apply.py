@@ -18,6 +18,11 @@ from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore
 SCORE_SOURCE_COMPUTED = "computed"
 SCORE_SOURCE_OVERRIDE = "override"
 SCORE_SOURCE_TYPED = "typed"
+# Where an option's override is kept while the option is outside the scope.
+OUT_OF_SCOPE_KEY = "out_of_scope"
+# The report card grades the analyst set by hand (workbook_data key).
+REPORT_CARD_MANUAL_KEY = "report_card_manual"
+_OVERRIDE_KEYS = ("score", "score_override_note", "score_override_by", "score_override_at")
 
 
 def definitions_in_scope(project: Any, scoping: Optional[Mapping[str, Any]] = None) -> List[OptionDefinition]:
@@ -87,6 +92,13 @@ def _grade_entry(
     from ghostwriter.rolodex.workbook_entry import _as_decimal, _score_to_risk
 
     entry: Dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
+    # An override made before the option left the scope comes back with it.
+    held = entry.pop(OUT_OF_SCOPE_KEY, None)
+    if isinstance(held, Mapping) and _as_decimal(held.get("score")) is not None:
+        entry["score_source"] = SCORE_SOURCE_OVERRIDE
+        for key in _OVERRIDE_KEYS:
+            if held.get(key) is not None:
+                entry[key] = held.get(key)
     computed = _as_decimal(result.aggregate)
     entry["computed_score"] = None if computed is None else float(computed)
     entry["metric_scores"] = dict(result.metric_scores)
@@ -103,9 +115,87 @@ def _grade_entry(
         entry["score_source"] = SCORE_SOURCE_COMPUTED
         entry.pop("score_override_by", None)
         entry.pop("score_override_at", None)
+        entry.pop("score_override_note", None)
     entry["score"] = None if score is None else float(score)
     entry["risk"] = _score_to_risk(score, risk_score_map)
     return entry
+
+
+def _retired_grade_entry(existing: Any) -> Optional[Dict[str, Any]]:
+    """Return the grade entry of a scored option that is no longer in the project's scope.
+
+    It has no score, no risk and no metric scores, so nothing that reads the
+    grades (the area total, the risk summary, the report, the AI review)
+    takes it for a current result. An override the assessor made is set
+    aside with its reason and comes back if the option returns to scope; the
+    history of overrides stays.
+    """
+
+    from ghostwriter.rolodex.workbook_entry import _as_decimal
+
+    if not isinstance(existing, Mapping):
+        return None
+    entry: Dict[str, Any] = dict(existing)
+    if entry.get("score_source") == SCORE_SOURCE_OVERRIDE and _as_decimal(entry.get("score")) is not None:
+        entry[OUT_OF_SCOPE_KEY] = {key: entry.get(key) for key in _OVERRIDE_KEYS}
+    entry["score"] = None
+    entry["risk"] = None
+    entry["computed_score"] = None
+    entry["metric_scores"] = {}
+    entry["not_assessed"] = []
+    entry["not_scored"] = []
+    entry["explanations"] = {}
+    entry["details"] = {}
+    entry["score_source"] = SCORE_SOURCE_COMPUTED
+    for key in ("score_override_note", "score_override_by", "score_override_at"):
+        entry.pop(key, None)
+    return entry
+
+
+def drop_imported_overrides(workbook: Any) -> Any:
+    """Return an imported workbook without the score overrides it claims for options scored in code.
+
+    A workbook file replaces a project's typed values. An override of a
+    computed score, its reason, who made it and when are recorded by the
+    server when the override is made; a file that carries them is carrying
+    claims nobody here made. They are left out for every option scored in
+    code: its metric overrides, its option override and the history of
+    both. The computed scores themselves are worked out again by the
+    rebuild that follows the import.
+    """
+
+    from ghostwriter.rolodex.scoring.overrides import (
+        OVERRIDE_AT_SUFFIX,
+        OVERRIDE_BY_SUFFIX,
+        OVERRIDE_HISTORY_KEY,
+        OVERRIDE_NOTE_SUFFIX,
+        OVERRIDE_SUFFIX,
+    )
+
+    if not isinstance(workbook, dict):
+        return workbook
+    grades = workbook.get("external_internal_grades")
+    for definition in registry.all_definitions():
+        area = workbook.get(definition.workbook_key)
+        if isinstance(area, dict):
+            for metric_key in definition.metric_keys:
+                for suffix in (OVERRIDE_SUFFIX, OVERRIDE_NOTE_SUFFIX, OVERRIDE_BY_SUFFIX, OVERRIDE_AT_SUFFIX):
+                    area.pop(f"{metric_key}{suffix}", None)
+            area.pop(OVERRIDE_HISTORY_KEY, None)
+        if definition.score is None or not isinstance(grades, dict):
+            continue
+        entry = grades.get(definition.area)
+        entry = entry.get(definition.option) if isinstance(entry, dict) else None
+        if isinstance(entry, dict):
+            if entry.get("score_source") == SCORE_SOURCE_OVERRIDE:
+                entry["score_source"] = SCORE_SOURCE_COMPUTED
+                entry["score"] = None
+                entry["risk"] = None
+            for key in ("score_override_note", "score_override_by", "score_override_at"):
+                entry.pop(key, None)
+            entry.pop(OVERRIDE_HISTORY_KEY, None)
+            entry.pop(OUT_OF_SCOPE_KEY, None)
+    return workbook
 
 
 def recompute_area_totals(
@@ -117,8 +207,12 @@ def recompute_area_totals(
 ) -> None:
     """Recompute the total and grade of ``areas``, and the report card grades that follow them.
 
-    A report card grade the analyst set by hand (one that differs from what
-    the scores gave before this rebuild) is left as it is.
+    Only the options in the project's scope count; one that was not assessed
+    is left out, never counted as low. A report card grade the analyst set
+    by hand is left as it is: those are named in the workbook's
+    ``report_card_manual`` list when they are saved. For a grade saved before
+    that list existed, one that differs from what the scores gave before
+    this rebuild is taken to have been set by hand.
     """
 
     from ghostwriter.rolodex.workbook import scoping_option_selected
@@ -137,6 +231,8 @@ def recompute_area_totals(
     weights_by_area = getattr(project, "scoping_weights", None) or {}
     report_card = workbook.get("report_card")
     report_card = dict(report_card) if isinstance(report_card, Mapping) else {}
+    manual = workbook.get(REPORT_CARD_MANUAL_KEY)
+    manual = {str(key) for key in manual} if isinstance(manual, (list, tuple, set)) else set()
 
     def _totals() -> Dict[str, Optional[Decimal]]:
         return {
@@ -169,11 +265,11 @@ def recompute_area_totals(
         total = summary["total"]
         area_grades["total"] = None if total is None else float(total)
         area_grades["grade"] = summary["grade"]
-        if report_card.get(area_key) in (None, "", previous_grade):
+        if area_key not in manual and report_card.get(area_key) in (None, "", previous_grade):
             report_card[area_key] = summary["grade"]
 
     overall = _compute_overall_grade(category_scores=_totals(), risk_score_map=risk_score_map, scoping=scoping)
-    if report_card.get("overall") in (None, "", previous_overall):
+    if "overall" not in manual and report_card.get("overall") in (None, "", previous_overall):
         report_card["overall"] = overall
     workbook["report_card"] = report_card
 
@@ -193,12 +289,21 @@ def apply_option_scorers(
     A ``cap_section`` belongs to one definition: the section's CAP map is
     replaced by what that definition raises, and dropped when the option is
     out of scope.
+
+    On a project scoped by profile, depth and size, an option scored in code
+    that is not in the scope has its score, risk words and CAP entries taken
+    out of the current results, and the total of every area is worked out
+    again from the options that are in scope. A change of scope therefore
+    cannot leave an area or the overall grade resting on an option that is
+    no longer assessed. A project scoped by tier is left as it is: its
+    scores are typed, and its totals are worked out when they are saved.
     """
 
     from ghostwriter.rolodex.workbook_entry import _as_decimal, _score_to_risk
 
     scoping = context.get("scoping") or {}
     in_scope = {definition.option_id: definition for definition in definitions_in_scope(project, scoping)}
+    is_ca_model = bool(getattr(project, "is_ca_model", False))
     grades = workbook.get("external_internal_grades")
     if not isinstance(grades, dict):
         grades = {}
@@ -238,6 +343,23 @@ def apply_option_scorers(
                     _as_decimal(result.metric_scores.get(metric_key)), risk_score_map
                 )
             responses[response_key] = section
+        elif is_ca_model and definition.score is not None:
+            # Scored in code but out of scope: nothing of it stays current.
+            area_grades = grades.get(definition.area)
+            if isinstance(area_grades, dict):
+                retired = _retired_grade_entry(area_grades.get(definition.option))
+                if retired is not None:
+                    area_grades[definition.option] = retired
+            response_key = definition.response_key or definition.workbook_key
+            section = responses.get(response_key)
+            if isinstance(section, Mapping):
+                section = dict(section)
+                for metric_key in definition.metric_keys:
+                    section.pop(f"{metric_key}_risk_string", None)
+                if section:
+                    responses[response_key] = section
+                else:
+                    responses.pop(response_key, None)
 
         if definition.cap_section:
             cap_map: Dict[str, Dict[str, Any]] = {}
@@ -258,4 +380,9 @@ def apply_option_scorers(
             else:
                 cap.pop(definition.cap_section, None)
 
+    if is_ca_model:
+        # Every area, not only the ones scored just now: an option may have
+        # left the scope since the totals were last worked out.
+        touched.update(str(area_key) for area_key in project.get_scoping_configuration())
+        touched.update(str(area_key) for area_key, value in grades.items() if isinstance(value, Mapping))
     recompute_area_totals(project, workbook, touched, risk_score_map, scoping)

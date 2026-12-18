@@ -6,6 +6,11 @@ stays where it is today.
 
 Nothing here holds a key. The cracking results file never carries one, and
 the columns that describe a recovered key are not read from it.
+
+A count is of the rows that say so. A row whose result is none of the words
+its tool writes is counted in no result, and when no row of a file can be
+read the counts are ``None``: "0 confirmed" and "0 recovered" are never
+worked out from rows that could not be read.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import norm
 from ghostwriter.rolodex.scoring.context import option_flag
-from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
+from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
 
 OPTION_ID = "wireless.walkthru"
 WORKBOOK_KEY = "wireless"
@@ -48,6 +53,9 @@ PSK_RECOVERED = "Recovered"
 PSK_CAPTURES: Tuple[str, ...] = ("pmkid", "handshake", "unverified", "none")
 PSK_METHODS: Tuple[str, ...] = ("kismet", "request", "listen", "disconnect")
 _PSK_RESULTS: Dict[str, str] = {norm(result): result for result in PSK_RESULTS}
+# What ``psk_crack.sh`` writes for a network whose run was stopped before it finished. It is
+# not one of the four results of the spec: the network is neither recovered nor resisted.
+PSK_IN_PROGRESS = "In progress"
 
 FACILITY_COUNT_KEYS: Tuple[str, ...] = ("open_count", "psk_count", "hidden_count", "rogue_count")
 
@@ -60,6 +68,8 @@ ROGUE_VALIDATION = UploadSpec(
     file_hint="<client>_Rogue-Validation.csv",
     flag="rogue_validation",
     help_text="Written by rogue_validate.py from the survey's rogue list and the DHCP leases.",
+    cell_rules={"Result": CellRule("choice", tuple(_ROGUE_RESULTS.values()), required=True)},
+    free_text_headers=("RogueReason",),
 )
 
 # ``KeyLength`` and ``KeyClasses`` describe a recovered key. They are left out
@@ -81,6 +91,13 @@ PSK_CRACK = UploadSpec(
     file_hint="<client>_PSK-Crack.csv",
     flag="psk_crack",
     help_text="Written by psk_crack.sh on the survey device. The file never holds a key.",
+    cell_rules={
+        "Capture": CellRule("choice", PSK_CAPTURES),
+        "Method": CellRule("choice", PSK_METHODS),
+        "Result": CellRule("choice", PSK_RESULTS + (PSK_IN_PROGRESS,), required=True),
+        "CandidatesTried": CellRule("number"),
+        "Seconds": CellRule("number"),
+    },
 )
 
 _NOT_HEX_RE = re.compile(r"[^0-9A-Fa-f]")
@@ -136,14 +153,16 @@ def is_client_equipment(row: Mapping[str, Any]) -> bool:
     """Return ``True`` for a network the client did not declare, broadcast by their own equipment.
 
     With no leases to compare, ``rogue_validate.py`` writes these rows as
-    ``Not validated`` too; the reason column still says what they are.
+    ``Not validated`` too; the reason column still says what they are. It
+    says so as well on a row whose result cannot be read, and the undeclared
+    network is a finding either way.
     """
 
     result = rogue_result(row)
     if result == RESULT_CLIENT_EQUIPMENT:
         return True
     reason = " ".join(str(row.get("RogueReason") or "").lower().split())
-    return result == RESULT_NOT_VALIDATED and reason.startswith(CLIENT_GEAR_REASON_PREFIX)
+    return result in (RESULT_NOT_VALIDATED, None) and reason.startswith(CLIENT_GEAR_REASON_PREFIX)
 
 
 def _rogue_row(row: Mapping[str, Any], **extra: Any) -> Dict[str, Any]:
@@ -225,6 +244,20 @@ def _rogue_values(
     if rows and all(rogue_result(row) == RESULT_NOT_VALIDATED for row in rows):
         values["rogue_validation"] = ROGUE_NOT_POSSIBLE
         return values
+    unread = sum(1 for row in rows if rogue_result(row) is None)
+    compared = validated or any(rogue_result(row) == RESULT_CLIENT_EQUIPMENT for row in rows)
+    if rows and not compared:
+        # No row says a lease was compared. The file cannot be called a validation that found
+        # nothing: with a "Not validated" row it was not possible, and otherwise nothing was read.
+        if unread < len(rows):
+            values["rogue_validation"] = ROGUE_NOT_POSSIBLE
+        if unread:
+            warnings.append(
+                f"{unread} row(s) of the validation file carry no result the file uses "
+                f"({', '.join(_ROGUE_RESULTS.values())}). No row holds a validated result, so validation "
+                "is not recorded as performed."
+            )
+        return values
 
     values["rogue_validation"] = ROGUE_PERFORMED
     probable_bssids = {
@@ -268,6 +301,9 @@ def _rogue_values(
             f"{uncounted} row(s) of the validation file are not validated or carry a result that is not "
             "recognised. They are not counted."
         )
+    if rogue_rows and not validated:
+        # Every apparent rogue went uncounted: there is no "0 confirmed" to report.
+        return values
     values["rogue_confirmed"] = len(confirmed_rows)
     values["rogue_probable"] = len(probable_rows)
     values["rogue_not_found"] = not_found
@@ -309,12 +345,14 @@ def _psk_values(
     if unknown:
         warnings.append(
             f"{unknown} row(s) of the cracking results file carry a result that is not "
-            f"{', '.join(PSK_RESULTS[:-1])} or {PSK_RESULTS[-1]}."
+            f"{', '.join(PSK_RESULTS[:-1])} or {PSK_RESULTS[-1]} (a run that did not finish is one). "
+            "They are not counted as resisted."
         )
-    return {
-        "psk_networks": networks,
-        "psk_recovered_count": sum(1 for network in networks if network["psk_cracked"] == PSK_RECOVERED),
-    }
+    recovered: Optional[int] = sum(1 for network in networks if network["psk_cracked"] == PSK_RECOVERED)
+    if networks and unknown == len(networks):
+        # No row holds a result: "0 recovered" would rest on nothing.
+        recovered = None
+    return {"psk_networks": networks, "psk_recovered_count": recovered}
 
 
 def derive_wireless_extra(

@@ -1173,40 +1173,82 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         dns.update(build_dns_report_values(dns_issues))
         data["workbook_data"] = {**workbook_data, "dns": dns}
 
+    # What a report may read of the record kept for each uploaded File Shares
+    # file. The file's name is typed by whoever uploaded it and is left out.
+    _SHARE_UPLOAD_RECORD_FIELDS = ("rows", "unparsed", "uploaded_by", "uploaded_at", "upload_id")
+
     @staticmethod
     def _apply_share_path_masking(data):
-        """Keep the full path of a file share finding out of everything a template can read.
+        """Let a template read only the client-facing rows of the File Shares files.
 
-        The findings rows are replaced by the masked rows the report prints
-        (``workbook_data.shares.report_rows``); the other share files that
-        carry a path have it masked. The unmasked rows stay on the project
-        and leave only through the full-path export.
+        Every share artifact is replaced by rows built column by column from
+        an allow list (:mod:`ghostwriter.rolodex.share_paths`): the findings
+        by the masked rows the report prints
+        (``workbook_data.shares.report_rows``), the inventory and the
+        sampling summary without their remarks and notes, the errors and
+        cleanup lists without any uploaded text. The same holds for what a
+        share upload wrote into ``workbook_data.shares`` and for the record
+        of the uploaded files. The stored rows stay on the project and leave
+        only through the full-path export.
         """
 
         from ghostwriter.rolodex.share_paths import (
-            SHARE_PATH_ARTIFACT_KEYS,
+            SHARE_ARTIFACT_KEYS,
+            build_share_client_artifacts,
             build_share_report_rows,
-            mask_rows,
+            clean_cleanup_shares,
         )
 
         artifacts = data.get("data_artifacts")
-        if not isinstance(artifacts, dict):
-            return
-        if not any(key in artifacts for key in SHARE_PATH_ARTIFACT_KEYS):
-            return
-        findings = artifacts.get("shares_findings")
         workbook_data = data.get("workbook_data")
-        if isinstance(workbook_data, dict):
+        has_artifacts = isinstance(artifacts, dict) and any(key in artifacts for key in SHARE_ARTIFACT_KEYS)
+
+        if isinstance(workbook_data, dict) and (has_artifacts or isinstance(workbook_data.get("shares"), dict)):
             shares = workbook_data.get("shares")
             shares = dict(shares) if isinstance(shares, dict) else {}
-            shares["report_rows"] = build_share_report_rows(findings if isinstance(findings, list) else [])
+            if has_artifacts:
+                findings = artifacts.get("shares_findings")
+                shares["report_rows"] = build_share_report_rows(findings if isinstance(findings, list) else [])
+            if "cleanup_shares" in shares:
+                shares["cleanup_shares"] = clean_cleanup_shares(shares["cleanup_shares"])
+            if "warnings" in shares:
+                # The coverage notes are sentences built in code; anything else is not a note.
+                notes = shares["warnings"] if isinstance(shares["warnings"], list) else []
+                shares["warnings"] = [note for note in notes if isinstance(note, str)]
             data["workbook_data"] = {**workbook_data, "shares": shares}
+
+        if not isinstance(artifacts, dict):
+            return
         masked = dict(artifacts)
-        masked.pop("shares_findings", None)
-        for key in SHARE_PATH_ARTIFACT_KEYS:
-            if key != "shares_findings" and isinstance(masked.get(key), list):
-                masked[key] = mask_rows(masked[key])
+        if has_artifacts:
+            for key in SHARE_ARTIFACT_KEYS:
+                masked.pop(key, None)
+            masked.update(build_share_client_artifacts(artifacts))
+        ProjectSerializer._apply_share_upload_record_fields(masked)
         data["data_artifacts"] = masked
+
+    @staticmethod
+    def _apply_share_upload_record_fields(artifacts):
+        """Cut the record of each uploaded File Shares file back to the fields a report may read."""
+
+        from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY
+        from ghostwriter.rolodex.scoring.shares import OPTION_ID, SHARES_UPLOADS
+
+        files = artifacts.get(OPTION_UPLOAD_FILES_KEY)
+        if not isinstance(files, dict) or OPTION_ID not in files:
+            return
+        records = files[OPTION_ID] if isinstance(files[OPTION_ID], dict) else {}
+        kept = {}
+        for upload_key in (spec.key for spec in SHARES_UPLOADS):
+            record = records.get(upload_key)
+            if not isinstance(record, dict):
+                continue
+            kept[upload_key] = {
+                field: record[field]
+                for field in ProjectSerializer._SHARE_UPLOAD_RECORD_FIELDS
+                if field in record and isinstance(record[field], (str, int, type(None)))
+            }
+        artifacts[OPTION_UPLOAD_FILES_KEY] = {**files, OPTION_ID: kept}
 
     @staticmethod
     def _collect_dns_responses(raw_responses, workbook_data):

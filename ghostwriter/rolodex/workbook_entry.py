@@ -15,7 +15,14 @@ from ghostwriter.reporting.models import RiskScoreRangeMapping
 from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_SCORE_OVERRIDE_FIELDS
 from ghostwriter.rolodex.models import normalize_project_scoping
 from ghostwriter.rolodex.option_cards import deep_merge, normalize_option_area_payload
-from ghostwriter.rolodex.scoring.overrides import user_label
+from ghostwriter.rolodex.scoring.overrides import (
+    OVERRIDE_HISTORY_KEY,
+    OverrideError,
+    clean_reason,
+    extend_history,
+    history_entry,
+    user_label,
+)
 from ghostwriter.rolodex.scoring.registry import OPTION_SCORERS
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
 
@@ -130,7 +137,10 @@ def _as_decimal(value: Any) -> Optional[Decimal]:
     if value in (None, ""):
         return None
     try:
-        decimal_value = Decimal(str(value)).quantize(_SCORE_PRECISION)
+        decimal_value = Decimal(str(value))
+        if not decimal_value.is_finite():
+            return None
+        decimal_value = decimal_value.quantize(_SCORE_PRECISION)
     except Exception:
         return None
     if decimal_value < _SCORE_MIN:
@@ -1000,6 +1010,20 @@ def _option_names(selection: Optional[Mapping[str, Any]], category: str) -> set:
     return {str(name) for name in names} if isinstance(names, (list, tuple, set)) else set()
 
 
+def _option_note(notes: Optional[Mapping[str, Any]], category: str, option_key: str) -> Any:
+    """Return the reason posted for an option score override, or ``_NO_NOTE`` when none was posted."""
+
+    category_notes = notes.get(category) if isinstance(notes, Mapping) else None
+    if isinstance(category_notes, Mapping) and option_key in category_notes:
+        return category_notes[option_key]
+    return _NO_NOTE
+
+
+_NO_NOTE = object()
+OPTION_SCORE_MIN = Decimal("1")
+OPTION_SCORE_MAX = Decimal("6")
+
+
 def _apply_computed_option_score(
     category_entry: MutableMapping[str, Any],
     option_key: str,
@@ -1009,32 +1033,99 @@ def _apply_computed_option_score(
     reset: bool,
     risk_score_map: Mapping[str, Any],
     user: Any = None,
+    note: Any = _NO_NOTE,
+    category: str = "",
+    raw: Any = None,
 ) -> Optional[Decimal]:
     """Set the score of an option that is scored in code and return it.
 
     The posted value is taken only when the analyst typed it
-    (``overridden``). ``reset`` hands the score back to the computed value.
-    Otherwise the stored score stands, whatever the page posted.
+    (``overridden``), and then only with a reason: a new or changed override
+    without one raises :class:`OverrideError` and nothing is changed. Who
+    and when are stamped here. ``reset`` hands the score back to the
+    computed value. Otherwise the stored score stands, whatever the page
+    posted. Each set, change and reset is added to the entry's history.
     """
 
     entry = category_entry.get(option_key)
     entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
+    field = f"score_override_notes.{category}.{option_key}"
+    label = f"the {option_key.replace('_', ' ')} score"
+    was_override = entry.get("score_source") == "override"
+    previous = _as_decimal(entry.get("score")) if was_override else None
+    previous_note = str(entry.get("score_override_note") or "").strip()
+    now = timezone.now().isoformat(timespec="seconds")
+    if overridden and not reset:
+        # ``posted`` was brought into range on the way here. An override is
+        # taken as typed or not at all: a value that is not a score from 1
+        # to 6 is refused, not rounded into one and not read as a reset.
+        posted = _strict_override_score(raw, label, f"scores.{category}.{option_key}")
     if reset or (overridden and posted is None):
         score = _as_decimal(entry.get("computed_score"))
         entry["score_source"] = "computed"
         entry.pop("score_override_by", None)
         entry.pop("score_override_at", None)
+        entry.pop("score_override_note", None)
+        if was_override:
+            entry[OVERRIDE_HISTORY_KEY] = extend_history(
+                entry.get(OVERRIDE_HISTORY_KEY),
+                [history_entry("option", "reset", _plain_score(previous), None, None, user, now)],
+            )
     elif overridden:
-        score = posted
-        entry["score_source"] = "override"
-        entry["score_override_by"] = user_label(user) or None
-        entry["score_override_at"] = timezone.now().isoformat(timespec="seconds")
+        note_unchanged = note is _NO_NOTE or note is None or (
+            isinstance(note, str) and note.replace("\x00", "").strip() == previous_note
+        )
+        if was_override and previous == posted and note_unchanged:
+            # Nothing new was decided: the stored override stands as it is.
+            score = previous
+        else:
+            reason = clean_reason(None if note is _NO_NOTE else note, field, label)
+            score = posted
+            entry["score_source"] = "override"
+            entry["score_override_note"] = reason
+            entry["score_override_by"] = user_label(user) or None
+            entry["score_override_at"] = now
+            entry[OVERRIDE_HISTORY_KEY] = extend_history(
+                entry.get(OVERRIDE_HISTORY_KEY),
+                [
+                    history_entry(
+                        "option",
+                        "changed" if was_override else "set",
+                        _plain_score(previous),
+                        _plain_score(posted),
+                        reason,
+                        user,
+                        now,
+                    )
+                ],
+            )
     else:
         score = _as_decimal(entry.get("score"))
     entry["score"] = None if score is None else float(score)
     entry["risk"] = _score_to_risk(score, risk_score_map)
     category_entry[option_key] = entry
     return score
+
+
+def _strict_override_score(raw: Any, label: str, field: str) -> Optional[Decimal]:
+    """Return the override typed for an option, ``None`` for an emptied box, or raise."""
+
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    problem = OverrideError(f"An override of {label} must be a number from 1 to 6.", field)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
+        raise problem
+    try:
+        value = Decimal(str(raw).strip())
+    except Exception as exc:
+        raise problem from exc
+    if not value.is_finite() or value < OPTION_SCORE_MIN or value > OPTION_SCORE_MAX:
+        raise problem
+    return value.quantize(_SCORE_PRECISION)
+
+
+def _plain_score(value: Optional[Decimal]) -> Optional[float]:
+    return None if value is None else float(value)
 
 
 def build_workbook_entry_payload(
@@ -1048,6 +1139,7 @@ def build_workbook_entry_payload(
     area_updates: Optional[Mapping[str, Any]] = None,
     score_overrides: Optional[Mapping[str, Any]] = None,
     score_resets: Optional[Mapping[str, Any]] = None,
+    score_override_notes: Optional[Mapping[str, Any]] = None,
     user: Any = None,
 ) -> Dict[str, Any]:
     """Return updated workbook data for inline workbook entry.
@@ -1056,8 +1148,15 @@ def build_workbook_entry_payload(
     scored in code (``rolodex/scoring``) whose score the analyst typed over
     or handed back to the computed value. The page posts every score box on
     every save, so for those options a posted score counts only when the
-    option is named in ``score_overrides``.
+    option is named in ``score_overrides``. ``score_override_notes`` holds,
+    per area and option, the reason for each override; a new or changed
+    override without one raises
+    :class:`~ghostwriter.rolodex.scoring.overrides.OverrideError`, as does a
+    metric override posted in ``areas`` without its reason. Nothing is
+    stored when that happens: the project is not touched by this function.
     """
+
+    from ghostwriter.rolodex.workbook import scoping_option_selected  # pylint: disable=import-outside-toplevel
 
     normalized_workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
     scoping_state = normalize_project_scoping(getattr(project, "scoping", {}))
@@ -1261,15 +1360,23 @@ def build_workbook_entry_payload(
             for option_key, value in option_payload.items():
                 score_value = _as_decimal(value)
                 if computed_options and (category, option_key) in OPTION_SCORERS:
+                    # An option outside the project's scope has no score to
+                    # set: whatever was posted for it is left out.
+                    in_scope = scoping_option_selected(scoping_state, category, option_key)
                     option_scores[option_key] = _apply_computed_option_score(
                         category_entry,
                         option_key,
                         score_value,
-                        overridden=option_key in overridden_options,
-                        reset=option_key in reset_options,
+                        overridden=in_scope and option_key in overridden_options,
+                        reset=in_scope and option_key in reset_options,
                         risk_score_map=risk_score_map,
                         user=user,
+                        note=_option_note(score_override_notes, category, option_key),
+                        category=category,
+                        raw=value,
                     )
+                    if not in_scope:
+                        option_scores.pop(option_key, None)
                     continue
                 option_scores[option_key] = score_value
                 if isinstance(category_entry.get(option_key), Mapping):
@@ -1311,5 +1418,35 @@ def build_workbook_entry_payload(
 
     if grade_updates:
         normalized_workbook.setdefault("report_card", {}).update(grade_updates)
+
+    # Which report card grades the analyst set by hand. A rebuild keeps those
+    # and follows the scores for the rest (scoring/apply.py). Saving grades
+    # marks each one that differs from what the scores give; saving scores
+    # puts the grades back to what the scores give, as it always has.
+    manual_grades = normalized_workbook.get("report_card_manual")
+    manual_grades = {str(key) for key in manual_grades} if isinstance(manual_grades, list) else set()
+    if isinstance(grades, Mapping):
+        stored_grades = normalized_workbook.get("external_internal_grades")
+        stored_grades = stored_grades if isinstance(stored_grades, Mapping) else {}
+        totals = {
+            key: _as_decimal(value.get("total")) for key, value in stored_grades.items() if isinstance(value, Mapping)
+        }
+        for key, value in grades.items():
+            if value in (None, ""):
+                continue
+            if key == "overall":
+                computed_grade = _compute_overall_grade(
+                    category_scores=totals, risk_score_map=risk_score_map, scoping=scoping_state
+                )
+            else:
+                area_entry = stored_grades.get(key)
+                computed_grade = area_entry.get("grade") if isinstance(area_entry, Mapping) else None
+            if str(value) != str(computed_grade or ""):
+                manual_grades.add(str(key))
+            else:
+                manual_grades.discard(str(key))
+        normalized_workbook["report_card_manual"] = sorted(manual_grades)
+    elif category_scores and manual_grades:
+        normalized_workbook["report_card_manual"] = sorted(manual_grades - set(grade_updates))
 
     return normalized_workbook

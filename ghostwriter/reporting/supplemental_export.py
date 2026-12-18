@@ -43,6 +43,21 @@ SHARE_FINDINGS_EXPORT_HEADERS = [
 ]
 
 
+# The full-path findings list is refused above this many rows. No uploaded
+# findings file has ever been allowed more (the present limit on a file is
+# lower), and it is well under the 1,048,576 rows a sheet can hold.
+SHARE_FINDINGS_EXPORT_MAX_ROWS = 250000
+# The longest text a spreadsheet cell holds.
+_MAX_CELL_CHARS = 32767
+
+
+class ShareFindingsExportTooLarge(ValueError):
+    """The stored findings are more than the full-path findings list may hold.
+
+    The message is safe to show: it carries numbers only.
+    """
+
+
 def build_share_findings_export(project) -> Tuple[str, bytes, int]:
     """Return the name, content and row count of the full-path file share findings workbook.
 
@@ -50,18 +65,37 @@ def build_share_findings_export(project) -> Tuple[str, bytes, int]:
     is produced only on request (never by :meth:`SupplementalDocumentBuilder.build`),
     carries a notice in its first row, and every cell is written as text so a
     path that starts with ``=`` is not read as a formula.
+
+    The rows are written in order, one at a time, with the workbook library
+    keeping only the current row in memory. More stored rows than
+    :data:`SHARE_FINDINGS_EXPORT_MAX_ROWS` raise
+    :class:`ShareFindingsExportTooLarge` before anything is written.
     """
 
-    from ghostwriter.rolodex.share_paths import EXPORT_NOTICE, build_share_export_rows
+    from ghostwriter.rolodex.share_paths import EXPORT_NOTICE, iter_share_export_rows
 
     artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
     findings = artifacts.get("shares_findings")
-    rows = build_share_export_rows(findings if isinstance(findings, list) else [])
+    findings = findings if isinstance(findings, list) else []
+    stored = sum(1 for row in findings if isinstance(row, dict))
+    if stored > SHARE_FINDINGS_EXPORT_MAX_ROWS:
+        raise ShareFindingsExportTooLarge(
+            f"The findings list would hold {stored} rows, more than the {SHARE_FINDINGS_EXPORT_MAX_ROWS} one "
+            "export may hold. Nothing was exported."
+        )
 
     output = io.BytesIO()
+    # ``constant_memory`` writes each row out as the next one starts, so the
+    # rows must be written top to bottom. It cannot be combined with
+    # ``in_memory``: the sheet is assembled through a temporary file.
     workbook = Workbook(
         output,
-        {"in_memory": True, "strings_to_formulas": False, "strings_to_urls": False, "strings_to_numbers": False},
+        {
+            "constant_memory": True,
+            "strings_to_formulas": False,
+            "strings_to_urls": False,
+            "strings_to_numbers": False,
+        },
     )
     base_font = {"font_name": "Arial", "font_size": 12}
     notice_format = workbook.add_format({**base_font, "bold": True, "font_color": "#FF0000", "text_wrap": True})
@@ -79,25 +113,27 @@ def build_share_findings_export(project) -> Tuple[str, bytes, int]:
 
     worksheet = workbook.add_worksheet("File Share Findings")
     last_column = len(SHARE_FINDINGS_EXPORT_HEADERS) - 1
-    worksheet.merge_range(0, 0, 0, last_column, EXPORT_NOTICE, notice_format)
     worksheet.set_row(0, 36)
+    worksheet.merge_range(0, 0, 0, last_column, EXPORT_NOTICE, notice_format)
     worksheet.freeze_panes(2, 0)
     widths = [len(header) for header in SHARE_FINDINGS_EXPORT_HEADERS]
     for column, header in enumerate(SHARE_FINDINGS_EXPORT_HEADERS):
         worksheet.write_string(1, column, header, header_format)
-    for row_index, row in enumerate(rows, start=2):
+    row_count = 0
+    for row_index, row in enumerate(iter_share_export_rows(findings), start=2):
         for column, header in enumerate(SHARE_FINDINGS_EXPORT_HEADERS):
-            value = row.get(header) if isinstance(row, dict) else ""
-            text = "" if value is None else str(value)
+            value = row.get(header)
+            text = ("" if value is None else str(value))[:_MAX_CELL_CHARS]
             widths[column] = max(widths[column], min(len(text), 80))
             worksheet.write_string(row_index, column, text, cell_format)
+        row_count += 1
     for column, width in enumerate(widths):
         worksheet.set_column(column, column, width + 2)
     workbook.close()
 
     client_name = getattr(getattr(project, "client", None), "name", "") or "Client"
     file_name = get_valid_filename(f"{client_name}_FileShare-Findings_{timezone.localdate():%Y-%m-%d}.xlsx")
-    return file_name, output.getvalue(), len(rows)
+    return file_name, output.getvalue(), row_count
 
 
 class SupplementalDocumentBuilder:
@@ -146,30 +182,50 @@ class SupplementalDocumentBuilder:
     def _append_option_uploads(self, files: List[Tuple[str, bytes]]) -> None:
         """Add one workbook per scoping option holding the files uploaded on its card.
 
-        Each uploaded file becomes a sheet with the columns its upload keeps.
-        A file whose rows carry the full path of a file share finding is left
-        out: those rows leave only through the full-path export.
+        Each uploaded file becomes a sheet with the columns its upload keeps,
+        less the columns that hold prose (``free_text_headers``): a remark, a
+        note or an error text is not something a client is sent as it was
+        uploaded. A File Shares file is written from its client-facing rows
+        only (the inventory and the sampling summary); its findings, errors
+        and cleanup rows are left out, since their full paths leave only
+        through the full-path export. Every cell is written as text.
         """
 
         from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
         from ghostwriter.rolodex.scoring.apply import definitions_in_scope
-        from ghostwriter.rolodex.share_paths import SHARE_PATH_ARTIFACT_KEYS
+        from ghostwriter.rolodex.share_paths import (
+            SHARE_ARTIFACT_KEYS,
+            SHARE_BUNDLE_ARTIFACT_KEYS,
+            build_share_client_rows,
+            share_client_columns,
+        )
 
         for definition in definitions_in_scope(self.project):
             sheets = []
             for spec in definition.uploads:
-                if spec.fmt == "text" or spec.artifact_key in SHARE_PATH_ARTIFACT_KEYS:
+                if spec.fmt == "text":
+                    continue
+                is_share_file = spec.artifact_key in SHARE_ARTIFACT_KEYS and spec.artifact_subkey is None
+                if is_share_file and spec.artifact_key not in SHARE_BUNDLE_ARTIFACT_KEYS:
                     continue
                 if not upload_present(self.artifacts, spec):
                     continue
                 rows = upload_rows(self.artifacts, spec)
                 if not rows:
                     continue
-                headers = list(spec.required_headers) + list(spec.optional_headers or ())
-                if spec.scope:
-                    scope_header = spec.scope.capitalize()
-                    rows = [{**row, scope_header: row.get("_scope", "")} for row in rows]
-                    headers = [scope_header] + headers
+                if is_share_file:
+                    headers = list(share_client_columns(spec.artifact_key))
+                    rows = build_share_client_rows(spec.artifact_key, rows)
+                else:
+                    headers = self._client_headers(spec)
+                    if spec.scope:
+                        scope_header = spec.scope.capitalize()
+                        headers = [scope_header] + headers
+                        rows = [{**row, scope_header: row.get("_scope", "")} for row in rows]
+                    # Only the listed columns: nothing else a stored row holds is written.
+                    rows = [{header: self._extract_cell_value(row, header) for header in headers} for row in rows]
+                if not headers:
+                    continue
                 # A sheet name may not hold these characters, repeat, or pass 31.
                 name = re.sub(r"[\[\]:*?/\\]", " ", spec.label).strip()[:31] or spec.key[:31]
                 if name.lower() in {sheet["name"].lower() for sheet in sheets}:
@@ -177,6 +233,14 @@ class SupplementalDocumentBuilder:
                 sheets.append({"name": name, "headers": headers, "rows": rows})
             if sheets:
                 files.append((f"{self.client_name} {definition.label}.xlsx", self._create_workbook(sheets)))
+
+    @staticmethod
+    def _client_headers(spec) -> List[str]:
+        """Return the columns of an uploaded file that an ordinary export may hold: all but its prose."""
+
+        prose = {str(header).strip().lower() for header in (getattr(spec, "free_text_headers", None) or ())}
+        listed = list(spec.required_headers) + list(spec.optional_headers or ())
+        return [header for header in listed if str(header).strip().lower() not in prose]
 
     def _create_workbook(self, sheets: Sequence[Dict[str, Any]]) -> bytes:
         output = io.BytesIO()

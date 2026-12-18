@@ -52,6 +52,7 @@ SAMPLE_CONTEXT: Dict[str, Any] = {
         "has_ad": True,
         "has_m365": True,
         "gpp_passwords_raised": False,
+        "gpp_passwords_cap_domains": [],
         "virt_backup_in_ad": 3,
         "entra_connect_found": True,
         "vsphere_default_admin_group": False,
@@ -242,7 +243,6 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
     },
     "entra_identity": {
         "baseline_not_compliant": 4,
-        "baseline_unknown": 1,
         "privileged_synced_accounts": 2,
         "high_priv_apps": 3,
         "not_mfa_capable": 18,

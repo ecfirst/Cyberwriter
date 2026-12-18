@@ -101,6 +101,7 @@ from ghostwriter.rolodex.models import (
     ObjectiveStatus,
     Project,
     ProjectArtifactFile,
+    ProjectBusyError,
     ProjectDataFile,
     ProjectAssignment,
     ProjectContact,
@@ -124,7 +125,9 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     ATTACK_PATHS_COUNT_FUNCTIONS,
     ATTACK_PATHS_DOMAIN_FILTERED_KEYS,
     ATTACK_PATHS_CONTEXT_LABELS,
+    ATTACK_PATHS_NEW_CELL_RULES,
     ATTACK_PATHS_NEW_CSV_HEADER_MAP,
+    ATTACK_PATHS_NEW_FREE_TEXT_HEADERS,
     ATTACK_PATHS_NEW_FILE_HINTS,
     ATTACK_PATHS_NEW_METRIC_LABELS,
     ATTACK_PATHS_NEW_RUBRIC,
@@ -192,17 +195,21 @@ from ghostwriter.rolodex.workbook import _slugify_identifier, scoping_option_sel
 from ghostwriter.rolodex.workbook_entry import OSINT_FIELDS, build_workbook_entry_payload
 from ghostwriter.rolodex.option_cards import build_option_cards, upload_allowed
 from ghostwriter.rolodex.option_uploads import (
+    MAX_LEGACY_BYTES,
     UploadError,
     clean_scope,
     decode_upload_bytes,
     parse_delimited_text,
+    read_bounded,
     read_upload,
     remove_upload,
     store_upload,
 )
 from ghostwriter.rolodex.scoring import registry as option_registry
-from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+from ghostwriter.rolodex.scoring.overrides import OverrideError
+from ghostwriter.rolodex.scoring.apply import definitions_in_scope, drop_imported_overrides
 from ghostwriter.rolodex.scoring.context import build_scoring_context
+from ghostwriter.rolodex.scoring.types import UploadSpec
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
 from ghostwriter.rolodex.risk import build_project_risk_summary
@@ -1081,6 +1088,67 @@ _METRICS_KEYS_SUMMARY_ONLY = frozenset(NEXPOSE_METRICS_LABELS.keys()) | {
 }
 
 
+PROJECT_BUSY_MESSAGE = (
+    "Another change to this project's data is still being saved. Nothing was changed; try again in a moment."
+)
+
+
+def _lock_project_data(project) -> bool:
+    """Lock ``project``'s data for this request and reload it as stored now.
+
+    Returns ``False`` when another request holds the lock for too long. See
+    :meth:`Project.lock_for_data_update` for why every change to the
+    project's uploaded data or workbook values starts here.
+    """
+
+    try:
+        project.lock_for_data_update()
+    except ProjectBusyError:
+        return False
+    return True
+
+
+_ATTACK_PATHS_UPLOAD_SPECS: Dict[str, UploadSpec] = {}
+
+
+def _attack_paths_upload_spec(metric: str) -> UploadSpec:
+    """Describe one of the newer Active Directory Attack Paths files as an option upload."""
+
+    spec = _ATTACK_PATHS_UPLOAD_SPECS.get(metric)
+    if spec is None:
+        spec = UploadSpec(
+            key=metric,
+            label=metric,
+            artifact_key="ad_attack_paths",
+            required_headers=tuple(ATTACK_PATHS_NEW_CSV_HEADER_MAP[metric].values()),
+            cell_rules=ATTACK_PATHS_NEW_CELL_RULES.get(metric, {}),
+            free_text_headers=ATTACK_PATHS_NEW_FREE_TEXT_HEADERS.get(metric, ()),
+        )
+        _ATTACK_PATHS_UPLOAD_SPECS[metric] = spec
+    return spec
+
+
+def _save_processed_cards(project, required_file_lookup, processed_cards):
+    """Store what building the processed-data cards added to the project's artifacts.
+
+    Building the cards can fill in artifacts that were missing. This runs
+    while a page is being drawn, from a copy of the project read earlier, so
+    saving that copy could undo an upload made since. The project's data is
+    locked and reloaded instead, and the cards are built again from what is
+    stored now. When the lock is not free the page is drawn from the copy it
+    has and nothing is saved; the next page load tries again.
+    """
+
+    if not _lock_project_data(project):
+        return processed_cards
+    artifacts = normalize_nexpose_artifacts_map(project.data_artifacts or {})
+    project.data_artifacts = artifacts
+    processed_cards, artifacts_updated = _build_processed_cards(project, artifacts, required_file_lookup)
+    if artifacts_updated:
+        project.save(update_fields=["data_artifacts"])
+    return processed_cards
+
+
 def _strip_large_unused_artifacts(
     value: Any,
     *,
@@ -1690,7 +1758,7 @@ def update_project_badges(request, pk):
         project_instance, artifacts, required_file_lookup
     )
     if artifacts_updated:
-        project_instance.save(update_fields=["data_artifacts"])
+        processed_cards = _save_processed_cards(project_instance, required_file_lookup, processed_cards)
 
     html = render_to_string(
         "snippets/project_nav_tabs.html",
@@ -2177,6 +2245,9 @@ class ProjectStatusToggle(RoleBasedAccessControlMixin, SingleObjectMixin, View):
 
     def post(self, *args, **kwargs):
         obj = self.get_object()
+        # Only the one field is written below. A whole-row save from here
+        # would write back the uploaded evidence and workbook values as this
+        # request first read them, undoing a change saved since.
         try:
             if obj.complete:
                 obj.complete = False
@@ -2194,7 +2265,7 @@ class ProjectStatusToggle(RoleBasedAccessControlMixin, SingleObjectMixin, View):
                     "status": "Complete",
                     "toggle": 1,
                 }
-            obj.save()
+            obj.save(update_fields=["complete"])
             logger.info(
                 "Toggled status of %s %s by request of %s",
                 obj.__class__.__name__,
@@ -3559,7 +3630,8 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         )
         _log_memory_checkpoint("after _build_processed_cards")
         if artifacts_updated:
-            object.save(update_fields=["data_artifacts"])
+            processed_cards = _save_processed_cards(object, required_file_lookup, processed_cards)
+            ctx["project_data_artifacts_json"] = _strip_large_unused_artifacts(object.data_artifacts or {})
         ctx["processed_data_cards"] = processed_cards
         cap_payload = object.cap if isinstance(object.cap, dict) else {}
         nexpose_section = cap_payload.get("nexpose") if isinstance(cap_payload, dict) else None
@@ -3690,6 +3762,9 @@ class ProjectWorkbookUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect(self.get_success_url())
 
         if request.POST.get("clear_workbook"):
             if project.workbook_file:
@@ -3731,7 +3806,17 @@ class ProjectWorkbookUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
             project.workbook_file = workbook_file
             project.workbook_data = parsed
             project.data_responses = ensure_data_responses_defaults({})
-            project.save()
+            if project.is_ca_model:
+                # An imported workbook replaces the typed values. It cannot
+                # carry a score override, who made one or why: those are
+                # decided in the project, with a reason. The scores worked
+                # out from the uploaded evidence are worked out again here,
+                # so none is taken from the file.
+                project.workbook_data = drop_imported_overrides(project.workbook_data)
+                project.save()
+                project.rebuild_data_artifacts(changed_file_ids=set())
+            else:
+                project.save()
             messages.success(request, "Workbook uploaded successfully.")
         else:
             error_message = form.errors.as_text()
@@ -3763,7 +3848,10 @@ class ProjectShareFindingsExport(RoleBasedAccessControlMixin, SingleObjectMixin,
         return ForbiddenJsonResponse()
 
     def post(self, request, *args, **kwargs):
-        from ghostwriter.reporting.supplemental_export import build_share_findings_export
+        from ghostwriter.reporting.supplemental_export import (
+            ShareFindingsExportTooLarge,
+            build_share_findings_export,
+        )
 
         project = self.get_object()
         artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
@@ -3773,7 +3861,11 @@ class ProjectShareFindingsExport(RoleBasedAccessControlMixin, SingleObjectMixin,
                 {"error": "No file share findings have been uploaded for this project."}, status=404
             )
 
-        file_name, content, row_count = build_share_findings_export(project)
+        try:
+            file_name, content, row_count = build_share_findings_export(project)
+        except ShareFindingsExportTooLarge as exc:
+            # Nothing was produced, so nothing is logged as exported.
+            return JsonResponse({"error": str(exc)}, status=413)
         ShareFindingsExportLog.objects.create(
             project=project,
             user=request.user,
@@ -4613,7 +4705,17 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
     def _parse_ad_csv(upload, required_headers: dict[str, str]) -> tuple[
         Optional[list[dict[str, str]]], Optional[str]
     ]:
-        content = decode_upload_bytes(upload.read())
+        """Read one of the older Active Directory CSV files to the named columns.
+
+        These files predate the option uploads and are read as they always
+        were. The read is bounded like any other upload.
+        """
+
+        try:
+            raw_bytes = read_bounded(upload, MAX_LEGACY_BYTES)
+        except UploadError as exc:
+            return None, str(exc)
+        content = decode_upload_bytes(raw_bytes)
         if content is None:
             return None, "Unable to read the uploaded CSV file."
         return parse_delimited_text(content, required_headers)
@@ -5325,14 +5427,22 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         )
 
     def _handle_option_upload(self, request, project):
-        """Store a file uploaded from an option card (rolodex/option_uploads.py)."""
+        """Store a file uploaded from an option card (rolodex/option_uploads.py).
+
+        The file is read and checked first, against the project as this
+        request found it. Only then is the project's data locked and
+        reloaded, and the upload checked again against the scope and the
+        evidence the project holds at that moment, so nothing is decided
+        from values another request has since replaced. A file that is
+        refused at any step leaves the project exactly as it was.
+        """
 
         upload = request.FILES.get("option_upload")
         if not upload:
             return JsonResponse({"error": "No file provided."}, status=400)
-        definition, spec, error = self._resolve_option_upload(
-            project, request.POST.get("option"), request.POST.get("upload_key")
-        )
+        option_id = request.POST.get("option")
+        upload_key = request.POST.get("upload_key")
+        definition, spec, error = self._resolve_option_upload(project, option_id, upload_key)
         if error:
             return JsonResponse({"error": error}, status=400)
 
@@ -5347,18 +5457,32 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         try:
             parsed = read_upload(upload, spec)
         except UploadError as exc:
-            return JsonResponse({"error": str(exc)}, status=400)
+            return JsonResponse({"error": str(exc)}, status=exc.status)
+
+        if not _lock_project_data(project):
+            return JsonResponse({"error": PROJECT_BUSY_MESSAGE}, status=409)
+        if not project.user_can_edit(request.user):
+            return JsonResponse({"error": "You do not have permission to modify that project."}, status=403)
+        # The scope may have changed while the file was being read.
+        definition, current_spec, error = self._resolve_option_upload(project, option_id, upload_key)
+        if error or current_spec is not spec:
+            return JsonResponse(
+                {"error": error or "This file is not part of the project's scope."}, status=400
+            )
 
         artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
-        store_upload(
-            artifacts,
-            definition.option_id,
-            spec,
-            parsed,
-            file_name=upload.name,
-            scope=scope,
-            user=request.user,
-        )
+        try:
+            store_upload(
+                artifacts,
+                definition.option_id,
+                spec,
+                parsed,
+                file_name=upload.name,
+                scope=scope,
+                user=request.user,
+            )
+        except UploadError as exc:
+            return JsonResponse({"error": str(exc)}, status=exc.status)
         project.data_artifacts = artifacts
         return self._option_upload_response(project)
 
@@ -5396,9 +5520,20 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 {"error": "Invalid AD Attack Paths metric provided."}, status=400
             )
 
-        rows, error_message = self._parse_ad_csv(upload, ATTACK_PATHS_CSV_HEADER_MAP[metric])
-        if error_message:
-            return JsonResponse({"error": error_message}, status=400)
+        if metric in ATTACK_PATHS_NEW_CSV_HEADER_MAP:
+            # The files added with the Profile, Depth and Size model are read
+            # like an option card's files: bounded, every row whole, no
+            # column named twice, and each deciding column holding one of
+            # the words its file uses. A file that fails any of that is
+            # refused, never scored as "nothing found".
+            try:
+                rows = read_upload(upload, _attack_paths_upload_spec(metric))["rows"]
+            except UploadError as exc:
+                return JsonResponse({"error": str(exc)}, status=exc.status)
+        else:
+            rows, error_message = self._parse_ad_csv(upload, ATTACK_PATHS_CSV_HEADER_MAP[metric])
+            if error_message:
+                return JsonResponse({"error": error_message}, status=400)
 
         if metric in ATTACK_PATHS_DOMAIN_FILTERED_KEYS:
             # These files hold every domain of the forest. Keep this domain's
@@ -5810,6 +5945,25 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
+        if "option_upload" in request.FILES:
+            # Reads its file before it takes the lock: see the handler.
+            return self._handle_option_upload(request, project)
+        # Every other change here reads the project's stored data, changes it
+        # and saves it back: take the project's data lock first and work from
+        # what is stored now, so two requests cannot undo each other.
+        if not _lock_project_data(project):
+            return JsonResponse({"error": PROJECT_BUSY_MESSAGE}, status=409)
+        if not project.user_can_edit(request.user):
+            return JsonResponse({"error": "You do not have permission to modify that project."}, status=403)
+        try:
+            return self._post_locked(request, project)
+        except OverrideError as exc:
+            # A score override that cannot be accepted (no reason given, say)
+            # refuses the whole save: nothing of it is kept.
+            transaction.set_rollback(True)
+            return JsonResponse({"error": str(exc), "field": exc.field}, status=400)
+
+    def _post_locked(self, request, project):
         if request.FILES:
             if "dns_csv" in request.FILES:
                 return self._handle_dns_csv_upload(request, project)
@@ -6350,9 +6504,6 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
 
             if "attack_paths_csv" in request.FILES:
                 return self._handle_attack_paths_csv_upload(request, project)
-
-            if "option_upload" in request.FILES:
-                return self._handle_option_upload(request, project)
 
             if "password_csv" in request.FILES:
                 return self._handle_password_csv_upload(request, project)
@@ -7243,6 +7394,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             area_updates=area_updates_payload,
             score_overrides=payload.get("score_overrides"),
             score_resets=payload.get("score_resets"),
+            score_override_notes=payload.get("score_override_notes"),
             user=request.user,
         )
 
@@ -7397,6 +7549,9 @@ class ProjectDataFileUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
         redirect_url = (request.POST.get("redirect_url") or "").strip()
         if not redirect_url:
             redirect_url = self.get_success_url()
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect(redirect_url)
         form = ProjectDataFileForm(request.POST, request.FILES)
         if form.is_valid():
             data_file = form.save(commit=False)
@@ -7713,6 +7868,25 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
         payload = metrics_map.get(domain_key)
 
         if not payload:
+            # The missing metrics are worked out and stored below. Do that
+            # from what is stored now, under the project's data lock, so the
+            # save cannot undo an upload made since this request began.
+            if not _lock_project_data(project):
+                messages.error(request, PROJECT_BUSY_MESSAGE)
+                return HttpResponseRedirect(self.get_success_url(project))
+            artifacts = project.data_artifacts or {}
+            endpoint_artifacts = artifacts.get("endpoint") if isinstance(artifacts, dict) else None
+            if not isinstance(endpoint_artifacts, dict):
+                messages.error(request, "No endpoint data file is available for download.")
+                return HttpResponseRedirect(self.get_success_url(project))
+            metrics_map = (
+                endpoint_artifacts.get("metrics")
+                if isinstance(endpoint_artifacts.get("metrics"), dict)
+                else {}
+            )
+            payload = metrics_map.get(domain_key)
+
+        if not payload:
             domains = endpoint_artifacts.get("domains") if isinstance(endpoint_artifacts.get("domains"), list) else []
             for record in domains:
                 if not isinstance(record, dict):
@@ -7890,6 +8064,9 @@ class ProjectNexposeDistilledUpdate(RoleBasedAccessControlMixin, SingleObjectMix
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect(self.get_success_url())
         distilled_selected = bool(request.POST.get("nexpose_distilled"))
         project_cap = dict(project.cap or {})
         nexpose_section = project_cap.get("nexpose")
@@ -7923,6 +8100,9 @@ class ProjectIPArtifactUpload(RoleBasedAccessControlMixin, SingleObjectMixin, Vi
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect(self.get_success_url())
         form = self.form_class(request.POST, request.FILES)
         if form.is_valid():
             ip_type = form.cleaned_data["ip_type"]
@@ -8084,9 +8264,15 @@ class ProjectDataFileDelete(RoleBasedAccessControlMixin, SingleObjectMixin, View
         data_file = self.object
         if data_file is None:
             return self._handle_missing_file(request)
+        project = data_file.project
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            redirect_url = self.get_success_url()
+            if request.headers.get("x-requested-with") == "XMLHttpRequest":
+                return JsonResponse({"success": False, "redirect_url": redirect_url}, status=409)
+            return redirect(redirect_url)
         if data_file.file:
             data_file.file.delete(save=False)
-        project = data_file.project
         artifact_key = _XML_REQUIREMENT_LABEL_TO_ARTIFACT_KEY.get(data_file.requirement_label)
         data_file.delete()
         if artifact_key:
@@ -8122,6 +8308,9 @@ class ProjectDataResponsesUpdate(RoleBasedAccessControlMixin, SingleObjectMixin,
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect(self.get_success_url())
         project_type_name = getattr(getattr(project, "project_type", None), "project_type", None)
         scoping_state = normalize_project_scoping(getattr(project, "scoping", {}))
         questions, _ = build_data_configuration(
@@ -8351,11 +8540,33 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
 
     def post(self, request, *args, **kwargs):
         self.object = self.get_object()
+        # This form saves the whole project, the uploaded evidence and the
+        # workbook values with it. It takes the project's data lock and works
+        # from what is stored now, so it cannot undo an upload or a workbook
+        # save made while the form was open in this request.
+        if not _lock_project_data(self.object):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect("rolodex:project_update", pk=self.object.pk)
+        self._scope_before = self._scope_snapshot(self.object)
         form = self.get_form()
         self.assignments = ProjectAssignmentFormSet(request.POST, prefix="assign", instance=self.object)
         if form.is_valid() and self.assignments.is_valid():
             return self.form_valid(form)
         return self.form_invalid(form)
+
+    @staticmethod
+    def _scope_snapshot(project):
+        """What decides which options a project is scored on, in a form that can be compared."""
+
+        return json.dumps(
+            [
+                getattr(project, "project_type_id", None),
+                normalize_project_scoping(getattr(project, "scoping", {})),
+                getattr(project, "ca_scope", None),
+            ],
+            sort_keys=True,
+            default=str,
+        )
 
     def form_valid(self, form):
         try:
@@ -8363,6 +8574,13 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
                 # Save the parent form – will rollback if a child fails validation
                 obj = form.save(commit=False)
                 obj.save()
+                # On a project scoped by profile, depth and size, the grades
+                # follow the scope: an option taken out of it must stop
+                # counting at once, not at the next upload. The results are
+                # worked out again here, in the transaction that saves the
+                # scope, so the two are stored together or not at all.
+                scope_changed = getattr(self, "_scope_before", None) != self._scope_snapshot(obj)
+                rebuilt = False
                 # A change of scope or of type can change which firewall
                 # audits are read. The results are read again from the
                 # uploaded report in this same transaction. If that fails the
@@ -8371,6 +8589,7 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
                 # firewall report can be read.
                 try:
                     if obj.refresh_stale_firewall_artifacts():
+                        rebuilt = True
                         logger.info("Rebuilt firewall results for project %s after a scope change", obj.pk)
                 except FirewallArtifactsError as exc:
                     logger.warning("Firewall results for project %s are out of date: %s", obj.pk, exc)
@@ -8381,6 +8600,12 @@ class ProjectUpdate(RoleBasedAccessControlMixin, UpdateView):
                         "generating a report.",
                         extra_tags="alert-warning",
                     )
+                if scope_changed and obj.is_ca_model:
+                    if rebuilt:
+                        # The firewall rebuild worked on its own copy of the project.
+                        obj.refresh_from_db(fields=["workbook_data", "data_artifacts", "data_responses", "cap"])
+                    else:
+                        obj.rebuild_data_artifacts(changed_file_ids=set())
                 try:
                     self.assignments.save()
                     form.save_m2m()
@@ -8505,6 +8730,16 @@ class ProjectComponentsUpdate(RoleBasedAccessControlMixin, UpdateView):
     def get_success_url(self):
         messages.success(self.request, "Project components successfully saved.", extra_tags="alert-success")
         return reverse("rolodex:project_detail", kwargs={"pk": self.object.pk})
+
+    def post(self, request, *args, **kwargs):
+        # This form saves the whole project row. The project's data lock is
+        # taken first, so what the form then loads and writes back is what
+        # is stored now, and no upload or workbook save can land in between.
+        project = self.get_object()
+        if not _lock_project_data(project):
+            messages.error(request, PROJECT_BUSY_MESSAGE)
+            return redirect("rolodex:project_detail", pk=project.pk)
+        return super().post(request, *args, **kwargs)
 
     def form_valid(self, form):
         # Get form context data – used for validation of inline forms

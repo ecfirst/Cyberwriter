@@ -26,7 +26,9 @@ from ghostwriter.rolodex.scoring.shares import (
     derive_shares,
     score_shares,
 )
+from ghostwriter.rolodex.scoring.context import set_attack_path_cap_facts
 from ghostwriter.rolodex.scoring.types import OptionDefinition
+from ghostwriter.rolodex.share_paths import HOST_PLACEHOLDER, SHARE_PLACEHOLDER
 from ghostwriter.rolodex.tests.test_scoring_registry import ca_project, registered
 
 DEFINITION = DEFINITIONS[0]
@@ -572,6 +574,13 @@ class CoverageTests(SimpleTestCase):
                 "2 hosts could not be reached.",
                 "The shares of a host could not be listed 1 time (errors while enumerating).",
                 "1 share is a DFS referral and needs manual verification.",
+                # What each count could not cover: the DFS referral, and an administrative share left untested.
+                "Read access could not be judged for 1 of 4 standard shares (not tested, an error or a DFS "
+                "referral). The count of those found readable covers the rest.",
+                "Read access could not be judged for 1 of 3 administrative shares (not tested, an error or a "
+                "DFS referral). The count of those found readable covers the rest.",
+                "Write access could not be judged for 1 of 4 standard shares (not tested, an error or a DFS "
+                "referral). The count of those found writable covers the rest.",
                 "2 of 3 sampled shares were cut short by a depth, entry, file-count or time limit. A share "
                 "that was cut short and has no findings was not fully sampled; it is not clean.",
             ],
@@ -761,6 +770,447 @@ class UploadContractTests(SimpleTestCase):
         )
 
 
+class CellRuleTests(SimpleTestCase):
+    """What each column of the five files may hold (section 4 of the scoring spec)."""
+
+    BY_KEY = {spec.key: spec for spec in DEFINITION.uploads}
+    INVENTORY_HEADER = "Host,Share,ShareClass,Type,Tested,RegularRead,RegularWrite"
+    FINDINGS_HEADER = "Host,Share,Path,Stage,Category,RuleID,MatchCount,SizeBytes,Modified"
+
+    def read(self, text, key):
+        upload = SimpleUploadedFile("rows.csv", text.encode("utf-8"), content_type="text/csv")
+        return option_uploads.read_upload(upload, self.BY_KEY[key])["rows"]
+
+    def refused(self, text, key, *named):
+        with self.assertRaises(option_uploads.UploadError) as raised:
+            self.read(text, key)
+        message = str(raised.exception)
+        for name in named:
+            self.assertIn(name, message)
+        return message
+
+    def rule(self, key, column):
+        return self.BY_KEY[key].cell_rules[column]
+
+    def test_words_are_the_ones_the_spec_lists(self):
+        words = {
+            ("shares", "ShareClass"): ("Standard", "Admin", "System"),
+            ("shares", "Type"): ("Disk", "Printer", "Device", "IPC", "Unknown"),
+            ("shares", "Tested"): ("Yes", "No"),
+            ("shares", "RegularRead"): ("Yes", "No", "Manual", "Error"),
+            ("shares", "RegularWrite"): ("Yes", "No", "Not Tested"),
+            ("shares", "EnumeratedAs"): ("admin", "regular"),
+            ("shares", "Expected"): ("Yes", "No"),
+            ("findings", "Stage"): ("filename", "content"),
+            ("findings", "Category"): ("Credential", "PHI", "PII", "SensitiveFile"),
+            ("summary", "Truncated"): ("Yes", "No"),
+            ("errors", "Stage"): ("reachability", "enumerate", "read", "write", "sample"),
+        }
+        for (key, column), choices in words.items():
+            with self.subTest(file=key, column=column):
+                rule = self.rule(key, column)
+                self.assertEqual((rule.kind, rule.choices), ("choice", choices))
+        rule_ids = self.rule("findings", "RuleID")
+        self.assertEqual(rule_ids.kind, "choice")
+        self.assertEqual(
+            sorted(rule_ids.choices),
+            sorted(
+                (
+                    "F-KEEPASS F-PRIVKEY F-CREDNAME F-CONFIG F-DIRDUMP C-PASSASSIGN C-CONNSTR C-NETUSE "
+                    "C-PSSECURE C-PRIVKEY C-AWSKEY C-CPASSWORD C-BEARER F-PHINAME C-MRN C-DOB C-HL7 C-PATIENT "
+                    "C-SSN C-CARD F-BACKUP F-DISK F-MAIL"
+                ).split()
+            ),
+        )
+
+    def test_counts_sizes_and_dates_are_typed(self):
+        kinds = {
+            ("shares", "RegularEntries"): "count",
+            ("shares", "AdminEntries"): "count",
+            ("findings", "MatchCount"): "count",
+            ("findings", "SizeBytes"): "number",
+            ("findings", "Modified"): "date",
+            ("summary", "EntriesListed"): "count",
+            ("summary", "FilesOpened"): "count",
+            ("summary", "CredentialFindings"): "count",
+            ("summary", "PHIFindings"): "count",
+            ("summary", "PIIFindings"): "count",
+            ("summary", "SensitiveFileFindings"): "count",
+            ("summary", "AccessDeniedDirs"): "count",
+            ("summary", "Seconds"): "number",
+        }
+        for (key, column), kind in kinds.items():
+            with self.subTest(file=key, column=column):
+                self.assertEqual(self.rule(key, column).kind, kind)
+
+    def test_cells_every_row_must_have(self):
+        required = {
+            "shares": ["Host", "Share", "ShareClass", "Type", "Tested", "RegularWrite"],
+            "findings": ["Host", "Share", "Path", "Stage", "Category", "RuleID", "MatchCount"],
+            "summary": ["Host", "Share", "Truncated"],
+            # An error about a whole host has no share.
+            "errors": ["Host", "Stage"],
+            "cleanup": ["Host", "Share", "Path"],
+        }
+        for key, columns in required.items():
+            spec = self.BY_KEY[key]
+            self.assertEqual([name for name, rule in spec.cell_rules.items() if rule.required], columns, key)
+            listed = set(spec.required_headers) | set(spec.optional_headers)
+            self.assertTrue(set(spec.cell_rules) <= listed, key)
+        # Blank on a share that was not tested.
+        self.assertFalse(self.rule("shares", "RegularRead").required)
+
+    def test_prose_columns_are_marked(self):
+        self.assertEqual(
+            {key: spec.free_text_headers for key, spec in self.BY_KEY.items()},
+            {"shares": ("Remark", "Notes"), "findings": (), "summary": (), "errors": ("Error",), "cleanup": ()},
+        )
+        for spec in DEFINITION.uploads:
+            for header in spec.free_text_headers:
+                self.assertNotIn(header, spec.cell_rules)
+
+    # The two files of the review.
+
+    def test_a_row_with_too_few_cells_is_refused(self):
+        self.refused(self.INVENTORY_HEADER + "\nFS,Team,standard,disk,Yes\n", "shares")
+
+    def test_a_column_named_twice_is_refused(self):
+        self.refused(self.INVENTORY_HEADER + ",RegularRead\nFS,Team,standard,disk,Yes,Yes,No,No\n", "shares")
+        self.refused(self.INVENTORY_HEADER + ", regularread \nFS,Team,standard,disk,Yes,Yes,No,No\n", "shares")
+
+    def test_a_row_with_too_many_cells_is_refused(self):
+        self.refused(self.INVENTORY_HEADER + "\nFS,Team,standard,disk,Yes,Yes,No,Yes\n", "shares")
+
+    def test_a_word_the_tool_does_not_write_is_refused_and_not_repeated(self):
+        cases = {
+            "ShareClass": "FS,Team,Hidden-zq,Disk,Yes,Yes,No",
+            "Type": "FS,Team,Standard,Folder-zq,Yes,Yes,No",
+            "Tested": "FS,Team,Standard,Disk,Maybe-zq,Yes,No",
+            "RegularRead": "FS,Team,Standard,Disk,Yes,True-zq,No",
+            "RegularWrite": "FS,Team,Standard,Disk,Yes,Yes,Unknown-zq",
+        }
+        for column, row in cases.items():
+            with self.subTest(column=column):
+                message = self.refused(self.INVENTORY_HEADER + "\n" + row + "\n", "shares", column)
+                self.assertNotIn("zq", message)
+
+    def test_a_blank_in_a_cell_every_row_must_have_is_refused(self):
+        rows = (",Team,Standard,Disk,Yes,Yes,No", "FS,,Standard,Disk,Yes,Yes,No", "FS,Team,Standard,Disk,Yes,Yes,")
+        for row in rows:
+            with self.subTest(row=row):
+                self.refused(self.INVENTORY_HEADER + "\n" + row + "\n", "shares")
+
+    def test_findings_cells_are_checked(self):
+        good = "FS01,Dept,HR\\a.csv,content,PII,C-SSN,2,900,2026-02-03 04:05:06"
+        self.assertEqual(len(self.read(self.FINDINGS_HEADER + "\n" + good + "\n", "findings")), 1)
+        bad = {
+            "Stage": good.replace(",content,", ",opened,"),
+            "Category": good.replace(",PII,", ",Secret,"),
+            "RuleID": good.replace(",C-SSN,", ",C-NEWRULE,"),
+            "MatchCount": good.replace(",2,900,", ",two,900,"),
+            "SizeBytes": good.replace(",2,900,", ",2,-900,"),
+            "Modified": good.replace("2026-02-03 04:05:06", "HR/Reviews/Smith"),
+            "Path": good.replace("HR\\a.csv", ""),
+        }
+        for column, row in bad.items():
+            with self.subTest(column=column):
+                message = self.refused(self.FINDINGS_HEADER + "\n" + row + "\n", "findings", column)
+                self.assertNotIn("Smith", message)
+
+    def test_summary_and_errors_cells_are_checked(self):
+        self.refused("Host,Share,Truncated\nFS01,Dept,Partly\n", "summary", "Truncated")
+        self.refused("Host,Share,Truncated\nFS01,Dept,\n", "summary", "Truncated")
+        self.refused("Host,Share,Truncated,FilesOpened\nFS01,Dept,Yes,-3\n", "summary", "FilesOpened")
+        self.refused("Host,Share,Stage,Error\nFS01,Dept,listing,denied\n", "errors", "Stage")
+        self.refused("Host,Share,Stage,Error\n,Dept,read,denied\n", "errors", "Host")
+        rows = self.read("Host,Share,Stage,Error\nFS09,,reachability,unreachable\nFS01,Dept,sample,\n", "errors")
+        self.assertEqual(len(rows), 2)
+
+    def test_files_that_hold_nothing_are_valid(self):
+        self.assertEqual(self.read(self.INVENTORY_HEADER + "\n", "shares"), [])
+        self.assertEqual(self.read(self.FINDINGS_HEADER + "\n", "findings"), [])
+        self.assertEqual(self.read("Host,Share,Truncated\n", "summary"), [])
+        self.assertEqual(self.read("Host,Share,Stage,Error\n", "errors"), [])
+        self.assertEqual(self.read("Host,Share,Path\n", "cleanup"), [])
+
+    def test_words_are_read_without_regard_to_case_or_spacing(self):
+        rows = self.read(self.INVENTORY_HEADER + "\nFS,Team,STANDARD,disk,yes,YES,not tested\n", "shares")
+        values, result = run(build(rows))
+        self.assertEqual(values["readable_shares"], 1)
+        self.assertEqual(result.metric_scores["readable_shares"], 2)
+
+
+class AnswerTests(SimpleTestCase):
+    """Shown, refused when tested, and not known are three things. Only the first two are answers."""
+
+    def scores(self, artifacts, context=None):
+        return run(artifacts, context)[1].metric_scores
+
+    def raised(self, artifacts, context=None):
+        values, result = run(artifacts, context or {})
+        return cap_shares(values, result, artifacts, context or {})
+
+    # The two files of the review, as rows stored before such files were refused.
+
+    def test_blank_read_and_write_cells_are_not_a_clean_result(self):
+        row = {"Host": "FS", "Share": "Team", "ShareClass": "standard", "Type": "disk", "Tested": "Yes",
+               "RegularRead": "", "RegularWrite": ""}
+        artifacts = build([row])
+        values, result = run(artifacts)
+        self.assertEqual(values["readable_shares"], 0)
+        self.assertIsNone(result.metric_scores["readable_shares"])
+        self.assertIn("readable_shares", result.not_assessed)
+        self.assertIsNone(result.aggregate)
+        self.assertEqual(self.raised(artifacts), [])
+        self.assertEqual(
+            result.explanations["readable_shares"],
+            "Read access could not be judged for 1 of 1 standard share (not tested, an error or a DFS referral), "
+            "and none was found readable.",
+        )
+        self.assertIn(
+            "Read access could not be judged for 1 of 1 standard share (not tested, an error or a DFS referral) "
+            "and none was found readable, so readable shares are not scored.",
+            values["warnings"],
+        )
+
+    def test_every_unknown_read_word_is_unknown(self):
+        for word in ("", "Manual", "Error", "Not Tested", "n/a", "unknown", "?"):
+            with self.subTest(word=word):
+                inventory = [share("FS01", "Dept", read=word), share("FS01", "Apps", read="No")]
+                self.assertIsNone(self.scores(build(inventory))["readable_shares"])
+        # A "No" on a row that was not tested is no answer either.
+        untested = dict(share("FS01", "Dept"), Tested="No", RegularRead="No")
+        self.assertIsNone(self.scores(build([untested]))["readable_shares"])
+        blank_tested = dict(share("FS01", "Dept", read="No"), Tested="")
+        self.assertIsNone(self.scores(build([blank_tested]))["readable_shares"])
+
+    def test_every_share_tested_and_refused_is_a_clean_result(self):
+        inventory = [share("FS01", "Dept", read="No"), share("FS01", "Apps", read="No"), admin("FS01")]
+        values, result = run(build(inventory))
+        self.assertEqual(result.metric_scores["readable_shares"], 1)
+        self.assertEqual(result.metric_scores["admin_share_access"], 1)
+        self.assertFalse(any("could not be judged" in note for note in values["warnings"]))
+
+    def test_positive_beside_unknown_is_scored_and_the_gap_is_said(self):
+        inventory = [
+            share("FS01", "Dept", read="Yes"),
+            share("FS01", "Apps", read="Error"),
+            share("FS02", "Scans", read=""),
+            share("FS02", "Vault", read="No"),
+        ]
+        artifacts = build(inventory)
+        values, result = run(artifacts)
+        self.assertEqual(values["readable_shares"], 1)
+        self.assertEqual(result.metric_scores["readable_shares"], 2)
+        self.assertEqual(
+            result.explanations["readable_shares"], "A regular domain user can read 1 standard share on 1 host."
+        )
+        self.assertIn(
+            "Read access could not be judged for 2 of 4 standard shares (not tested, an error or a DFS "
+            "referral). The count of those found readable covers the rest.",
+            values["warnings"],
+        )
+        self.assertEqual(self.raised(artifacts), ["File shares readable by all domain users"])
+
+    def test_inventory_with_no_standard_share_has_nothing_readable(self):
+        # Nothing of the kind exists, which is an answer (the spec's "only SYSVOL / NETLOGON" row).
+        self.assertEqual(self.scores(build([admin("FS01")]))["readable_shares"], 1)
+
+    def test_admin_share_access(self):
+        mixed = [admin("FS01"), admin("FS02", tested="No")]
+        values, result = run(build(mixed))
+        self.assertEqual(values["admin_shares_tested"], "Yes")
+        self.assertIsNone(result.metric_scores["admin_share_access"])
+        self.assertIn(
+            "Read access could not be judged for 1 of 2 administrative shares (not tested, an error or a DFS "
+            "referral) and none was found readable, so administrative share access is not scored.",
+            values["warnings"],
+        )
+        errored = [admin("FS01", read="Error"), admin("FS02", "ADMIN$", read="")]
+        self.assertIsNone(self.scores(build(errored))["admin_share_access"])
+        found = [admin("FS01", read="Yes"), admin("FS02", tested="No"), admin("FS03", read="Error")]
+        values, result = run(build(found))
+        self.assertEqual(result.metric_scores["admin_share_access"], 5)
+        self.assertIn(
+            "Read access could not be judged for 2 of 3 administrative shares (not tested, an error or a DFS "
+            "referral). The count of those found readable covers the rest.",
+            values["warnings"],
+        )
+        self.assertEqual(self.raised(build(found)), ["Domain users have administrative share access"])
+        self.assertEqual(self.scores(build([admin("FS01"), admin("FS02", "ADMIN$")]))["admin_share_access"], 1)
+        # A share shown readable is a finding even on a row that says it was not tested.
+        odd = dict(admin("FS01", tested="No"), RegularRead="Yes")
+        values, result = run(build([odd]))
+        self.assertEqual((values["admin_shares_tested"], values["admin_shares_readable"]), ("No", 1))
+        self.assertEqual(result.metric_scores["admin_share_access"], 5)
+        self.assertFalse(any("No administrative share was tested" in note for note in values["warnings"]))
+
+    def test_writable_shares(self):
+        # Write-tested: a readable share with no written answer is a gap.
+        gap = [share("FS01", "Dept", read="Yes", write="No"), share("FS01", "Apps", read="Yes")]
+        values, result = run(build(gap))
+        self.assertEqual(values["write_tested"], "Yes")
+        self.assertIsNone(result.metric_scores["writable_shares"])
+        self.assertIn(
+            "Write access could not be judged for 1 of 2 standard shares (not tested, an error or a DFS "
+            "referral) and none was found writable, so writable shares are not scored.",
+            values["warnings"],
+        )
+        for word in ("", "Not Tested", "maybe"):
+            rows = [share("FS01", "Dept", read="Yes", write="No"), share("FS01", "Apps", read="Yes", write=word)]
+            self.assertIsNone(self.scores(build(rows))["writable_shares"], word)
+        # So is a share whose read access is itself not known.
+        for word in ("Error", "Manual", ""):
+            rows = [share("FS01", "Dept", read="Yes", write="No"), share("FS01", "Apps", read=word)]
+            self.assertIsNone(self.scores(build(rows))["writable_shares"], word)
+        # The tool write-tests only what the user can list: a share that refused the listing is not writable.
+        refused = [share("FS01", "Dept", read="Yes", write="No"), share("FS01", "Vault", read="No")]
+        values, result = run(build(refused))
+        self.assertEqual(result.metric_scores["writable_shares"], 1)
+        self.assertFalse(any("Write access could not be judged" in note for note in values["warnings"]))
+        # A positive is scored whatever else is missing, and the gap is said.
+        found = gap + [share("FS02", "Scans", read="Yes", write="Yes")]
+        values, result = run(build(found))
+        self.assertEqual(result.metric_scores["writable_shares"], 4)
+        self.assertIn(
+            "Write access could not be judged for 1 of 3 standard shares (not tested, an error or a DFS "
+            "referral). The count of those found writable covers the rest.",
+            values["warnings"],
+        )
+        self.assertIn("File shares writable by all domain users", self.raised(build(found)))
+
+    def test_system_share_write(self):
+        sysvol = share("DC01", "SYSVOL", "System", read="Yes", write="No")
+        netlogon = share("DC01", "NETLOGON", "System", read="Yes")
+        values, result = run(build([sysvol, netlogon]))
+        self.assertEqual(values["system_shares_write_tested"], "Yes")
+        self.assertIsNone(result.metric_scores["system_share_write"])
+        self.assertIn(
+            "Write access could not be judged for 1 of 2 SYSVOL or NETLOGON shares (not tested, an error or a "
+            "DFS referral) and none was found writable, so write access to SYSVOL and NETLOGON is not scored.",
+            values["warnings"],
+        )
+        # A system share that refused the listing still needs a written answer: it is readable by design.
+        hidden = share("DC02", "SYSVOL", "System", read="No")
+        self.assertIsNone(self.scores(build([sysvol, hidden]))["system_share_write"])
+        both = [sysvol, dict(netlogon, RegularWrite="No")]
+        self.assertEqual(self.scores(build(both))["system_share_write"], 1)
+        found = [dict(sysvol, RegularWrite="Yes"), netlogon]
+        values, result = run(build(found))
+        self.assertEqual(result.metric_scores["system_share_write"], 6)
+        self.assertIn(
+            "Write access could not be judged for 1 of 2 SYSVOL or NETLOGON shares (not tested, an error or a "
+            "DFS referral). The count of those found writable covers the rest.",
+            values["warnings"],
+        )
+        self.assertIn("Domain users can modify SYSVOL or NETLOGON", self.raised(build(found)))
+
+    def test_a_row_whose_type_or_class_cannot_be_read_is_not_a_clean_result(self):
+        quiet = share("FS01", "Vault", read="No")
+        for cell in ({"Type": ""}, {"Type": "Folder"}, {"ShareClass": ""}, {"ShareClass": "Hidden"}):
+            with self.subTest(cell=cell):
+                odd = dict(share("FS01", "Dept", read="No"), **cell)
+                values, result = run(build([quiet, admin("FS01"), odd]))
+                self.assertIsNone(result.metric_scores["readable_shares"])
+                self.assertIsNone(result.metric_scores["admin_share_access"])
+                self.assertIn(
+                    "1 row of the share inventory has a share type or class that could not be read, so the "
+                    "access recorded there is not counted.",
+                    values["warnings"],
+                )
+        # A share type the tool itself calls unknown is not a disk share, as the spec counts them.
+        unknown_type = share("FS01", "Odd", share_type="Unknown", tested="No")
+        self.assertEqual(self.scores(build([quiet, admin("FS01"), unknown_type]))["readable_shares"], 1)
+
+    def test_sampled_metrics_with_rows_that_cannot_be_read(self):
+        odd = dict(finding(r"HR\a.csv", "C-SSN", "PII"), Stage="x", Category="x")
+        values, result = run(sampled([odd]))
+        for metric in SAMPLED_METRICS:
+            self.assertIsNone(result.metric_scores[metric], metric)
+            self.assertEqual(
+                result.explanations[metric],
+                "1 row of the findings file has a stage or category that could not be read, and no other "
+                "finding counts here.",
+            )
+        self.assertIn(
+            "1 row of the findings file has a stage or category that could not be read and is not counted, "
+            "so a metric with no other finding is not scored.",
+            values["warnings"],
+        )
+        self.assertEqual(self.raised(sampled([odd])), [])
+        for cell in ({"Stage": ""}, {"Category": ""}, {"Stage": "opened"}, {"Category": "Secret"}):
+            row = dict(finding(r"HR\a.csv", "C-SSN", "PII"), **cell)
+            self.assertIsNone(self.scores(sampled([row]))["exposed_regulated_data"], cell)
+        # A finding that can be read is scored; the metrics with none stay unassessed.
+        credential = finding(r"IT\Scripts\map drives.ps1", "C-PASSASSIGN", "Credential")
+        scores = self.scores(sampled([odd, credential]))
+        self.assertEqual(scores["exposed_credentials"], 5)
+        self.assertIsNone(scores["exposed_regulated_data"])
+        self.assertIsNone(scores["sensitive_filenames"])
+
+    def test_empty_findings_file_means_nothing_found(self):
+        scores = self.scores(sampled([]))
+        for metric in SAMPLED_METRICS:
+            self.assertEqual(scores[metric], 1)
+
+    def test_truncation_and_error_stages_that_cannot_be_read_are_said(self):
+        summaries = [summary(), summary(share_name="Scans", truncated=""), summary(share_name="Apps", truncated="?")]
+        errors = [
+            {"Host": "FS09", "Share": "", "Stage": "reachability", "Error": "unreachable"},
+            {"Host": "FS08", "Share": "", "Stage": "", "Error": "unreachable"},
+        ]
+        values = derive_shares({}, build(QUIET, [], summaries, errors), {})
+        self.assertEqual(
+            (values["shares_sampled"], values["shares_truncated"], values["hosts_unreachable"]), (3, 0, 1)
+        )
+        self.assertIn("It is not known whether 2 sampled shares were cut short.", values["warnings"])
+        self.assertIn(
+            "1 row of the errors file has a stage that could not be read and is not counted.", values["warnings"]
+        )
+
+    def test_an_override_still_wins_over_a_metric_that_could_not_be_judged(self):
+        artifacts = build([share("FS01", "Dept", read="Error")])
+        _, result = run(artifacts, area={"readable_shares_score_override": 3})
+        self.assertEqual(result.metric_scores["readable_shares"], 3)
+
+    def test_nothing_about_coverage_names_a_host_a_share_or_a_cell(self):
+        inventory = [
+            share("FS-zq01", "Dept-zq", read="Error-zq"),
+            dict(share("FS-zq02", "Apps-zq"), Type="Folder-zq", Notes="see-zq", Remark="rem-zq"),
+            dict(admin("FS-zq03"), RegularRead="odd-zq"),
+        ]
+        errors = [{"Host": "FS-zq", "Share": "", "Stage": "st-zq", "Error": "e-zq"}]
+        values, result = run(build(inventory, errors=errors))
+        text = json.dumps({"values": values, "notes": result.explanations})
+        self.assertNotIn("zq", text)
+
+
+class CleanupShareTests(SimpleTestCase):
+    """The shares listed for cleanup carry a host and share name, never a cell that is not one."""
+
+    def test_ordinary_names_are_kept(self):
+        rows = [{"Host": "FS01", "Share": "Dept", "Path": r"\\FS01\Dept\ecfirst-0a1b2c3d.txt"}]
+        values = derive_shares({}, build(QUIET, cleanup=rows), {})
+        self.assertEqual(values["cleanup_shares"], [{"host": "FS01", "share": "Dept", "files": 1}])
+
+    def test_a_path_or_identifier_in_the_host_or_share_cell_is_not_copied(self):
+        rows = [
+            {"Host": r"FS01\Dept\HR\Okafor Ngozi", "Share": "C:/Users/Okafor", "Path": "x.txt"},
+            {"Host": "srv-2024-03-15", "Share": "jane.roe@example.org", "Path": "x.txt"},
+        ]
+        values = derive_shares({}, build(QUIET, cleanup=rows), {})
+        self.assertEqual(
+            sorted(values["cleanup_shares"], key=lambda row: row["host"]),
+            [
+                {"host": HOST_PLACEHOLDER, "share": SHARE_PLACEHOLDER, "files": 1},
+                {"host": "srv-\u2022\u2022\u2022", "share": "\u2022\u2022\u2022", "files": 1},
+            ],
+        )
+        text = json.dumps(values, ensure_ascii=False)
+        for word in ("Okafor", "Users", "2024-03-15", "jane.roe", "example.org"):
+            self.assertNotIn(word, text)
+
+
 class CapTests(SimpleTestCase):
     SPEC = [
         (
@@ -855,7 +1305,8 @@ class CapTests(SimpleTestCase):
             self.raised(artifacts), ["Potentially sensitive files stored in broadly accessible file shares"]
         )
 
-    # A Group Policy Preferences password is the gpp_passwords issue of AD Attack Paths.
+    # A Group Policy Preferences password is the gpp_passwords issue of AD Attack Paths. The
+    # credentials entry is left to that one only when it is really raised for the same domain.
 
     GPP = finding(
         r"corp.example\Policies\{31B2}\Machine\Preferences\Groups\Groups.xml",
@@ -865,33 +1316,132 @@ class CapTests(SimpleTestCase):
         share_name="SYSVOL",
     )
     CREDENTIALS = "Credentials stored in files readable by all domain users"
+    GPP_ISSUE = "Plaintext Credentials Recoverable from Group Policy Preferences on SYSVOL"
+    SAME_DOMAIN = {"facts": {"gpp_passwords_cap_domains": ["corp.example"]}}
+    AAP_IN_SCOPE = {"iam": {"selected": True, "ad_attack_paths": True}}
+    AAP_OUT_OF_SCOPE = {"iam": {"selected": True, "ad_attack_paths": False}}
 
-    def test_cpassword_alone_is_not_raised_when_gpp_passwords_is(self):
-        context = {"facts": {"gpp_passwords_raised": True}}
-        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
+    def built_context(self, scoping, cap_map):
+        """The context as a rebuild builds it from the attack-path action plan it has just made."""
+
+        context = {"scoping": scoping, "facts": {}}
+        set_attack_path_cap_facts(context, cap_map)
+        return context
+
+    def test_cpassword_alone_is_not_raised_when_the_same_domain_has_the_attack_path_entry(self):
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), self.SAME_DOMAIN))
         # The count and the score still show it.
-        values, result = run(sampled([self.GPP]), context)
+        values, result = run(sampled([self.GPP]), self.SAME_DOMAIN)
         self.assertEqual(values["credential_content_files"], 1)
         self.assertEqual(result.metric_scores["exposed_credentials"], 5)
 
-    def test_cpassword_alone_is_raised_when_gpp_passwords_is_not(self):
-        for context in ({}, {"facts": {}}, {"facts": {"gpp_passwords_raised": False}}):
-            self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
+    def test_domain_names_are_compared_without_regard_to_case_or_a_closing_dot(self):
+        for listed in (["CORP.EXAMPLE"], ["corp.example."], ("  corp.example  ",), {"corp.example"}):
+            context = {"facts": {"gpp_passwords_cap_domains": listed}}
+            self.assertNotIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context), listed)
+        upper = dict(self.GPP, Path=self.GPP["Path"].upper(), Share="sysvol")
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([upper]), self.SAME_DOMAIN))
+        forward = dict(self.GPP, Path=self.GPP["Path"].replace("\\", "/"))
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([forward]), self.SAME_DOMAIN))
+        in_full = dict(self.GPP, Path="\\\\DC01\\SYSVOL\\" + self.GPP["Path"])
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([in_full]), self.SAME_DOMAIN))
+
+    def test_cpassword_alone_is_raised_when_no_domain_has_the_attack_path_entry(self):
+        contexts = (
+            {},
+            {"facts": {}},
+            {"facts": {"gpp_passwords_cap_domains": []}},
+            {"facts": {"gpp_passwords_cap_domains": None}},
+            {"facts": {"gpp_passwords_cap_domains": "corp.example"}},
+            {"facts": {"gpp_passwords_cap_domains": [None, "", 7]}},
+        )
+        for context in contexts:
+            self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context), context)
+
+    def test_the_retired_fact_is_never_read(self):
+        # ``gpp_passwords_raised`` said only that some kept attack-path value was above zero.
+        for context in (
+            {"facts": {"gpp_passwords_raised": True}},
+            {"facts": {"gpp_passwords_raised": True, "gpp_passwords_cap_domains": []}},
+            {"facts": {"gpp_passwords_raised": True, "gpp_passwords_cap_domains": ["other.example"]}},
+        ):
+            self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context), context)
+        quiet = {"facts": {"gpp_passwords_raised": False, "gpp_passwords_cap_domains": ["corp.example"]}}
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), quiet))
+
+    def test_cpassword_in_a_different_domain_is_raised(self):
+        context = {"facts": {"gpp_passwords_cap_domains": ["other.example", "corp.example.com", "example"]}}
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
+        # Two domains found, one covered: the other still raises the entry.
+        second = dict(self.GPP, Path=self.GPP["Path"].replace("corp.example", "lab.example"))
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, second]), self.SAME_DOMAIN))
+        both = {"facts": {"gpp_passwords_cap_domains": ["corp.example", "lab.example"]}}
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([self.GPP, second]), both))
+
+    def test_cpassword_that_cannot_be_tied_to_the_domain_is_raised(self):
+        elsewhere = [
+            dict(self.GPP, Share="Deploy"),
+            dict(self.GPP, Share="SYSVOL2"),
+            dict(self.GPP, Path=r"corp.example\scripts\old\Groups.xml"),
+            dict(self.GPP, Path=r"Policies\{31B2}\Machine\Preferences\Groups\Groups.xml"),
+            dict(self.GPP, Path=r"backup\corp.example\Policies\{31B2}\Groups.xml"),
+            dict(self.GPP, Path=r"corp.example\Policies"),
+            dict(self.GPP, Path=r"other.example\..\corp.example\Policies\{31B2}\Groups.xml"),
+            dict(self.GPP, Path=r"corp.example\Policies\..\..\other.example\Groups.xml"),
+            dict(self.GPP, Path=r"\\DC01\Deploy\corp.example\Policies\{31B2}\Groups.xml"),
+            dict(self.GPP, Path=""),
+            # NETLOGON is the scripts folder of one domain: its paths name no domain.
+            dict(self.GPP, Share="NETLOGON", Path=r"old\Groups.xml"),
+        ]
+        for row in elsewhere:
+            with self.subTest(share=row["Share"], path=row["Path"]):
+                self.assertIn(self.CREDENTIALS, self.raised(sampled([row]), self.SAME_DOMAIN))
 
     def test_cpassword_with_another_credential_is_raised(self):
-        context = {"facts": {"gpp_passwords_raised": True}}
         other = finding(r"IT\Scripts\map drives.ps1", "C-NETUSE", "Credential")
-        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, other]), context))
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, other]), self.SAME_DOMAIN))
         # Another rule on the same file as the cpassword counts too.
         same_file = dict(self.GPP, RuleID="C-PASSASSIGN")
-        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, same_file]), context))
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, same_file]), self.SAME_DOMAIN))
+        # So does a second credential beside it in the same policy folder.
+        beside = dict(self.GPP, Path=r"corp.example\Policies\{31B2}\Machine\Scripts\startup.ps1", RuleID="C-NETUSE")
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, beside]), self.SAME_DOMAIN))
 
     def test_cpassword_name_match_does_not_stand_in_for_content(self):
-        context = {"facts": {"gpp_passwords_raised": True}}
         name_row = finding(r"IT\Old\passwords.txt", "F-CREDNAME", "Credential", "filename")
-        raised = self.raised(sampled([self.GPP, name_row]), context)
+        raised = self.raised(sampled([self.GPP, name_row]), self.SAME_DOMAIN)
         self.assertNotIn(self.CREDENTIALS, raised)
         self.assertIn("Potentially sensitive files stored in broadly accessible file shares", raised)
+
+    # The fact as the rebuild builds it, from the attack-path action plan and the project's scope.
+
+    def test_kept_attack_path_data_with_the_option_out_of_scope_keeps_the_entry(self):
+        cap_map = {"corp.example": {self.GPP_ISSUE: {"recommendation": "x", "score": 9}}}
+        context = self.built_context(self.AAP_OUT_OF_SCOPE, cap_map)
+        self.assertEqual(context["facts"]["gpp_passwords_cap_domains"], [])
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
+
+    def test_domain_with_no_raised_attack_path_entry_keeps_the_entry(self):
+        # In scope, but the action plan holds no Group Policy password entry (or one with no domain).
+        for cap_map in ({}, {"corp.example": {"Another issue": {"score": 5}}}, {"": {self.GPP_ISSUE: {"score": 9}}}):
+            context = self.built_context(self.AAP_IN_SCOPE, cap_map)
+            self.assertEqual(context["facts"]["gpp_passwords_cap_domains"], [])
+            self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
+
+    def test_same_domain_in_scope_in_both_is_raised_once_by_attack_paths(self):
+        cap_map = {"CORP.example": {self.GPP_ISSUE: {"recommendation": "x", "score": 9}}}
+        context = self.built_context(self.AAP_IN_SCOPE, cap_map)
+        self.assertEqual(context["facts"]["gpp_passwords_cap_domains"], ["corp.example"])
+        self.assertNotIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
+        # A second credential that is not a Group Policy password keeps the File Shares entry.
+        other = finding(r"IT\Scripts\map drives.ps1", "C-PASSASSIGN", "Credential")
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP, other]), context))
+
+    def test_different_domain_in_scope_keeps_the_entry(self):
+        cap_map = {"other.example": {self.GPP_ISSUE: {"recommendation": "x", "score": 9}}}
+        context = self.built_context(self.AAP_IN_SCOPE, cap_map)
+        self.assertEqual(context["facts"]["gpp_passwords_cap_domains"], ["other.example"])
+        self.assertIn(self.CREDENTIALS, self.raised(sampled([self.GPP]), context))
 
 
 class NoRawPathTests(SimpleTestCase):
@@ -998,7 +1548,12 @@ class DefinitionTests(SimpleTestCase):
         self.assertIn("download", [item["type"] for item in full])
 
     def test_card_has_no_typed_field(self):
-        payload = {"readable_shares": 99, "warnings": ["x"], "readable_shares_score_override": 3}
+        payload = {
+            "readable_shares": 99,
+            "warnings": ["x"],
+            "readable_shares_score_override": 3,
+            "readable_shares_score_override_note": "Read access is by design here.",
+        }
         values = option_cards.normalize_card_payload(DEFINITION, payload, {}, {})
         self.assertEqual(values["readable_shares_score_override"], 3)
         self.assertNotIn("readable_shares", values)

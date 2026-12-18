@@ -17,19 +17,39 @@ never scores 1. The rule tables and the CAP entries are in
 Raw rows stay in ``data_artifacts["virt_backup"][<upload key>]``. Host names,
 principals and detail text are never copied into the workbook values, an
 explanation or a CAP entry: only counts and statuses are.
+
+Block A's sign-off attests to the three files as they stood when it was
+given. ``derive`` works out a digest of them (``mgmt_plane.evidence_revision``),
+binds a sign-off to it under a seal only the server can make, and withdraws
+the sign-off in the same rebuild that finds the files, or what is stored of
+the sign-off, changed. Until a sign-off stands, block A has no score and
+raises no CAP entry, whatever overrides are stored.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import re
 from collections import OrderedDict
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
-from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY, upload_present, upload_rows
+from django.conf import settings
+from django.utils import timezone
+from django.utils.crypto import constant_time_compare, salted_hmac
+
+from ghostwriter.rolodex.option_uploads import (
+    OPTION_UPLOAD_FILES_KEY,
+    stored_upload,
+    upload_present,
+    upload_rows,
+)
 from ghostwriter.rolodex.scoring import virt_backup_rules as rules
 from ghostwriter.rolodex.scoring.common import as_int, finalize, norm
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.overrides import score_override
-from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore, UploadSpec
+from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, OptionScore, UploadSpec
 from ghostwriter.rolodex.scoring.virt_backup_rules import (
     ESXI_UNSUPPORTED_RELEASES,
     VIRT_BACKUP_CAP_ISSUES,
@@ -44,6 +64,7 @@ __all__ = [
     "cap",
     "derive",
     "effective_outcome",
+    "evidence_revision",
     "late_derive",
     "score",
 ]
@@ -99,6 +120,14 @@ def _platform_upload(
     return _upload(key, label, required, optional, comprehensive_only=True, flag=PLATFORM_REVIEW_FLAG, **extra)
 
 
+# Cell rules. The three management-plane files have none on purpose: they are
+# written by an assisted review, and the Layers 1-2 spec (5.2) has a value
+# outside the documented set kept, counted and left out of scoring, not
+# refused. The files the two audit scripts write are held to the words the
+# Internal spec documents (5.1 to 6.3).
+_REQUIRED_TEXT = CellRule("text", required=True)
+_STATUS_RULE = CellRule("choice", choices=rules.STATUS_WORDS)
+
 INVENTORY = _upload(
     "inventory",
     "Management-plane inventory",
@@ -116,6 +145,7 @@ INVENTORY = _upload(
     ("Hostname", "Product", "MatchedOn", "OS", "OpenMgmtServices"),
     file_hint="<site>_MgmtPlane-Inventory.csv",
     help_text="Required for block A. One row per classified asset.",
+    free_text_headers=("Product", "MatchedOn", "OS", "ScannerZone"),
 )
 EXPOSURE = _upload(
     "exposure",
@@ -124,6 +154,7 @@ EXPOSURE = _upload(
     ("Hostname", "Roles", "Port", "Protocol", "Service", "ScannerZone"),
     file_hint="<site>_MgmtPlane-Exposure.csv",
     help_text="One row per exposed service per reason.",
+    free_text_headers=("Service", "ScannerZone"),
 )
 VULNS = _upload(
     "vulns",
@@ -145,6 +176,7 @@ VULNS = _upload(
     ),
     file_hint="<site>_MgmtPlane-Vulns.csv",
     help_text="One row per asset per vulnerability.",
+    free_text_headers=("Product", "Title", "CVEs", "Exploits", "MalwareKits"),
 )
 VSPHERE_AUDIT = _platform_upload(
     "vsphere_audit",
@@ -154,6 +186,10 @@ VSPHERE_AUDIT = _platform_upload(
     fmt="quoted-tsv",
     file_hint="<server>_vSphere_Audit.csv",
     help_text="Required for block B. One row per check.",
+    # Not ``required``: a row that could not be read whole is kept with whatever
+    # was read of it, and a blank status is then simply not a status.
+    cell_rules={"Status": _STATUS_RULE},
+    free_text_headers=("Details", "Source"),
 )
 VSPHERE_HOSTS = _platform_upload(
     "vsphere_hosts",
@@ -161,6 +197,9 @@ VSPHERE_HOSTS = _platform_upload(
     ("Host", "Version", "Domain", "esxAdminsGroup"),
     ("Build", "MembershipStatus", "esxAdminsGroupAutoAdd", "authValidateInterval"),
     file_hint="<server>_vSphere_Host-AD-Settings.csv",
+    # ``Domain`` is blank for a host that is not joined and ``esxAdminsGroup``
+    # may be blank too (spec 5.2), so neither can be required.
+    cell_rules={"Host": _REQUIRED_TEXT, "Version": _REQUIRED_TEXT},
 )
 VSPHERE_PERMISSIONS = _platform_upload(
     "vsphere_permissions",
@@ -168,6 +207,8 @@ VSPHERE_PERMISSIONS = _platform_upload(
     ("Principal", "Domain"),
     ("IsGroup", "Role", "Entity", "EntityType", "Propagate"),
     file_hint="<server>_vSphere_Admin-Permissions.csv",
+    cell_rules={"Principal": _REQUIRED_TEXT},
+    free_text_headers=("Entity",),
 )
 VSPHERE_BASELINE = _platform_upload(
     "vsphere_baseline",
@@ -186,6 +227,8 @@ VSPHERE_BASELINE = _platform_upload(
     file_hint="<server>_vSphere_Host-Baseline.csv",
     skip_line_prefixes=(rules.BASELINE_BANNER, f'"{rules.BASELINE_BANNER}'),
     help_text=f"Stored for the analyst and never scored: {rules.BASELINE_LABEL}.",
+    cell_rules={"Host": _REQUIRED_TEXT},
+    free_text_headers=("SyslogTarget", "NTPServers"),
 )
 HYPERV_AUDIT = _platform_upload(
     "hyperv_audit",
@@ -194,6 +237,12 @@ HYPERV_AUDIT = _platform_upload(
     ("Check", "Details", "Source"),
     file_hint="<label>_HyperV_Audit.csv",
     help_text="Required for block C. One row per host per check.",
+    cell_rules={
+        "Host": _REQUIRED_TEXT,
+        "ID": CellRule("choice", choices=rules.HYPERV_ROW_IDS, required=True),
+        "Status": CellRule("choice", choices=rules.STATUS_WORDS, required=True),
+    },
+    free_text_headers=("Details", "Source"),
 )
 HYPERV_HOSTS = _platform_upload(
     "hyperv_hosts",
@@ -201,6 +250,8 @@ HYPERV_HOSTS = _platform_upload(
     ("Host",),
     ("Reachable", "HyperVModule", "OS", "InstallationType", "Domain", "Clustered", "VMCount"),
     file_hint="<label>_HyperV_Hosts.csv",
+    cell_rules={"Host": _REQUIRED_TEXT},
+    free_text_headers=("OS",),
 )
 HYPERV_VMS = _platform_upload(
     "hyperv_vms",
@@ -215,6 +266,11 @@ HYPERV_VMS = _platform_upload(
         "AssignableDevices",
     ),
     file_hint="<label>_HyperV_VMs.csv",
+    cell_rules={
+        "Host": _REQUIRED_TEXT,
+        "Generation": CellRule("choice", choices=rules.HYPERV_VM_GENERATIONS),
+        "SecureBoot": CellRule("choice", choices=rules.HYPERV_VM_SECURE_BOOT),
+    },
 )
 
 UPLOADS: Tuple[UploadSpec, ...] = (
@@ -311,6 +367,41 @@ def _questionnaire_module() -> Any:
 # ---------------------------------------------------------------------------
 
 SIGN_OFF_FIELDS = ("signed_off", "signed_off_by", "signed_off_date")
+# Written by ``derive`` alone: the card does not define them, so a page cannot set them.
+SIGN_OFF_REVISION_FIELD = "signed_off_revision"
+# A keyed digest of the sign-off as it was bound (files, name, date, account, time).
+# Values written straight into the workbook, by an imported workbook file say,
+# cannot carry a valid one, and a sign-off edited after it was given no longer matches.
+SIGN_OFF_SEAL_FIELD = "signed_off_seal"
+_SEAL_SALT = "ghostwriter.rolodex.scoring.virt_backup.sign_off"
+# Written by the card framework when the box is ticked: who was signed in, and when.
+SIGN_OFF_STAMP_FIELDS = ("signed_off_stamp_by", "signed_off_stamp_at")
+# What the page says it was showing when it was drawn. Read here, never stored.
+SIGN_OFF_TOKEN_FIELD = "evidence_seen"
+SIGN_OFF_HISTORY_FIELD = "sign_off_history"
+SIGN_OFF_NOTICE_FIELD = "sign_off_notice"
+SIGN_OFF_HISTORY_MAX = 20
+# The files a sign-off attests to. Nothing of blocks B to D is among them.
+MGMT_EVIDENCE_UPLOADS: Tuple[UploadSpec, ...] = (INVENTORY, EXPOSURE, VULNS)
+
+WITHDRAWN_FILES_CHANGED = "the management-plane files changed after it was given"
+WITHDRAWN_INVENTORY_REMOVED = "the inventory file was removed"
+WITHDRAWN_DETAILS_REMOVED = "the assessor's name, the date or the signing account was no longer recorded"
+WITHDRAWN_ALTERED = "what is stored of it is not what was recorded when it was given"
+WITHDRAWN_CLEARED = "the assessor cleared it"
+WITHDRAWN_LEGACY = "it was recorded before a sign-off was tied to the files it covers"
+REFUSED_NO_INVENTORY = "The sign-off was not recorded: there is no inventory file to sign off."
+REFUSED_OTHER_FILES = (
+    "The sign-off was not recorded: the management-plane files are not the ones the page was showing. "
+    "Reload the page, review the files and sign off again."
+)
+REFUSED_INCOMPLETE = (
+    "The sign-off was not recorded: tick the box and give the assessor's name and the date in one save, "
+    "while signed in."
+)
+NOTICE_WITHDRAWN = "withdrawn"
+NOTICE_REFUSED = "refused"
+
 _MGMT_DERIVED_FIELDS = (
     "assets_classified",
     "assets_low_confidence",
@@ -325,22 +416,231 @@ _MGMT_DERIVED_FIELDS = (
     "backup_domain_joined",
     "backup_not_domain_joined",
     "virt_mgmt_domain_joined",
+    "virt_mgmt_join_unknown",
     "vulns_checked",
     "kev_checked",
     "kev_assets",
+    "kev_unchecked_assets",
     "kev_ransomware_assets",
     "obsolete_assets",
     "obsolete_core_assets",
+    "obsolete_unchecked_assets",
     "exploitable_assets",
     "critical_assets",
+    "vulns_unchecked_assets",
     "exposure_checked",
     "exposure_rows",
     "exposed_assets",
     "exposure_max_score",
+    "exposure_unrecognised_rows",
+    "inventory_unrecognised_rows",
     "unrecognised_rows",
 )
-_JOINED_WORDS = ("", "yes", "no", "unknown", "notchecked")
 _SCANNER_ZONE_MAX = 200
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{1,128}$")
+_HISTORY_KEYS = ("signed_off_by", "signed_off_date", "account", "signed_at", "revision", "withdrawn_at", "reason")
+_HISTORY_TEXT_MAX = 200
+
+
+def _token(value: Any) -> str:
+    """Return a revision as stored or posted: letters and digits only, or nothing."""
+
+    text = value.strip() if isinstance(value, str) else ""
+    return text if _TOKEN_RE.match(text) else ""
+
+
+def _file_record(meta: Any) -> Any:
+    """What identifies one stored file: the id the upload path gave it, its name and when it came."""
+
+    if not isinstance(meta, Mapping):
+        return None
+    fields = ("upload_id", "file_name", "uploaded_at")
+    if any(field in meta for field in fields):
+        return {field: _plain(meta.get(field)) for field in fields}
+    # A file kept per scope: one record for each.
+    return {str(scope): _file_record(record) for scope, record in meta.items()}
+
+
+def evidence_revision(artifacts: Any) -> Optional[str]:
+    """Return the digest of everything block A's sign-off attests to, or ``None`` with no inventory.
+
+    It covers the stored rows of the inventory, exposure and vulnerabilities
+    files and each file's upload record, so adding, replacing or removing any
+    of the three gives a different value. Blocks B to D are not part of it.
+    """
+
+    if not upload_present(artifacts, INVENTORY):
+        return None
+    files = _mapping(_mapping(_mapping(artifacts).get(OPTION_UPLOAD_FILES_KEY)).get(OPTION_ID))
+    manifest: Dict[str, Any] = {"version": 1, "option": OPTION_ID, "files": {}}
+    for spec in MGMT_EVIDENCE_UPLOADS:
+        present = upload_present(artifacts, spec)
+        manifest["files"][spec.key] = {
+            "present": present,
+            "rows": _plain(stored_upload(artifacts, spec)) if present else None,
+            "record": _file_record(files.get(spec.key)),
+        }
+    text = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sign_off_seal(block: Mapping[str, Any], revision: Optional[str], secret: Any = None) -> str:
+    """Return the seal of the sign-off in ``block`` for ``revision``, keyed with the server's secret."""
+
+    parts = [revision or "", _text(block.get("signed_off_by")), _text(block.get("signed_off_date"))]
+    parts.extend(_text(block.get(field)) for field in SIGN_OFF_STAMP_FIELDS)
+    message = json.dumps(parts, separators=(",", ":"), ensure_ascii=True)
+    return salted_hmac(_SEAL_SALT, message, secret=secret, algorithm="sha256").hexdigest()
+
+
+def _seal_matches(block: Mapping[str, Any], revision: Optional[str]) -> bool:
+    """True when the stored seal is the one the server made for this sign-off and these files."""
+
+    stored = _token(block.get(SIGN_OFF_SEAL_FIELD))
+    if not stored:
+        return False
+    # A key that was rotated out still vouches for what it sealed.
+    secrets = [None] + list(getattr(settings, "SECRET_KEY_FALLBACKS", None) or [])
+    return any(constant_time_compare(stored, _sign_off_seal(block, revision, secret)) for secret in secrets)
+
+
+def _sign_off_stands(block: Mapping[str, Any], revision: Optional[str]) -> bool:
+    """True when the stored sign-off is whole, sealed and bound to the files as they stand now."""
+
+    return (
+        bool(revision)
+        and block.get("signed_off") is True
+        and bool(_text(block.get("signed_off_by")))
+        and bool(_text(block.get("signed_off_date")))
+        and all(_text(block.get(field)) for field in SIGN_OFF_STAMP_FIELDS)
+        and _token(block.get(SIGN_OFF_REVISION_FIELD)) == revision
+        and _seal_matches(block, revision)
+    )
+
+
+def _sign_off_history(value: Any) -> List[Dict[str, Any]]:
+    """The withdrawn sign-offs kept so far, as plain rows of short text."""
+
+    history: List[Dict[str, Any]] = []
+    for entry in value if isinstance(value, list) else []:
+        if isinstance(entry, Mapping):
+            history.append({key: (_text(entry.get(key))[:_HISTORY_TEXT_MAX] or None) for key in _HISTORY_KEYS})
+    return history[-SIGN_OFF_HISTORY_MAX:]
+
+
+def _sign_off_notice(value: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(value, Mapping) or value.get("kind") not in (NOTICE_WITHDRAWN, NOTICE_REFUSED):
+        return None
+    text = _text(value.get("text"))
+    if not text:
+        return None
+    return {"kind": value["kind"], "text": text[:500], "revision": _token(value.get("revision")) or None}
+
+
+def _derive_sign_off(block: Mapping[str, Any], revision: Optional[str]) -> Dict[str, Any]:
+    """Work out whether the sign-off stands for ``revision`` and what is stored of it.
+
+    A sign-off is first bound when the box is ticked, the name, the date and
+    the signing account are there, and the page says it was showing the files
+    as they stand (``evidence_seen`` equals ``revision``). It is then sealed,
+    and stands for as long as the files and the sealed details do. Anything
+    else leaves the box unticked:
+
+    * a sign-off bound to other files, one whose stored details no longer
+      match its seal, or one made before sign-offs were bound at all, is
+      withdrawn: it moves to the history and the name and date are blanked,
+      so the next one is a new act;
+    * a tick that cannot be bound (a page drawn before the files changed, no
+      token, a missing name or date) is not recorded.
+    """
+
+    signed = block.get("signed_off") is True
+    stored = _token(block.get(SIGN_OFF_REVISION_FIELD))
+    seen = _token(block.get(SIGN_OFF_TOKEN_FIELD))
+    stamp_by, stamp_at = (_text(block.get(field)) for field in SIGN_OFF_STAMP_FIELDS)
+    named = bool(_text(block.get("signed_off_by")) and _text(block.get("signed_off_date")))
+    history = _sign_off_history(block.get(SIGN_OFF_HISTORY_FIELD))
+    notice = _sign_off_notice(block.get(SIGN_OFF_NOTICE_FIELD))
+    out: Dict[str, Any] = {
+        "signed_off": False,
+        "signed_off_by": block.get("signed_off_by"),
+        "signed_off_date": block.get("signed_off_date"),
+        SIGN_OFF_REVISION_FIELD: None,
+        SIGN_OFF_SEAL_FIELD: None,
+        SIGN_OFF_STAMP_FIELDS[0]: None,
+        SIGN_OFF_STAMP_FIELDS[1]: None,
+        "evidence_revision": revision,
+    }
+
+    whole = signed and named and bool(stamp_by and stamp_at)
+    sealed = bool(stored) and stored == revision and _seal_matches(block, revision)
+    # A sign-off bound to other files is never moved to these ones: it is withdrawn first.
+    if whole and revision and (sealed or (not stored and seen == revision)):
+        out.update(
+            {
+                "signed_off": True,
+                SIGN_OFF_REVISION_FIELD: revision,
+                SIGN_OFF_STAMP_FIELDS[0]: stamp_by,
+                SIGN_OFF_STAMP_FIELDS[1]: stamp_at,
+            }
+        )
+        out[SIGN_OFF_SEAL_FIELD] = _sign_off_seal(out, revision)
+        notice = None
+    else:
+        legacy = signed and not stored and not seen and not (stamp_by or stamp_at) and named
+        reason: Optional[str] = None
+        if stored and not signed:
+            reason = WITHDRAWN_CLEARED
+        elif stored and not revision:
+            reason = WITHDRAWN_INVENTORY_REMOVED
+        elif stored and stored != revision:
+            reason = WITHDRAWN_FILES_CHANGED
+        elif stored and not whole:
+            reason = WITHDRAWN_DETAILS_REMOVED
+        elif stored:
+            reason = WITHDRAWN_ALTERED
+        elif legacy:
+            reason = WITHDRAWN_LEGACY
+        if reason is not None:
+            history.append(
+                {
+                    "signed_off_by": _text(block.get("signed_off_by"))[:_HISTORY_TEXT_MAX] or None,
+                    "signed_off_date": _text(block.get("signed_off_date"))[:_HISTORY_TEXT_MAX] or None,
+                    "account": stamp_by[:_HISTORY_TEXT_MAX] or None,
+                    "signed_at": stamp_at[:_HISTORY_TEXT_MAX] or None,
+                    "revision": stored or None,
+                    "withdrawn_at": timezone.now().isoformat(timespec="seconds"),
+                    "reason": reason,
+                }
+            )
+            if signed:
+                # Not the assessor's doing: say so, and leave nothing that reads as a sign-off.
+                out["signed_off_by"] = None
+                out["signed_off_date"] = None
+                notice = {
+                    "kind": NOTICE_WITHDRAWN,
+                    "text": (
+                        f"The earlier sign-off was withdrawn because {reason}. Review the files as they stand "
+                        "and sign off again."
+                    ),
+                    "revision": revision,
+                }
+            else:
+                notice = None
+        elif signed:
+            if not revision:
+                text = REFUSED_NO_INVENTORY
+            elif seen != revision:
+                text = REFUSED_OTHER_FILES
+            else:
+                text = REFUSED_INCOMPLETE
+            notice = {"kind": NOTICE_REFUSED, "text": text, "revision": revision}
+        elif notice and notice["kind"] == NOTICE_REFUSED and notice["revision"] != revision:
+            # The files it spoke of are gone.
+            notice = None
+    out[SIGN_OFF_HISTORY_FIELD] = history[-SIGN_OFF_HISTORY_MAX:]
+    out[SIGN_OFF_NOTICE_FIELD] = notice
+    return out
 
 
 def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -352,13 +652,13 @@ def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     obsolete = norm(row.get("Obsolete"))
     if confidence not in rules.MGMT_CONFIDENCE_WORDS or not roles or None in roles:
         return None
-    if joined not in _JOINED_WORDS or obsolete not in ("", "yes", "no"):
+    if joined not in rules.MGMT_JOINED_WORDS or obsolete not in rules.MGMT_OBSOLETE_WORDS:
         return None
     counts: Dict[str, Optional[int]] = {}
     for column, allow_not_checked in (("KEVCount", True), ("ExploitableCount", False), ("CriticalCount", False)):
         word = norm(row.get(column))
         number = rules.whole_number(row.get(column))
-        if number is None and word and not (allow_not_checked and word == "notchecked"):
+        if number is None and word and not (allow_not_checked and word == rules.MGMT_NOT_CHECKED):
             return None
         counts[column] = number
     return {
@@ -372,40 +672,51 @@ def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _sign_off_given(block: Mapping[str, Any]) -> bool:
-    return (
-        block.get("signed_off") is True
-        and bool(_text(block.get("signed_off_by")))
-        and bool(_text(block.get("signed_off_date")))
-    )
+def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[str, Any]) -> Dict[str, Any]:
+    """Block A's workbook metrics (Layers 1-2 spec, section 5.3) beside the sign-off.
 
+    A row with a value outside the documented set is kept, counted and left
+    out of every count below. A blank, ``Unknown`` or ``Not Checked`` cell on
+    a row that is counted is neither a finding nor a clean result: it is
+    counted apart (the ``..._unchecked_...`` and ``..._unknown`` fields) so no
+    sub-metric scores 1 over it.
+    """
 
-def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any) -> Dict[str, Any]:
-    """Block A's workbook metrics (Layers 1-2 spec, section 5.3) beside the typed sign-off."""
-
-    out: Dict[str, Any] = {field: block.get(field) for field in SIGN_OFF_FIELDS}
+    revision = evidence_revision(artifacts)
+    out: Dict[str, Any] = _derive_sign_off(block, revision)
     out.update({field: None for field in _MGMT_DERIVED_FIELDS})
     inventory_present = upload_present(artifacts, INVENTORY)
     exposure_present = upload_present(artifacts, EXPOSURE)
     vulns_present = upload_present(artifacts, VULNS)
+    stands = _sign_off_stands(out, revision)
+    notice = out.get(SIGN_OFF_NOTICE_FIELD)
     out["inventory_uploaded"] = _yes_no(inventory_present)
-    out["sign_off_given"] = _yes_no(inventory_present and _sign_off_given(block))
+    out["sign_off_given"] = _yes_no(stands)
     warnings: List[str] = []
     out["warnings"] = warnings
+    held = [key for key in rules.MGMT_METRIC_KEYS if score_override(area, key) is not None]
     if not inventory_present:
         if exposure_present or vulns_present:
             warnings.append("The inventory file is required for block A: upload it to have this block assessed.")
+        if notice:
+            warnings.append(notice["text"])
+        if held:
+            warnings.append(
+                f"{_plural(len(held), 'override')} on block A {'is' if len(held) == 1 else 'are'} stored and not "
+                "applied: the block has no inventory file and no sign-off."
+            )
         return out
 
     rows = upload_rows(artifacts, INVENTORY)
-    unrecognised = 0
+    inventory_unrecognised = 0
     read: List[Dict[str, Any]] = []
     for row in rows:
         values = _read_inventory_row(row)
         if values is None:
-            unrecognised += 1
+            inventory_unrecognised += 1
         else:
             read.append(values)
+    unrecognised = inventory_unrecognised
     confident = [values for values in read if values["confident"]]
 
     out["assets_classified"] = len(rows)
@@ -418,44 +729,49 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any) -> Dict[str, An
     out["domain_join_checked"] = _yes_no(join_checked)
     if join_checked:
         backups = [values for values in confident if "Backup" in values["roles"]]
+        managers = [values for values in confident if "VirtMgmt" in values["roles"]]
         out["backup_domain_joined"] = sum(1 for values in backups if values["joined"] == "yes")
         out["backup_not_domain_joined"] = sum(1 for values in backups if values["joined"] == "no")
-        out["virt_mgmt_domain_joined"] = sum(
-            1 for values in confident if "VirtMgmt" in values["roles"] and values["joined"] == "yes"
-        )
+        out["virt_mgmt_domain_joined"] = sum(1 for values in managers if values["joined"] == "yes")
+        out["virt_mgmt_join_unknown"] = sum(1 for values in managers if values["joined"] not in ("yes", "no"))
 
     kev_checked = any(values["kev"] is not None for values in read)
     out["kev_checked"] = _yes_no(kev_checked)
     if kev_checked:
         out["kev_assets"] = sum(1 for values in confident if (values["kev"] or 0) > 0)
+        out["kev_unchecked_assets"] = sum(1 for values in confident if values["kev"] is None)
 
     vulns_checked = vulns_present or any(values["critical"] is not None for values in read)
     out["vulns_checked"] = _yes_no(vulns_checked)
     if vulns_checked:
         out["exploitable_assets"] = sum(1 for values in confident if (values["exploitable"] or 0) > 0)
         out["critical_assets"] = sum(1 for values in confident if (values["critical"] or 0) > 0)
+        out["vulns_unchecked_assets"] = sum(
+            1 for values in confident if values["exploitable"] is None or values["critical"] is None
+        )
     # An explicit Yes or No in Obsolete shows the step ran, whatever the counts say.
     if vulns_checked or any(values["obsolete"] for values in read):
         obsolete = [values for values in confident if values["obsolete"] == "yes"]
         out["obsolete_assets"] = len(obsolete)
         out["obsolete_core_assets"] = sum(1 for values in obsolete if values["roles"] - {"OutOfBand"})
+        out["obsolete_unchecked_assets"] = sum(1 for values in confident if not values["obsolete"])
 
     if vulns_present:
         ransomware: Set[str] = set()
         for row in upload_rows(artifacts, VULNS):
             kev = norm(row.get("KEV"))
             use = norm(row.get("KEVRansomwareUse"))
-            severity = norm(row.get("Severity"))
             if (
-                kev not in ("yes", "no", "notchecked")
-                or use not in ("", "known", "unknown", "notchecked")
-                or severity not in ("", "critical", "severe", "moderate")
-                or norm(row.get("Obsolete")) not in ("", "yes", "no")
+                kev not in rules.MGMT_KEV_WORDS
+                or use not in rules.MGMT_RANSOMWARE_WORDS
+                or norm(row.get("Severity")) not in rules.MGMT_SEVERITY_WORDS
+                or norm(row.get("Obsolete")) not in rules.MGMT_OBSOLETE_WORDS
             ):
                 unrecognised += 1
                 continue
-            if kev == "yes" and use == "known" and _text(row.get("IP")):
-                ransomware.add(_text(row.get("IP")))
+            if kev == "yes" and use == "known":
+                # A row with no address still shows one system: it is not dropped.
+                ransomware.add(_text(row.get("IP")).lower())
         out["kev_ransomware_assets"] = len(ransomware)
 
     out["exposure_checked"] = _yes_no(exposure_present)
@@ -464,20 +780,29 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any) -> Dict[str, An
         row_scores: List[int] = []
         for row in exposure_rows:
             row_score = rules.MGMT_EXPOSURE_SCORES.get(norm(row.get("Reason")))
-            if row_score is None:
-                unrecognised += 1
-            else:
+            if row_score is not None:
                 row_scores.append(row_score)
         out["exposure_rows"] = len(exposure_rows)
         out["exposed_assets"] = len({_text(row.get("IP")) for row in exposure_rows if _text(row.get("IP"))})
         out["exposure_max_score"] = max(row_scores) if row_scores else None
+        out["exposure_unrecognised_rows"] = len(exposure_rows) - len(row_scores)
+        unrecognised += len(exposure_rows) - len(row_scores)
+    out["inventory_unrecognised_rows"] = inventory_unrecognised
     out["unrecognised_rows"] = unrecognised
 
     warnings.append(rules.ASSISTED_REVIEW_NOTE)
-    if out["sign_off_given"] != YES:
+    if notice:
+        warnings.append(notice["text"])
+    if not stands:
         warnings.append(
-            "Block A is not scored until the assessor signs it off: tick the box and give a name and a date."
+            "Block A is not scored until the assessor signs it off: tick the box and give a name and a date. "
+            "The sign-off covers the three files as they stand; changing one withdraws it."
         )
+        if held:
+            warnings.append(
+                f"{_plural(len(held), 'override')} on block A {'is' if len(held) == 1 else 'are'} stored and "
+                "not applied until the block is signed off."
+            )
     if not rows:
         warnings.append(rules.NO_SYSTEMS_NOTE)
     if out["assets_low_confidence"]:
@@ -502,90 +827,156 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any) -> Dict[str, An
     ]
     if not_run:
         warnings.append("Not run, so not assessed: " + ", ".join(not_run) + ".")
+    gaps = [
+        f"{label} on {_plural(_count(out[field]), 'system')}"
+        for field, label in (
+            ("virt_mgmt_join_unknown", "the domain-joined lookup"),
+            ("kev_unchecked_assets", "the known exploited vulnerability check"),
+            ("vulns_unchecked_assets", "the exploitable and critical counts"),
+            ("obsolete_unchecked_assets", "the unsupported-software check"),
+        )
+        if _count(out[field]) > 0
+    ]
+    if gaps:
+        warnings.append(
+            "Run for some systems only, so a clean result is not assumed for the rest: " + "; ".join(gaps) + "."
+        )
     return out
 
 
+def _gap(count: int, what: str) -> str:
+    return f" {_plural(count, 'system')} {'was' if count == 1 else 'were'} not {what}."
+
+
 def _score_mgmt_plane(block: Mapping[str, Any], scores: Dict[str, Optional[int]], notes: Dict[str, str]) -> None:
-    """Block A's five sub-metrics (Layers 1-2 spec 6.2; Internal spec 9.2)."""
+    """Block A's five sub-metrics (Layers 1-2 spec 6.2; Internal spec 9.2).
+
+    The caller has checked the sign-off. A sub-metric scores 1 only when the
+    step behind it ran for every system it judges; with a finding it scores
+    from the finding and says what was not covered; otherwise it is not
+    assessed.
+    """
 
     if block.get("inventory_uploaded") != YES:
         return
-    if block.get("sign_off_given") != YES:
-        for key in rules.MGMT_METRIC_KEYS:
-            notes[key] = "Not scored until the assessor signs off the management-plane review."
-        return
 
-    if block.get("kev_checked") == YES:
+    ransomware = _count(block.get("kev_ransomware_assets"))
+    if block.get("kev_checked") == YES or ransomware >= 1:
         kev = _count(block.get("kev_assets"))
-        ransomware = _count(block.get("kev_ransomware_assets"))
+        unchecked = _count(block.get("kev_unchecked_assets"))
+        found = (
+            f"{_plural(kev, 'management-plane system')} with a known exploited vulnerability; "
+            f"{ransomware} with one used by ransomware."
+        )
         if ransomware >= 1 or kev >= 3:
             scores["mgmt_known_exploited"] = 6
         elif kev >= 1:
             scores["mgmt_known_exploited"] = 5
-        else:
+        elif unchecked == 0:
             scores["mgmt_known_exploited"] = 1
-        notes["mgmt_known_exploited"] = (
-            f"{_plural(kev, 'management-plane system')} with a known exploited vulnerability; "
-            f"{ransomware} with one used by ransomware."
-        )
+        notes["mgmt_known_exploited"] = found
+        if block.get("kev_checked") != YES:
+            notes["mgmt_known_exploited"] += " The inventory's own check was not run."
+        elif unchecked:
+            notes["mgmt_known_exploited"] += _gap(unchecked, "checked") + (
+                "" if scores.get("mgmt_known_exploited") else " Not assessed."
+            )
     else:
         notes["mgmt_known_exploited"] = "The known exploited vulnerability check was not run."
 
     if block.get("obsolete_assets") is not None:
         obsolete = _count(block.get("obsolete_assets"))
         core = _count(block.get("obsolete_core_assets"))
-        scores["mgmt_obsolete"] = 5 if core >= 1 else (4 if obsolete >= 1 else 1)
+        unchecked = _count(block.get("obsolete_unchecked_assets"))
+        if core >= 1:
+            scores["mgmt_obsolete"] = 5
+        elif obsolete >= 1:
+            scores["mgmt_obsolete"] = 4
+        elif unchecked == 0:
+            scores["mgmt_obsolete"] = 1
         notes["mgmt_obsolete"] = (
             f"{_plural(obsolete, 'system')} on unsupported software, {core} of them other than an "
             "out-of-band controller."
         )
+        if unchecked:
+            notes["mgmt_obsolete"] += _gap(unchecked, "checked") + (
+                "" if scores.get("mgmt_obsolete") else " Not assessed."
+            )
     else:
         notes["mgmt_obsolete"] = "The vulnerability review was not run."
 
     if block.get("vulns_checked") == YES:
         exploitable = _count(block.get("exploitable_assets"))
         critical = _count(block.get("critical_assets"))
+        unchecked = _count(block.get("vulns_unchecked_assets"))
         if exploitable >= 3:
             scores["mgmt_exploitable"] = 5
         elif exploitable >= 1:
             scores["mgmt_exploitable"] = 4
         elif critical >= 1:
             scores["mgmt_exploitable"] = 3
-        else:
+        elif unchecked == 0:
             scores["mgmt_exploitable"] = 1
         notes["mgmt_exploitable"] = (
             f"{_plural(exploitable, 'system')} with an exploitable vulnerability and {critical} with a critical one."
         )
+        if unchecked:
+            notes["mgmt_exploitable"] += _gap(unchecked, "given both counts") + (
+                "" if scores.get("mgmt_exploitable") else " Not assessed."
+            )
     else:
         notes["mgmt_exploitable"] = "The vulnerability review was not run."
 
     if block.get("domain_join_checked") == YES:
         joined = _count(block.get("virt_mgmt_domain_joined"))
-        scores["mgmt_domain_joined"] = 3 if joined >= 1 else 1
+        unknown = _count(block.get("virt_mgmt_join_unknown"))
+        if joined >= 1:
+            scores["mgmt_domain_joined"] = 3
+        elif unknown == 0:
+            scores["mgmt_domain_joined"] = 1
         notes["mgmt_domain_joined"] = (
             f"{_plural(joined, 'virtualization management server')} joined to the production domain; "
             "a backup server is scored once, as BK-08."
         )
+        if unknown:
+            notes["mgmt_domain_joined"] += _gap(unknown, "looked up") + (
+                "" if scores.get("mgmt_domain_joined") else " Not assessed."
+            )
     else:
         notes["mgmt_domain_joined"] = "The domain-joined lookup was not run."
 
     if block.get("exposure_checked") == YES:
         exposure_rows = _count(block.get("exposure_rows"))
         highest = block.get("exposure_max_score")
+        off_list = _count(block.get("exposure_unrecognised_rows"))
         if exposure_rows == 0:
             scores["mgmt_exposure"] = 1
             notes["mgmt_exposure"] = "No management or data-path interface was reachable from the scanner zone."
-        elif isinstance(highest, int) and not isinstance(highest, bool):
+        elif isinstance(highest, int) and not isinstance(highest, bool) and 1 <= highest <= 6:
             scores["mgmt_exposure"] = highest
             notes["mgmt_exposure"] = (
                 f"{_plural(exposure_rows, 'exposed service')} on "
                 f"{_plural(_count(block.get('exposed_assets')), 'system')}; the most serious reason scores {highest}. "
                 "Read it against the scanner zone."
             )
+            if off_list:
+                notes["mgmt_exposure"] += (
+                    f" {_plural(off_list, 'row')} gave a reason outside the documented list and "
+                    f"{'was' if off_list == 1 else 'were'} not counted."
+                )
         else:
             notes["mgmt_exposure"] = "No exposure row gave a reason from the documented list."
     else:
         notes["mgmt_exposure"] = "The exposure review was not run."
+
+    left_out = _count(block.get("inventory_unrecognised_rows"))
+    if left_out:
+        for key in rules.MGMT_METRIC_KEYS:
+            if key != "mgmt_exposure" and scores.get(key) is not None:
+                notes[key] += (
+                    f" {_plural(left_out, 'inventory row')} with a value outside the documented set "
+                    f"{'was' if left_out == 1 else 'were'} left out."
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +991,7 @@ _VSPHERE_DERIVED_FIELDS = (
     "vsphere_manual",
     "vsphere_unparsed_rows",
     "vsphere_unrecognised_rows",
+    "vsphere_conflicting_checks",
     "esxi_hosts",
     "esxi_hosts_joined",
     "esxi_hosts_unread",
@@ -635,7 +1027,9 @@ def _derive_vsphere(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
     status: Dict[str, str] = OrderedDict()
     checks: List[Dict[str, Any]] = []
     warnings: List[str] = []
+    unverified: List[str] = []
     out["status"] = status
+    out["status_unverified"] = unverified
     out["checks"] = checks
     out["warnings"] = warnings
 
@@ -645,9 +1039,12 @@ def _derive_vsphere(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
         unrecognised = 0
         preview = False
         preview_words = norm(rules.PREVIEW_TEXT)
+        row_statuses: Dict[str, List[str]] = OrderedDict()
+        read_whole: Set[str] = set()
         for row in upload_rows(artifacts, VSPHERE_AUDIT):
             tokens = _text(row.get("Check")).split()
             check_id = tokens[0].upper() if tokens else ""
+            # Only the whole word is a status: a cell cut short is not read as one.
             row_status = rules.canonical_status(row.get("Status"))
             if row.get("_unparsed"):
                 # The ID and status are kept; whatever was read of the details is not used.
@@ -659,8 +1056,20 @@ def _derive_vsphere(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
                 continue
             if row_status in counts:
                 counts[row_status] += 1
-            key = rules.item_key(check_id)
-            status[key] = rules.stronger_status(status.get(key), row_status) or row_status
+            row_statuses.setdefault(rules.item_key(check_id), []).append(row_status)
+            if not row.get("_unparsed"):
+                read_whole.add(rules.item_key(check_id))
+        # The file has one row per check. Where rows disagree the check is never read as Compliant.
+        conflicting = 0
+        for key, found in row_statuses.items():
+            status[key] = rules.single_check_status(found) or found[0]
+            if len(set(found)) > 1:
+                conflicting += 1
+            if status[key] == rules.STATUS_COMPLIANT and key not in read_whole:
+                # Spec 9.1: an unparsed row is not assessed. Its status is kept and a
+                # Not-Compliant one still counts, but it is not taken as a clean result.
+                unverified.append(key)
+        out["vsphere_conflicting_checks"] = conflicting
         vcenter = [value for key, value in status.items() if key.startswith("vc_")]
         out["vsphere_mode"] = (
             "standalone" if vcenter and all(value == rules.STATUS_NA for value in vcenter) else "vcenter"
@@ -728,6 +1137,17 @@ def _derive_vsphere(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
                 f"{_plural(out['vsphere_unparsed_rows'], 'row')} of the results file could not be read whole; "
                 "the check and status were kept where they could be read and the details dropped."
             )
+        if out["vsphere_unrecognised_rows"]:
+            warnings.append(
+                f"{_plural(out['vsphere_unrecognised_rows'], 'row')} of the results file did not name a check "
+                "and a status from the documented lists and "
+                f"{'was' if out['vsphere_unrecognised_rows'] == 1 else 'were'} left out: not assessed."
+            )
+        if out["vsphere_conflicting_checks"]:
+            warnings.append(
+                f"{_plural(out['vsphere_conflicting_checks'], 'check')} had rows that disagree; such a check is "
+                "not read as Compliant."
+            )
         if out["vsphere_unknown"]:
             warnings.append(
                 f"{_plural(out['vsphere_unknown'], 'check')} reported Unknown. {rules.APPLIANCE_UNKNOWN_HINT}"
@@ -749,15 +1169,22 @@ def _score_checks(
     scores: Dict[str, Optional[int]],
     notes: Dict[str, str],
     not_scored: List[str],
+    unverified: Tuple[str, ...] = (),
 ) -> None:
-    """Apply the status table of spec 9.1 to the scored checks of a block."""
+    """Apply the status table of spec 9.1 to the scored checks of a block.
+
+    ``unverified`` names the checks whose only ``Compliant`` came from a row
+    that could not be read whole: they are not assessed.
+    """
 
     for check_id, (_title, rule_score) in checks.items():
         if rule_score is None:
             continue
         key = rules.item_key(check_id)
         value = status.get(key)
-        if value == rules.STATUS_COMPLIANT:
+        if value == rules.STATUS_COMPLIANT and key in unverified:
+            notes[key] = f"{check_id} reads Compliant on a row that could not be read whole: not assessed."
+        elif value == rules.STATUS_COMPLIANT:
             scores[key] = 1
             notes[key] = f"{check_id} is Compliant."
         elif value == rules.STATUS_NOT_COMPLIANT:
@@ -779,7 +1206,15 @@ def _score_vsphere(
     """Block B (spec 9.3): the check table, the two special scores, the combination rule and ``vs_eol``."""
 
     status = _mapping(block.get("status"))
-    _score_checks(rules.VSPHERE_CHECKS, status, scores, notes, not_scored)
+    unverified = block.get("status_unverified")
+    _score_checks(
+        rules.VSPHERE_CHECKS,
+        status,
+        scores,
+        notes,
+        not_scored,
+        tuple(str(key) for key in unverified) if isinstance(unverified, list) else (),
+    )
     failing = {key for key, value in status.items() if value == rules.STATUS_NOT_COMPLIANT}
 
     if "vs_a5" in failing:
@@ -820,12 +1255,21 @@ def _score_vsphere(
 
     if block.get("hosts_uploaded") == YES:
         unsupported = _count(block.get("esxi_hosts_unsupported"))
+        hosts = _count(block.get("esxi_hosts"))
+        unread = max(hosts - _count(block.get("esxi_versions_read")), 0)
         if unsupported > 0:
             scores[rules.VS_EOL_KEY] = rules.VS_EOL_SCORE
             notes[rules.VS_EOL_KEY] = f"{_plural(unsupported, 'ESXi host')} on a release past vendor support."
-        elif _count(block.get("esxi_versions_read")) > 0:
+            if unread:
+                notes[rules.VS_EOL_KEY] += f" The release of {_plural(unread, 'more host')} could not be read."
+        elif hosts > 0 and unread == 0:
             scores[rules.VS_EOL_KEY] = 1
             notes[rules.VS_EOL_KEY] = "No ESXi host is on a release past vendor support."
+        elif hosts > unread:
+            # A clean result needs every host's release: one that could not be read is not assumed supported.
+            notes[rules.VS_EOL_KEY] = (
+                f"The release of {unread} of {_plural(hosts, 'ESXi host')} could not be read: not assessed."
+            )
         else:
             notes[rules.VS_EOL_KEY] = "No ESXi host version could be read."
     elif block.get("vsphere_uploaded") == YES:
@@ -841,6 +1285,7 @@ _HYPERV_DERIVED_FIELDS = (
     "hyperv_hosts_assessed",
     "hyperv_hosts_unreachable",
     "hyperv_hosts_no_module",
+    "hyperv_hosts_missing",
     "hyperv_not_compliant_hosts",
     "hyperv_unknown",
     "hyperv_manual",
@@ -870,8 +1315,11 @@ def _derive_hyperv(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
     out["checks"] = checks
     out["warnings"] = warnings
 
+    listed: Set[str] = set()
     if hosts_present:
-        out["hyperv_hosts_attempted"] = len(upload_rows(artifacts, HYPERV_HOSTS))
+        host_rows = upload_rows(artifacts, HYPERV_HOSTS)
+        out["hyperv_hosts_attempted"] = len(host_rows)
+        listed = {_text(row.get("Host")).lower() for row in host_rows if _text(row.get("Host"))}
     if vms_present:
         vm_rows = upload_rows(artifacts, HYPERV_VMS)
         out["hyperv_vms"] = len(vm_rows)
@@ -886,6 +1334,8 @@ def _derive_hyperv(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
     unreachable: Set[str] = set()
     no_module: Set[str] = set()
     failing: Dict[str, Set[str]] = {rules.item_key(check_id): set() for check_id in rules.HYPERV_CHECKS}
+    passing: Dict[str, Set[str]] = {key: set() for key in failing}
+    silent: Dict[str, Set[str]] = {key: set() for key in failing}
     detail_hosts: Dict[str, Set[str]] = {key: set() for key in rules.HYPERV_DETAIL_RULES}
     unknown = manual = unrecognised = 0
     for row in upload_rows(artifacts, HYPERV_AUDIT):
@@ -909,8 +1359,12 @@ def _derive_hyperv(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
         status[key] = rules.stronger_status(status.get(key), row_status) or row_status
         if row_status == rules.STATUS_UNKNOWN:
             unknown += 1
+            silent[key].add(host)
         elif row_status == rules.STATUS_MANUAL:
             manual += 1
+            silent[key].add(host)
+        elif row_status == rules.STATUS_COMPLIANT:
+            passing[key].add(host)
         elif row_status == rules.STATUS_NOT_COMPLIANT:
             failing[key].add(host)
             detail_rule = rules.HYPERV_DETAIL_RULES.get(key)
@@ -922,6 +1376,7 @@ def _derive_hyperv(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
     out["hyperv_hosts_assessed"] = len(hosts - unreachable)
     out["hyperv_hosts_unreachable"] = len(unreachable)
     out["hyperv_hosts_no_module"] = len(no_module)
+    out["hyperv_hosts_missing"] = len(listed - hosts) if hosts_present else None
     out["hyperv_not_compliant_hosts"] = len(set().union(*failing.values()))
     out["hyperv_unknown"] = unknown
     out["hyperv_manual"] = manual
@@ -930,12 +1385,28 @@ def _derive_hyperv(artifacts: Any, in_scope: bool) -> Dict[str, Any]:
         key = rules.item_key(check_id)
         out[f"{key}_hosts"] = len(failing[key])
         if key in status:
-            checks.append({"id": check_id, "check": title, "status": status[key], "hosts": len(failing[key])})
+            checks.append(
+                {
+                    "id": check_id,
+                    "check": title,
+                    "status": status[key],
+                    "hosts": len(failing[key]),
+                    "hosts_compliant": len(passing[key] - failing[key]),
+                    # Hosts that gave no judgement on this check: Unknown or Manual, and nothing better.
+                    "hosts_no_answer": len(silent[key] - passing[key] - failing[key]),
+                }
+            )
     for key, (_words, _score, field) in rules.HYPERV_DETAIL_RULES.items():
         out[field] = len(detail_hosts[key])
 
     if unreachable:
         warnings.append(f"{_plural(len(unreachable), 'Hyper-V host')} could not be assessed (HV-00).")
+    if out["hyperv_hosts_missing"]:
+        warnings.append(
+            f"{_plural(out['hyperv_hosts_missing'], 'host')} in the hosts file "
+            f"{'has' if out['hyperv_hosts_missing'] == 1 else 'have'} no row in the results file and "
+            f"{'was' if out['hyperv_hosts_missing'] == 1 else 'were'} not assessed."
+        )
     if no_module:
         warnings.append(
             f"{_plural(len(no_module), 'Hyper-V host')} did not have the Hyper-V PowerShell module (HV-00b); "
@@ -963,9 +1434,24 @@ def _score_hyperv(
     status = _mapping(block.get("status"))
     _score_checks(rules.HYPERV_CHECKS, status, scores, notes, not_scored)
     assessed = _count(block.get("hyperv_hosts_assessed"))
+    per_check = {
+        _text(row.get("id")): row
+        for row in (block.get("checks") if isinstance(block.get("checks"), list) else [])
+        if isinstance(row, Mapping)
+    }
     for check_id, (_title, rule_score) in rules.HYPERV_CHECKS.items():
         key = rules.item_key(check_id)
-        if rule_score is None or status.get(key) != rules.STATUS_NOT_COMPLIANT:
+        if rule_score is None:
+            continue
+        no_answer = _count(_mapping(per_check.get(check_id)).get("hosts_no_answer"))
+        if status.get(key) == rules.STATUS_COMPLIANT and no_answer:
+            # Spec 9.4: the check is judged on the hosts that answered. Say which did not.
+            notes[key] = (
+                f"{check_id} is Compliant on every host that answered; {_plural(no_answer, 'host')} reported "
+                "Unknown or Manual and "
+                f"{'is' if no_answer == 1 else 'are'} not assessed for it."
+            )
+        if status.get(key) != rules.STATUS_NOT_COMPLIANT:
             continue
         failing = _count(block.get(f"{key}_hosts"))
         notes[key] = f"{check_id} is Not-Compliant on {failing} of {_plural(assessed, 'assessed host')}."
@@ -1115,20 +1601,24 @@ def _prefill_bk_08(
 ) -> Optional[str]:
     """Pre-fill BK-08 from block A's inventory (spec 7.3). Returns a warning when the two disagree.
 
-    The inventory is used once the assessor has signed block A off. What it
-    shows as joined to the domain outranks a client's answer nobody has
-    reviewed; what it shows as not joined never replaces a client's "Does not
-    meet" or "Not sure", because the scan does not see every repository.
+    The inventory is used only while the assessor's sign-off of block A
+    stands: when the sign-off is withdrawn, so is what it pre-filled. What
+    the inventory shows as joined to the domain outranks a client's answer
+    nobody has reviewed; what it shows as not joined never replaces a
+    client's "Does not meet" or "Not sure", because the scan does not see
+    every repository. "Meets" is pre-filled only when every backup server
+    reads ``No`` and no inventory row was left out as unrecognised.
     """
 
     found: Optional[str] = None
-    if mgmt.get("sign_off_given") == YES:
+    if mgmt.get("sign_off_given") == YES and mgmt.get("signed_off") is True:
         backups = _count(mgmt.get("backup"))
         if _count(mgmt.get("backup_domain_joined")) > 0:
             found = rules.OUTCOME_NOT_MET
         elif (
             backups > 0
             and _count(mgmt.get("backup_not_domain_joined")) == backups
+            and _count(mgmt.get("inventory_unrecognised_rows")) == 0
             and client.get("bk_08") not in (rules.OUTCOME_NOT_MET, rules.OUTCOME_NOT_SURE)
         ):
             found = rules.OUTCOME_MEETS
@@ -1289,10 +1779,31 @@ def _derive_backup(block: Mapping[str, Any], mgmt: Mapping[str, Any], context: M
             + ", ".join(not_sure_with_evidence)
             + "."
         )
-    if out.get("analyzer_status") == rules.ANALYZER_RUN and out.get("analyzer_failed") is None:
-        warnings.append("The analyzer was run but the number of failed items is blank, so BK-15 is not assessed.")
+    if out.get("analyzer_status") == rules.ANALYZER_RUN:
+        if _analyzer_failed(out) is None:
+            warnings.append(
+                "The analyzer was run but the number of failed items is blank, so BK-15 is not assessed."
+            )
+        elif _analyzer_failed(out) == 0 and _whole_number(out.get("analyzer_total")) == 0:
+            warnings.append("The analyzer is recorded as run with no item checked, so BK-15 is not assessed.")
     out["warnings"] = warnings
     return out
+
+
+def _whole_number(value: Any) -> Optional[int]:
+    """Return a typed count as a whole number of zero or more, or ``None`` for anything else."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0 or float(value) != int(value):
+        return None
+    return int(value)
+
+
+def _analyzer_failed(block: Mapping[str, Any]) -> Optional[int]:
+    """BK-15's number of failed items, or ``None`` when no usable number was typed."""
+
+    return _whole_number(block.get("analyzer_failed"))
 
 
 def _score_backup(
@@ -1338,16 +1849,18 @@ def _score_backup(
             "the backup server."
         )
 
-    family_none = block.get("product_family") == rules.FAMILY_NONE
-    failed = block.get("analyzer_failed")
-    if family_none or block.get("analyzer_status") != rules.ANALYZER_RUN:
+    failed = _analyzer_failed(block)
+    if block.get("product_family") == rules.FAMILY_NONE or block.get("analyzer_status") != rules.ANALYZER_RUN:
         if block.get("analyzer_status"):
             notes[rules.BK_15_KEY] = "The vendor's security analyzer was not run."
-    elif isinstance(failed, (int, float)) and not isinstance(failed, bool) and failed >= 0:
-        scores[rules.BK_15_KEY] = rules.analyzer_score(int(failed))
-        notes[rules.BK_15_KEY] = f"The vendor's security analyzer reports {_plural(int(failed), 'failed item')}."
-    else:
+    elif failed is None:
         notes[rules.BK_15_KEY] = "The analyzer was run but the number of failed items was not recorded."
+    elif failed == 0 and _whole_number(block.get("analyzer_total")) == 0:
+        # Nothing failed because nothing was checked: that is not a clean result.
+        notes[rules.BK_15_KEY] = "The analyzer is recorded as run with no item checked: not assessed."
+    else:
+        scores[rules.BK_15_KEY] = rules.analyzer_score(failed)
+        notes[rules.BK_15_KEY] = f"The vendor's security analyzer reports {_plural(failed, 'failed item')}."
 
 
 # ---------------------------------------------------------------------------
@@ -1436,7 +1949,7 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     area = area if isinstance(area, Mapping) else {}
     platform_review = _platform_review_in_scope(context)
     values: Dict[str, Any] = {}
-    values[BLOCK_MGMT] = _derive_mgmt_plane(_mapping(area.get(BLOCK_MGMT)), artifacts)
+    values[BLOCK_MGMT] = _derive_mgmt_plane(_mapping(area.get(BLOCK_MGMT)), artifacts, area)
     values[BLOCK_VSPHERE] = _derive_vsphere(artifacts, platform_review)
     values[BLOCK_HYPERV] = _derive_hyperv(artifacts, platform_review)
     values[BLOCK_BACKUP] = _derive_backup(_mapping(area.get(BLOCK_BACKUP)), values[BLOCK_MGMT], context)
@@ -1458,14 +1971,27 @@ def score(area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mappin
     scores: Dict[str, Optional[int]] = {key: None for key in rules.METRIC_KEYS}
     notes: Dict[str, str] = {}
     info_only: List[str] = []
-    _score_mgmt_plane(_mapping(area.get(BLOCK_MGMT)), scores, notes)
+    mgmt = _mapping(area.get(BLOCK_MGMT))
+    # The gate is checked against the files themselves, not against a flag in the values.
+    gated: Dict[str, str] = {}
+    if _sign_off_stands(mgmt, evidence_revision(artifacts)):
+        _score_mgmt_plane(mgmt, scores, notes)
+    elif mgmt.get("inventory_uploaded") == YES or upload_present(artifacts, INVENTORY):
+        gated = {key: rules.MGMT_GATE_REASON for key in rules.MGMT_METRIC_KEYS}
+    else:
+        # With no inventory there is nothing to sign off, so an override has nothing to stand on.
+        gated = {
+            key: rules.MGMT_NO_INVENTORY_REASON
+            for key in rules.MGMT_METRIC_KEYS
+            if score_override(area, key) is not None
+        }
     _score_vsphere(_mapping(area.get(BLOCK_VSPHERE)), scores, notes, info_only)
     _score_hyperv(_mapping(area.get(BLOCK_HYPERV)), scores, notes, info_only)
     _score_backup(_mapping(area.get(BLOCK_BACKUP)), scores, notes, bool(context.get("is_express")))
 
     # An item the assessor scored by hand is no longer "information only".
     not_scored = [key for key in info_only if score_override(area, key) is None]
-    result = finalize(scores, area, notes, not_scored=not_scored)
+    result = finalize(scores, area, notes, not_scored=not_scored, gated=gated)
     block_scores: Dict[str, Optional[int]] = OrderedDict()
     for block_key, metric_keys in rules.BLOCK_METRIC_KEYS.items():
         scored = [result.metric_scores[key] for key in metric_keys if result.metric_scores.get(key) is not None]
@@ -1483,17 +2009,24 @@ def score(area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mappin
     return result
 
 
-def _item_fails(area: Mapping[str, Any], key: str) -> bool:
-    """True when an item raises its CAP entry (spec 10); the assessor's override of its score wins."""
+def _item_fails(area: Mapping[str, Any], key: str, mgmt_scores: Optional[Mapping[str, Optional[int]]]) -> bool:
+    """True when an item raises its CAP entry (spec 10); the assessor's override of its score wins.
 
+    ``mgmt_scores`` holds block A's computed scores, or is ``None`` while its
+    sign-off does not stand. The sign-off is looked at before any override:
+    an override cannot raise a block A entry the gate holds back.
+    """
+
+    if key in rules.MGMT_METRICS:
+        if mgmt_scores is None:
+            return False
+        override = score_override(area, key)
+        if override is not None:
+            return override > 1
+        return (mgmt_scores.get(key) or 0) > 1
     override = score_override(area, key)
     if override is not None:
         return override > 1
-    if key in rules.MGMT_CAP_CONDITIONS:
-        mgmt = _mapping(area.get(BLOCK_MGMT))
-        return mgmt.get("sign_off_given") == YES and any(
-            _count(mgmt.get(field)) > 0 for field in rules.MGMT_CAP_CONDITIONS[key]
-        )
     if key == rules.VS_EOL_KEY:
         return _count(_mapping(area.get(BLOCK_VSPHERE)).get("esxi_hosts_unsupported")) > 0
     if key.startswith(("vs_", "vc_")):
@@ -1505,7 +2038,7 @@ def _item_fails(area: Mapping[str, Any], key: str) -> bool:
         return (
             backup.get("product_family") != rules.FAMILY_NONE
             and backup.get("analyzer_status") == rules.ANALYZER_RUN
-            and _count(backup.get("analyzer_failed")) > 0
+            and (_analyzer_failed(backup) or 0) > 0
         )
     return key in rules.BACKUP_CONTROLS and effective_outcome(backup, key) == rules.OUTCOME_NOT_MET
 
@@ -1519,8 +2052,15 @@ def cap(
     """Return the grouped CAP entries to raise, in the spec's order. Each is raised once."""
 
     area = area if isinstance(area, Mapping) else {}
+    mgmt = _mapping(area.get(BLOCK_MGMT))
+    mgmt_scores: Optional[Dict[str, Optional[int]]] = None
+    if _sign_off_stands(mgmt, evidence_revision(artifacts)):
+        mgmt_scores = {}
+        _score_mgmt_plane(mgmt, mgmt_scores, {})
     return [
-        issue for issue, items in VIRT_BACKUP_CAP_ITEMS.items() if any(_item_fails(area, key) for key in items)
+        issue
+        for issue, items in VIRT_BACKUP_CAP_ITEMS.items()
+        if any(_item_fails(area, key, mgmt_scores) for key in items)
     ]
 
 
@@ -1567,16 +2107,27 @@ def _mgmt_sections() -> List[Dict[str, Any]]:
             "title": "A. Assessor sign-off",
             "help": (
                 "These files are written by an assisted review, not by a script. Block A is not scored until "
-                "the box is ticked and a name and a date are given."
+                "the box is ticked and a name and a date are given. The sign-off covers the three files as they "
+                "stand: uploading, replacing or removing one withdraws it, as does changing the name or the date, "
+                "and it has to be given again."
             ),
             "fields": [
                 {
                     "path": _path(BLOCK_MGMT, "signed_off"),
                     "label": "I have reviewed the management-plane files",
                     "type": "checkbox",
+                    # The framework records who ticked the box and when; the page cannot.
+                    "stamp": True,
                 },
                 {"path": _path(BLOCK_MGMT, "signed_off_by"), "label": "Assessor", "type": "text", "max_length": 120},
                 {"path": _path(BLOCK_MGMT, "signed_off_date"), "label": "Date", "type": "date"},
+                # Which files the page was showing when it was drawn. ``derive`` binds a
+                # sign-off only when this is still the files' revision.
+                {
+                    "path": _path(BLOCK_MGMT, SIGN_OFF_TOKEN_FIELD),
+                    "type": "token",
+                    "value_path": _path(BLOCK_MGMT, "evidence_revision"),
+                },
             ],
         },
         {
@@ -1586,6 +2137,8 @@ def _mgmt_sections() -> List[Dict[str, Any]]:
                 BLOCK_MGMT,
                 (
                     ("sign_off_given", "Signed off"),
+                    (SIGN_OFF_STAMP_FIELDS[0], "Signed off by (account)"),
+                    (SIGN_OFF_STAMP_FIELDS[1], "Signed off at"),
                     ("scanner_zone", "Scanner zone"),
                     ("assets_classified", "Assets classified"),
                     ("assets_low_confidence", "Low-confidence assets (not scored)"),
@@ -1614,6 +2167,20 @@ def _mgmt_sections() -> List[Dict[str, Any]]:
             ),
         },
         {"type": "warnings", "title": "A. Coverage", "path": _path(BLOCK_MGMT, "warnings")},
+        {
+            "type": "table",
+            "title": "A. Sign-offs withdrawn",
+            "path": _path(BLOCK_MGMT, SIGN_OFF_HISTORY_FIELD),
+            "columns": [
+                {"key": "signed_off_by", "label": "Assessor"},
+                {"key": "signed_off_date", "label": "Date"},
+                {"key": "account", "label": "Account"},
+                {"key": "signed_at", "label": "Signed at"},
+                {"key": "withdrawn_at", "label": "Withdrawn at"},
+                {"key": "reason", "label": "Withdrawn because"},
+            ],
+            "empty": "No sign-off has been withdrawn.",
+        },
         {"type": "scores", "title": "A. Scores", "metric_keys": list(rules.MGMT_METRIC_KEYS)},
     ]
 

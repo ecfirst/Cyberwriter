@@ -49,6 +49,9 @@ STATUS_MANUAL = "Manual"
 STATUS_UNKNOWN = "Unknown"
 STATUS_NA = "N/A"
 
+# The six words the two audit scripts write, as the specs list them.
+STATUS_WORDS = (STATUS_COMPLIANT, STATUS_NOT_COMPLIANT, STATUS_INFO, STATUS_MANUAL, STATUS_UNKNOWN, STATUS_NA)
+
 _STATUS_BY_WORD = {
     "compliant": STATUS_COMPLIANT,
     "not-compliant": STATUS_NOT_COMPLIANT,
@@ -83,6 +86,25 @@ def stronger_status(current: Optional[str], new: Optional[str]) -> Optional[str]
     if _STATUS_RANK.get(new or "", 0) > _STATUS_RANK.get(current or "", 0):
         return new
     return current
+
+
+def single_check_status(statuses: List[str]) -> Optional[str]:
+    """Return the status of a check that should have one row, from every row that names it.
+
+    ``Not-Compliant`` on any row stands. Rows that disagree otherwise are
+    never read as ``Compliant``: the check takes the strongest of the other
+    statuses, so it is not scored 1 on half an answer.
+    """
+
+    found = [status for status in statuses if status in _STATUS_RANK]
+    if not found:
+        return None
+    if STATUS_NOT_COMPLIANT in found:
+        return STATUS_NOT_COMPLIANT
+    if len(set(found)) == 1:
+        return found[0]
+    others = [status for status in found if status != STATUS_COMPLIANT]
+    return max(others, key=lambda status: _STATUS_RANK[status])
 
 
 OUTCOME_MEETS = "Meets"
@@ -159,6 +181,20 @@ MGMT_EXPOSURE_REASONS: Tuple[Tuple[str, int], ...] = (
 )
 MGMT_EXPOSURE_SCORES = {norm(reason): score for reason, score in MGMT_EXPOSURE_REASONS}
 
+# The words the Layers 1-2 spec (5.2) documents for the enumerated columns of
+# the three management-plane files, lower-cased with the spaces taken out. A
+# value outside them does not refuse the file: the spec has the row kept,
+# counted as unrecognised and left out of scoring.
+MGMT_JOINED_WORDS = ("", "yes", "no", "unknown", "notchecked")
+MGMT_OBSOLETE_WORDS = ("", "yes", "no")
+MGMT_KEV_WORDS = ("yes", "no", "notchecked")
+MGMT_RANSOMWARE_WORDS = ("", "known", "unknown", "notchecked")
+MGMT_SEVERITY_WORDS = ("", "critical", "severe", "moderate")
+MGMT_NOT_CHECKED = "notchecked"
+
+MGMT_GATE_REASON = "Not scored until the management-plane files are signed off."
+MGMT_NO_INVENTORY_REASON = "Not scored: block A needs the inventory file and the assessor's sign-off."
+
 # ---------------------------------------------------------------------------
 # Block B: vSphere. ``None`` marks a check that is never scored.
 # ---------------------------------------------------------------------------
@@ -202,6 +238,10 @@ SSO_DEFAULT_DOMAIN = "VSPHERE.LOCAL"
 # Block C: Hyper-V
 # ---------------------------------------------------------------------------
 
+# What the virtual machines file documents for the two columns that are counted.
+HYPERV_VM_GENERATIONS = ("1", "2")
+HYPERV_VM_SECURE_BOOT = ("On", "Off", "N/A", "Unknown")
+
 HYPERV_CHECKS: "OrderedDict[str, Tuple[str, Optional[int]]]" = OrderedDict(
     [
         ("HV-01", ("Host uses a minimal installation option", None)),
@@ -228,6 +268,8 @@ HYPERV_CHECKS: "OrderedDict[str, Tuple[str, Optional[int]]]" = OrderedDict(
 )
 HV_UNREACHABLE_ID = "HV-00"
 HV_NO_MODULE_ID = "HV-00b"
+# Every value the ``ID`` column of the Hyper-V results file may hold.
+HYPERV_ROW_IDS: Tuple[str, ...] = (HV_UNREACHABLE_ID, HV_NO_MODULE_ID) + tuple(HYPERV_CHECKS)
 # A check whose score rises when its details hold these words: key -> (words, score, count field).
 HYPERV_DETAIL_RULES: Dict[str, Tuple[str, int, str]] = {
     "hv_02": ("Active Directory Domain Services", 4, "hv_02_domain_controller_hosts"),
@@ -474,18 +516,10 @@ ITEM_LABELS: Dict[str, str] = _metric_labels()
 METRIC_LABELS: Dict[str, str] = {key: ITEM_LABELS[key] for key in METRIC_KEYS}
 
 # ---------------------------------------------------------------------------
-# CAP entries (section 10). ``items`` are metric keys; a block A entry is
-# raised from the workbook count named in ``MGMT_CAP_CONDITIONS``.
+# CAP entries (section 10). ``items`` are metric keys. A block A entry is
+# raised when its sub-metric scores above 1, and only while the block's
+# sign-off stands.
 # ---------------------------------------------------------------------------
-
-# Block A metric -> the counts that raise its CAP entry when any is above 0.
-MGMT_CAP_CONDITIONS: Dict[str, Tuple[str, ...]] = {
-    "mgmt_known_exploited": ("kev_assets",),
-    "mgmt_obsolete": ("obsolete_assets",),
-    "mgmt_exploitable": ("exploitable_assets", "critical_assets"),
-    "mgmt_domain_joined": ("virt_mgmt_domain_joined",),
-    "mgmt_exposure": ("exposure_rows",),
-}
 
 CAP_ENTRIES: Tuple[Tuple[Tuple[str, ...], str, str, int], ...] = (
     (

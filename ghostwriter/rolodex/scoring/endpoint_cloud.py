@@ -18,7 +18,7 @@ from typing import Any, Dict, Mapping, Optional
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import as_int, norm
 from ghostwriter.rolodex.scoring.context import option_flag
-from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
+from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
 
 OPTION_ID = "internal.endpoint"
 WORKBOOK_KEY = "endpoint"
@@ -33,6 +33,12 @@ DOMAIN_FIGURES = ("total_computers", "audited_computers", "systems_ood", "open_w
 # ``Sources`` joins the sources that answered for a device with ``+``.
 SOURCE_KEYS = ("intune", "compliance", "defender")
 _ASSESSED_SCOPE = "assessed"
+# The five scopes of the spec (section 8.1). Only ``Assessed`` devices are counted.
+SCOPES = ("Assessed", "Inactive", "Unmanaged-Registered", "Other-Platform", "Disabled")
+_SCOPE_WORDS = {norm(scope) for scope in SCOPES}
+# The three verdicts of the spec (section 8.3), and what the script writes for a device
+# that is not in the ``Assessed`` scope.
+VERDICTS = ("Protected", "Missing", "Unknown", "Not Assessed")
 _VERDICT_KEYS = {"protected": "protected", "missing": "missing", "unknown": "unknown"}
 
 ENDPOINT_CLOUD = UploadSpec(
@@ -42,6 +48,10 @@ ENDPOINT_CLOUD = UploadSpec(
     required_headers=("Scope", "Verdict", "Sources"),
     file_hint="<tenant>-endpoint-cloud.csv",
     help_text="From EndpointAssessment.ps1 in its Entra ID and Intune mode. Read in cloud mode only.",
+    cell_rules={
+        "Scope": CellRule("choice", SCOPES, required=True),
+        "Verdict": CellRule("choice", VERDICTS),
+    },
 )
 
 
@@ -63,6 +73,7 @@ def empty_cloud() -> Dict[str, Any]:
         "protected": None,
         "missing": None,
         "unknown": None,
+        "unread": None,
         "sources": {key: None for key in SOURCE_KEYS},
     }
 
@@ -71,14 +82,26 @@ def build_cloud(artifacts: Any, mode: Optional[str]) -> Dict[str, Any]:
     """Count the assessed devices by verdict, and the devices each source answered for.
 
     Only devices whose ``Scope`` is ``Assessed`` are counted. A device that
-    is not Protected or Missing is Unknown; it is never counted as Missing.
+    is not Protected or Missing is Unknown; it is never counted as Missing,
+    and it is never counted as Protected either: a blank verdict is Unknown.
+
+    A row whose ``Scope`` is none of the five the tool writes cannot be said
+    to be in or out of the count. It is counted in ``unread`` and nowhere
+    else. When no row of the file has a scope, nothing can be counted and
+    the figures are ``None``, not 0.
     """
 
     if mode != MODE_CLOUD or not upload_present(artifacts, ENDPOINT_CLOUD):
         return empty_cloud()
-    cloud: Dict[str, Any] = {"devices_total": 0, "protected": 0, "missing": 0, "unknown": 0}
+    rows = upload_rows(artifacts, ENDPOINT_CLOUD)
+    unread = sum(1 for row in rows if norm(row.get("Scope")) not in _SCOPE_WORDS)
+    if rows and unread == len(rows):
+        nothing = empty_cloud()
+        nothing["unread"] = unread
+        return nothing
+    cloud: Dict[str, Any] = {"devices_total": 0, "protected": 0, "missing": 0, "unknown": 0, "unread": unread}
     sources = {key: 0 for key in SOURCE_KEYS}
-    for row in upload_rows(artifacts, ENDPOINT_CLOUD):
+    for row in rows:
         if norm(row.get("Scope")) != _ASSESSED_SCOPE:
             continue
         cloud["devices_total"] += 1
@@ -94,14 +117,19 @@ def build_cloud(artifacts: Any, mode: Optional[str]) -> Dict[str, Any]:
 def build_totals(area: Any) -> Dict[str, Optional[int]]:
     """Add each per-domain figure up across the domains. An empty figure counts as 0.
 
-    With no domain entered there is nothing to add up and every total is ``None``.
+    With no domain entered there is nothing to add up and every total is
+    ``None``. So is the total of a figure no domain holds: nothing entered is
+    not a total of 0.
     """
 
     domains = area.get("domains") if isinstance(area, Mapping) else None
     entries = [entry for entry in domains if isinstance(entry, Mapping)] if isinstance(domains, list) else []
-    if not entries:
-        return {figure: None for figure in DOMAIN_FIGURES}
-    return {figure: sum(as_int(entry.get(figure)) for entry in entries) for figure in DOMAIN_FIGURES}
+    totals: Dict[str, Optional[int]] = {}
+    for figure in DOMAIN_FIGURES:
+        entered = [as_int(entry.get(figure), None) for entry in entries]
+        entered = [number for number in entered if number is not None]
+        totals[figure] = sum(entered) if entered else None
+    return totals
 
 
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -152,6 +180,7 @@ CARD: Dict[str, Any] = {
                 {"path": "cloud.protected", "label": "Protected"},
                 {"path": "cloud.missing", "label": "Missing enabled, up-to-date security software"},
                 {"path": "cloud.unknown", "label": "Unknown"},
+                {"path": "cloud.unread", "label": "Rows with no scope the file uses (not counted)"},
                 {"path": "cloud.sources.intune", "label": "Devices Intune answered for"},
                 {"path": "cloud.sources.compliance", "label": "Devices compliance answered for"},
                 {"path": "cloud.sources.defender", "label": "Devices Defender for Endpoint answered for"},

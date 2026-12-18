@@ -26,13 +26,45 @@ class OptionScore:
 
 
 @dataclass(frozen=True)
+class CellRule:
+    """What one column of an uploaded file may hold.
+
+    A file with a cell that breaks its column's rule is refused whole, so a
+    value the scorer would not understand is never read as "nothing found".
+
+    ``kind`` is one of:
+
+    ``"choice"``  one of ``choices``, compared lower-cased with the spaces taken out
+    ``"count"``   a whole number, zero or more
+    ``"number"``  a finite number, zero or more
+    ``"date"``    an ISO date or date and time
+    ``"text"``    anything (use with ``required``)
+
+    A blank cell is accepted unless ``required`` is set. A blank is never a
+    "No": the scorer treats it as unknown.
+    """
+
+    kind: str = "text"
+    choices: Tuple[str, ...] = ()
+    required: bool = False
+
+
+@dataclass(frozen=True)
 class UploadSpec:
     """One file an option's card accepts.
 
     ``required_headers`` and ``optional_headers`` are the column names as the
     tool writes them. They are matched trimmed and without regard to case. A
-    file with a required column missing is rejected. Columns not listed are
-    dropped, so nothing the report does not need is stored.
+    file with a required column missing is rejected, and so is one that names
+    a listed column twice or has a row with more or fewer cells than the
+    header. Columns not listed are dropped, so nothing the report does not
+    need is stored.
+
+    ``cell_rules`` maps a listed column to the :class:`CellRule` its cells
+    must meet. ``free_text_headers`` names the columns that hold prose
+    (details, notes, error text): an over-long cell there is cut to the cell
+    limit, where in any other column it is refused. Free text is never shown
+    to a client as it stands.
 
     ``artifact_key`` is the ``Project.data_artifacts`` key the rows are kept
     under; with ``artifact_subkey`` the rows sit one level down. ``scope``
@@ -54,6 +86,9 @@ class UploadSpec:
     flag: Optional[str] = None
     skip_line_prefixes: Tuple[str, ...] = ()
     help_text: str = ""
+    # Left out of the hash so a spec can still be a dictionary key.
+    cell_rules: Mapping[str, CellRule] = field(default_factory=dict, hash=False)
+    free_text_headers: Tuple[str, ...] = ()
 
 
 # (workbook_area, artifacts, context) -> values to merge into the workbook area

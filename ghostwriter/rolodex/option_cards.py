@@ -24,7 +24,17 @@ Section types
               ``text`` and ``action``, one of :data:`CARD_ACTIONS`
 
 Field types: ``number``, ``decimal``, ``text``, ``textarea``, ``select``
-(``choices``), ``checkbox``, ``yesno`` and ``date``.
+(``choices``), ``checkbox``, ``yesno``, ``date`` and ``token``.
+
+A ``token`` field is not shown. The page posts back, at ``path``, the value
+that was at ``value_path`` when the card was drawn, so the server can tell a
+save made from a page that is out of date (letters and digits, 128 at most).
+
+A field with ``"stamp": True`` records who turned it on and when, from the
+signed-in user and the server's clock, at ``<path>_stamp_by`` and
+``<path>_stamp_at``. The stamp is kept while the field stays on and cleared
+when it is turned off. No card field may sit at those two paths, so the
+page cannot write them.
 
 A section, field, row or column may carry ``comprehensive_only``,
 ``express_only`` or ``flag`` (an option flag that must be set); it is then
@@ -37,6 +47,7 @@ Paths are dotted and relative to the option's workbook values.
 
 from __future__ import annotations
 
+import re
 from datetime import date
 
 from django.utils import timezone
@@ -63,6 +74,9 @@ CARD_ACTIONS = {
 
 TEXT_MAX = 500
 TEXTAREA_MAX = 4000
+STAMP_BY_SUFFIX = "_stamp_by"
+STAMP_AT_SUFFIX = "_stamp_at"
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]{1,128}")
 LIST_MAX = 200
 _MISSING = object()
 
@@ -269,6 +283,9 @@ def coerce_field(field: Mapping[str, Any], value: Any) -> Any:
         if text in {"no", "n", "false", "0"}:
             return "No"
         return None
+    if field_type == "token":
+        text = str(value).strip()
+        return text if _TOKEN_RE.fullmatch(text) else None
     if field_type == "date":
         text = str(value).strip()[:10]
         try:
@@ -334,6 +351,25 @@ def _normalize_list(
     return items
 
 
+def _stamp_field(values: MutableMapping[str, Any], path: str, value: Any, existing: Any, user: Any) -> None:
+    """Record who turned a stamped field on and when; keep the stamp while it stays on."""
+
+    by_path = f"{path}{STAMP_BY_SUFFIX}"
+    at_path = f"{path}{STAMP_AT_SUFFIX}"
+    if not value:
+        _set_path(values, by_path, None)
+        _set_path(values, at_path, None)
+        return
+    stored = _get_path(existing, path)
+    if stored is not _MISSING and bool(stored):
+        # Already on: this save did not turn it on, so it stamps nothing. A
+        # field stored on with no stamp (from before stamps were kept) stays
+        # without one, for whoever reads the stamp to treat as it sees fit.
+        return
+    _set_path(values, by_path, user_label(user) or None)
+    _set_path(values, at_path, timezone.now().isoformat(timespec="seconds"))
+
+
 def normalize_card_payload(
     definition: OptionDefinition,
     payload: Any,
@@ -368,9 +404,14 @@ def normalize_card_payload(
             for field in _section_fields(section):
                 posted = _get_path(payload, field["path"])
                 if posted is not _MISSING:
-                    _set_path(values, field["path"], coerce_field(field, posted))
+                    value = coerce_field(field, posted)
+                    _set_path(values, field["path"], value)
+                    if field.get("stamp"):
+                        _stamp_field(values, field["path"], value, existing, user)
     if has_scores and definition.metric_keys:
-        values.update(read_override_payload(definition.metric_keys, payload, existing, user))
+        values.update(
+            read_override_payload(definition.metric_keys, payload, existing, user, definition.metric_labels)
+        )
     return values
 
 
@@ -396,7 +437,11 @@ def normalize_option_area_payload(
     for definition in definitions:
         if definition.option_id not in in_scope:
             continue
-        values = deep_merge(values, normalize_card_payload(definition, payload, existing, context, user))
+        # Each card is checked against what is stored plus what the cards
+        # before it accepted, so a list they share (the override history)
+        # gains every card's entries.
+        current = deep_merge(existing, values) if values else existing
+        values = deep_merge(values, normalize_card_payload(definition, payload, current, context, user))
     return values
 
 

@@ -377,13 +377,28 @@ class CredentialedAccessTests(SimpleTestCase):
         self.assertEqual((values["access_full"], values["access_not_assessed"]), (0, 3))
         self.assertEqual(values["warnings"], [])
 
-    def test_an_unknown_status_is_not_counted_as_anything(self):
+    def test_an_unknown_status_is_refused_at_upload_and_counted_apart_when_stored(self):
         text = ACCESS_HEADER + "10.40.0.1,a.hq.test,Linux,full,SSH,,,1,\n10.40.0.2,b.hq.test,Linux,Pending,,,,0,\n"
-        values = internal_scan.derive({}, nexpose_artifacts(access={"HQ": text}), context())
+        with self.assertRaises(option_uploads.UploadError) as raised:
+            nexpose_artifacts(access={"HQ": text})
+        self.assertIn("AccessStatus", str(raised.exception))
+        self.assertNotIn("Pending", str(raised.exception))
+
+        # Rows kept before cells were checked: in none of the four counts, and said so.
+        stored = {
+            "internal_access_report": {
+                "HQ": [{"IP": "10.40.0.1", "AccessStatus": "full"}, {"IP": "10.40.0.2", "AccessStatus": "Pending"}]
+            }
+        }
+        values = internal_scan.derive({}, stored, context())
         self.assertEqual(
             [values[key] for key in ("access_full", "access_limited", "access_failed", "access_not_assessed")],
             [1, 0, 0, 0],
         )
+        self.assertEqual(values["access_unread"], 1)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("1 row of the credentialed access report", values["warnings"][0])
+        self.assertNotIn("Pending", values["warnings"][0])
 
 
 class BucketTaggingTests(SimpleTestCase):
@@ -429,9 +444,16 @@ class BucketTaggingTests(SimpleTestCase):
         twice = SELECTION_HEADER + (
             "1,10.20.0.1,a.hq.test,Server,10.20.0.0/24,Random,x,\n"
             "2,10.20.0.1,a.hq.test,Server,10.20.0.0/24,Risk-flagged,x,\n"
-            "3,10.20.0.2,b.hq.test,Server,10.20.0.0/24,Surprise,x,\n"
         )
-        buckets = internal_scan.sample_buckets(nexpose_artifacts(selection={"HQ": twice}))
+        artifacts = nexpose_artifacts(selection={"HQ": twice})
+        # A bucket the sampler does not write is refused at upload; a row kept before
+        # cells were checked is tagged with no bucket.
+        with self.assertRaises(option_uploads.UploadError):
+            nexpose_artifacts(
+                selection={"HQ": twice + "3,10.20.0.2,b.hq.test,Server,10.20.0.0/24,Surprise,x,\n"}
+            )
+        artifacts["internal_sample_selection"]["selection"]["HQ"].append({"IP": "10.20.0.2", "Bucket": "Surprise"})
+        buckets = internal_scan.sample_buckets(artifacts)
         self.assertEqual(buckets, {"10.20.0.1": "risk_flagged"})
         self.assertEqual(internal_scan.host_bucket("10.20.0.1 (a.hq.test)", buckets), "risk_flagged")
         self.assertIsNone(internal_scan.host_bucket("10.20.0.2", buckets))
@@ -493,6 +515,7 @@ class InternalNexposeCardTests(SimpleTestCase):
                 "access_full",
                 "access_limited",
                 "access_not_assessed",
+                "access_unread",
                 "sample",
                 "validated_exploitable",
                 "validated_exploitable_rows",
@@ -547,6 +570,7 @@ EXPECTED_CLOUD = {
     "protected": 3,
     "missing": 2,
     "unknown": 2,
+    "unread": 0,
     "sources": {"intune": 4, "compliance": 3, "defender": 2},
 }
 EMPTY_CLOUD = {
@@ -554,6 +578,7 @@ EMPTY_CLOUD = {
     "protected": None,
     "missing": None,
     "unknown": None,
+    "unread": None,
     "sources": {"intune": None, "compliance": None, "defender": None},
 }
 
@@ -589,6 +614,7 @@ class EndpointCloudTests(SimpleTestCase):
                 "protected": 0,
                 "missing": 0,
                 "unknown": 0,
+                "unread": 0,
                 "sources": {"intune": 0, "compliance": 0, "defender": 0},
             },
         )
@@ -851,10 +877,26 @@ class DatabaseReviewTests(SimpleTestCase):
         stores_only = self.counts(database_artifacts(stores={"HQ": STORES_HQ}))
         self.assertEqual(stores_only["open_data_stores"], 1)
         self.assertIsNone(stores_only["listeners"])
-        mixed = self.counts(
-            database_artifacts(inventory={"HQ": INVENTORY_HQ, "Branch": INVENTORY_BRANCH}, stores={"HQ": STORES_NONE})
+        # A site's own file is its count: here HQ's lists the one store its inventory has.
+        mixed = database_artifacts(inventory={"HQ": INVENTORY_HQ, "Branch": INVENTORY_BRANCH}, stores={"HQ": STORES_HQ})
+        self.assertEqual(self.counts(mixed)["open_data_stores"], 2)
+        warnings = database.derive({}, mixed, context())["warnings"]
+        self.assertFalse(any("do not agree" in warning for warning in warnings), warnings)
+
+    def test_a_stores_file_that_disagrees_with_the_inventory_does_not_drop_the_finding(self):
+        # An empty stores file beside an inventory that names an open store: the store is kept.
+        artifacts = database_artifacts(
+            inventory={"HQ": INVENTORY_HQ, "Branch": INVENTORY_BRANCH}, stores={"HQ": STORES_NONE}
         )
-        self.assertEqual(mixed["open_data_stores"], 1)
+        self.assertEqual(self.counts(artifacts)["open_data_stores"], 2)
+        warnings = database.derive({}, artifacts, context())["warnings"]
+        self.assertTrue(any("do not agree" in warning and "HQ" in warning for warning in warnings), warnings)
+        self.assertFalse(any("Branch" in warning for warning in warnings), warnings)
+        # An empty stores file that agrees with its inventory is "none found".
+        clean = INVENTORY_HEADER + inventory_row("10.50.0.1", 1433, "mssql")
+        agreed = database_artifacts(inventory={"HQ": clean}, stores={"HQ": STORES_NONE})
+        self.assertEqual(self.counts(agreed)["open_data_stores"], 0)
+        self.assertEqual(database.derive({}, agreed, context())["warnings"], [])
 
     def test_internet_exposure_is_none_when_no_listener_was_checked_for_it(self):
         counts = self.counts(database_artifacts(inventory={"Branch": INVENTORY_BRANCH}))
@@ -954,7 +996,7 @@ class DatabasePrefillTests(SimpleTestCase):
     def test_nothing_is_filled_without_an_inventory(self):
         artifacts = database_artifacts(stores={"HQ": STORES_HQ}, reconcile={"HQ": RECONCILE_HQ})
         values = database.derive({}, artifacts, self.ctx)
-        self.assertEqual(sorted(values), sorted(DB_COUNT_KEYS))
+        self.assertEqual(sorted(values), sorted(DB_COUNT_KEYS + ("warnings",)))
 
     def test_weak_creds_and_total_open_are_never_returned(self):
         area = {"weak_creds": 4, "total_open": 11, "subnets": "10.50.0.0/24"}
@@ -975,6 +1017,449 @@ class DatabasePrefillTests(SimpleTestCase):
     def test_an_engine_the_table_does_not_know_is_listed_as_written(self):
         rows = [{"Engine": "couchdb"}, {"Engine": "mssql"}, {"Engine": ""}, {"Engine": "MSSQL"}]
         self.assertEqual(database.engine_labels(rows), "MSSQL, couchdb")
+
+
+# ---------------------------------------------------------------------------
+# Review finding CW-B03: a cell that says neither yes nor no is not a "no"
+# ---------------------------------------------------------------------------
+
+
+def refused(test, option_id, spec, text, column, scope="HQ", encoding="utf-8", leaked=()):
+    """Assert the upload path refuses ``text`` for ``column`` and repeats no cell of it."""
+
+    with test.assertRaises(option_uploads.UploadError) as raised:
+        put({}, option_id, spec, text, scope=scope, encoding=encoding)
+    message = str(raised.exception)
+    test.assertIn(column, message)
+    for word in leaked:
+        test.assertNotIn(word, message)
+
+
+class InternalScanUnreadRowsTests(SimpleTestCase):
+    """Sample selection and credentialed access: rows that name no bucket or status."""
+
+    def stored_access(self, *statuses):
+        rows = [{"IP": f"10.40.0.{number}", "AccessStatus": status} for number, status in enumerate(statuses, 1)]
+        return {"internal_access_report": {"HQ": rows}}
+
+    def stored_selection(self, *buckets):
+        rows = [{"IP": f"10.20.0.{number}", "Bucket": bucket} for number, bucket in enumerate(buckets, 1)]
+        return {"internal_sample_selection": {"selection": {"HQ": rows}}}
+
+    def test_valid_statuses_are_counted_with_no_unread_row(self):
+        values = internal_scan.derive({}, nexpose_artifacts(access={"HQ": access_file(full=3, failed=1)}), context())
+        self.assertEqual((values["access_full"], values["access_failed"], values["access_unread"]), (3, 1, 0))
+        self.assertEqual(values["warnings"], [])
+
+    def test_a_header_only_access_report_counts_zero(self):
+        values = internal_scan.derive({}, nexpose_artifacts(access={"HQ": ACCESS_HEADER}), context())
+        for key in ("access_full", "access_limited", "access_failed", "access_not_assessed", "access_unread"):
+            self.assertEqual(values[key], 0, key)
+        self.assertEqual(values["warnings"], [])
+
+    def test_no_access_report_leaves_the_unread_count_empty(self):
+        self.assertIsNone(internal_scan.derive({}, {}, context())["access_unread"])
+
+    def test_an_access_report_with_no_status_at_all_gives_no_counts(self):
+        values = internal_scan.derive({}, self.stored_access("", "Pending", "OK"), context())
+        for key in ("access_full", "access_limited", "access_failed", "access_not_assessed"):
+            self.assertIsNone(values[key], key)
+        self.assertEqual(values["access_unread"], 3)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("3 rows of the credentialed access report", values["warnings"][0])
+
+    def test_rows_with_no_status_do_not_hide_a_low_share_of_full_access(self):
+        values = internal_scan.derive({}, self.stored_access("Full", "Failed", "Failed", "", "Pending"), context())
+        self.assertEqual((values["access_full"], values["access_failed"], values["access_unread"]), (1, 2, 2))
+        self.assertEqual(len(values["warnings"]), 2)
+        self.assertIn("1 of 3 scanned hosts", values["warnings"][0])
+        self.assertIn("2 rows of the credentialed access report", values["warnings"][1])
+        for warning in values["warnings"]:
+            self.assertNotIn("Pending", warning)
+
+    def test_the_card_shows_the_rows_with_no_status(self):
+        paths = [
+            item["path"]
+            for section in internal_scan.DEFINITIONS[0].card["sections"]
+            for item in section.get("items", [])
+        ]
+        self.assertIn("access_unread", paths)
+
+    def test_a_selection_with_no_bucket_at_all_gives_no_bucket_counts(self):
+        values = internal_scan.derive({}, self.stored_selection("", "Surprise"), context())
+        site = values["sample"]["sites"][0]
+        self.assertEqual(site["hosts_selected"], 2)
+        for bucket in ("required", "risk_flagged", "random"):
+            self.assertIsNone(site[bucket], bucket)
+            self.assertIsNone(values["sample"][bucket], bucket)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("HQ (2)", values["warnings"][0])
+        self.assertNotIn("Surprise", values["warnings"][0])
+
+    def test_a_selected_host_with_no_bucket_is_reported_beside_the_counted_ones(self):
+        values = internal_scan.derive({}, self.stored_selection("Required", "random", "Surprise"), context())
+        site = values["sample"]["sites"][0]
+        self.assertEqual(
+            (site["hosts_selected"], site["required"], site["risk_flagged"], site["random"]), (3, 1, 0, 1)
+        )
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("HQ (1)", values["warnings"][0])
+
+    def test_a_valid_selection_and_a_header_only_selection_warn_about_nothing(self):
+        for text, expected in ((SELECTION_HQ, (4, 2, 1, 1)), (SELECTION_HEADER, (0, 0, 0, 0))):
+            values = internal_scan.derive({}, nexpose_artifacts(selection={"HQ": text}), context())
+            site = values["sample"]["sites"][0]
+            self.assertEqual(
+                (site["hosts_selected"], site["required"], site["risk_flagged"], site["random"]), expected
+            )
+            self.assertEqual(values["warnings"], [])
+
+    def test_the_selection_file_is_refused_for_a_bucket_or_an_address_it_does_not_use(self):
+        row = "1,{ip},a.hq.test,Server,10.20.0.0/24,{bucket},x,\n"
+        put({}, internal_scan.OPTION_ID, internal_scan.SAMPLE_SELECTION, SELECTION_HQ, scope="HQ")
+        for ip, bucket, column in (
+            ("10.20.0.1", "Surprise", "Bucket"),
+            ("10.20.0.1", "", "Bucket"),
+            ("", "Required", "IP"),
+        ):
+            text = SELECTION_HEADER + row.format(ip=ip, bucket=bucket)
+            refused(self, internal_scan.OPTION_ID, internal_scan.SAMPLE_SELECTION, text, column, leaked=("Surprise",))
+
+    def test_the_access_report_is_refused_for_a_status_or_an_address_it_does_not_use(self):
+        row = "{ip},a.hq.test,Linux,{status},SSH,,,1,\n"
+        for status in ("Full", "limited", "FAILED", "Not Assessed"):
+            text = ACCESS_HEADER + row.format(ip="10.40.0.1", status=status)
+            put({}, internal_scan.OPTION_ID, internal_scan.ACCESS_REPORT, text, scope="HQ")
+        for ip, status, column in (
+            ("10.40.0.1", "Partial", "AccessStatus"),
+            ("10.40.0.1", "", "AccessStatus"),
+            ("", "Full", "IP"),
+        ):
+            text = ACCESS_HEADER + row.format(ip=ip, status=status)
+            refused(self, internal_scan.OPTION_ID, internal_scan.ACCESS_REPORT, text, column, leaked=("Partial",))
+
+    def test_the_exclusions_file_is_refused_for_a_blank_host_or_reason_or_an_unknown_type(self):
+        header = EXCLUSIONS_HQ.splitlines(keepends=True)[0]
+        row = "{host},10.20.0.9,{kind},{reason},A Person,2026-12-01,Yes,Random,10.20.1.40\n"
+        for kind in ("ClientExclusion", "ScopeExclusion", "AuthFailure", "Unreachable", ""):
+            text = header + row.format(host="10.20.0.9", kind=kind, reason="Fragile lab controller")
+            put({}, internal_scan.OPTION_ID, internal_scan.SAMPLE_EXCLUSIONS, text, scope="HQ")
+        for host, kind, reason, column in (
+            ("", "ClientExclusion", "Fragile lab controller", "Host"),
+            ("10.20.0.9", "ClientExclusion", "", "Reason"),
+            ("10.20.0.9", "Holiday", "Fragile lab controller", "Type"),
+        ):
+            text = header + row.format(host=host, kind=kind, reason=reason)
+            refused(
+                self,
+                internal_scan.OPTION_ID,
+                internal_scan.SAMPLE_EXCLUSIONS,
+                text,
+                column,
+                leaked=("Holiday", "Fragile"),
+            )
+
+    def test_a_long_exclusion_reason_is_kept_short_and_not_refused(self):
+        header = EXCLUSIONS_HQ.splitlines(keepends=True)[0]
+        reason = "Fragile lab controller " * 60
+        text = header + f"10.20.0.9,10.20.0.9,ClientExclusion,{reason},A Person,2026-12-01,Yes,Random,\n"
+        artifacts = put({}, internal_scan.OPTION_ID, internal_scan.SAMPLE_EXCLUSIONS, text, scope="HQ")
+        site = internal_scan.derive({}, artifacts, context())["sample"]["sites"][0]
+        self.assertEqual(len(site["exclusions"]), 1)
+        self.assertLessEqual(len(site["exclusions"][0]["reason"]), internal_scan.REASON_MAX)
+
+
+class EndpointCloudUnreadRowsTests(SimpleTestCase):
+    """Cloud-managed endpoints: a device is Protected only when its row says so."""
+
+    cloud = context(internal_endpoint__endpoint_mode="cloud")
+
+    def stored(self, *rows):
+        return {"endpoint_cloud": [{"Scope": scope, "Verdict": verdict, "Sources": ""} for scope, verdict in rows]}
+
+    def test_a_header_only_file_counts_zero_devices(self):
+        values = endpoint_cloud.derive({}, cloud_artifacts(CLOUD_HEADER), self.cloud)
+        self.assertEqual(
+            {key: values["cloud"][key] for key in ("devices_total", "protected", "missing", "unknown", "unread")},
+            {"devices_total": 0, "protected": 0, "missing": 0, "unknown": 0, "unread": 0},
+        )
+
+    def test_a_verdict_the_tool_does_not_write_is_unknown_and_never_protected(self):
+        cloud = endpoint_cloud.derive(
+            {}, self.stored(("Assessed", "Protected?"), ("Assessed", ""), ("Assessed", "Not Assessed")), self.cloud
+        )["cloud"]
+        self.assertEqual((cloud["devices_total"], cloud["protected"], cloud["missing"], cloud["unknown"]), (3, 0, 0, 3))
+
+    def test_a_file_with_no_scope_the_tool_writes_gives_no_figures(self):
+        cloud = endpoint_cloud.derive({}, self.stored(("", "Protected"), ("Assesed", "Missing")), self.cloud)["cloud"]
+        for key in ("devices_total", "protected", "missing", "unknown"):
+            self.assertIsNone(cloud[key], key)
+        self.assertEqual(cloud["sources"], {"intune": None, "compliance": None, "defender": None})
+        self.assertEqual(cloud["unread"], 2)
+
+    def test_a_row_with_no_scope_is_counted_apart_from_the_assessed_devices(self):
+        cloud = endpoint_cloud.derive(
+            {}, self.stored(("Assessed", "Missing"), ("Assessed", "Protected"), ("", "Protected")), self.cloud
+        )["cloud"]
+        self.assertEqual((cloud["devices_total"], cloud["protected"], cloud["missing"]), (2, 1, 1))
+        self.assertEqual(cloud["unread"], 1)
+
+    def test_the_card_shows_the_rows_with_no_scope(self):
+        paths = [
+            item["path"]
+            for section in endpoint_cloud.DEFINITIONS[0].card["sections"]
+            for item in section.get("items", [])
+        ]
+        self.assertIn("cloud.unread", paths)
+
+    def test_the_file_is_refused_for_a_scope_or_a_verdict_it_does_not_use(self):
+        for scope in endpoint_cloud.SCOPES:
+            for verdict in endpoint_cloud.VERDICTS + ("",):
+                cloud_artifacts(CLOUD_HEADER + cloud_row(1, scope, verdict, "Intune"))
+        for scope, verdict, column in (
+            ("Assesed", "Protected", "Scope"),
+            ("", "Protected", "Scope"),
+            ("Assessed", "Protectedish", "Verdict"),
+        ):
+            refused(
+                self,
+                endpoint_cloud.OPTION_ID,
+                endpoint_cloud.ENDPOINT_CLOUD,
+                CLOUD_HEADER + cloud_row(1, scope, verdict, "Intune"),
+                column,
+                scope=None,
+                encoding="utf-16",
+                leaked=("Assesed", "Protectedish"),
+            )
+
+    def test_a_total_is_none_until_a_domain_holds_that_figure(self):
+        area = {
+            "domains": [
+                {"domain": "hq.test", "total_computers": 10, "audited_computers": "", "open_wifi": None},
+                {"domain": "branch.test", "total_computers": None, "audited_computers": None},
+            ]
+        }
+        totals = endpoint_cloud.derive(area, {}, context(internal_endpoint__endpoint_mode="ad"))["endpoint_totals"]
+        self.assertEqual(
+            totals, {"total_computers": 10, "audited_computers": None, "systems_ood": None, "open_wifi": None}
+        )
+        # A typed 0 is a figure.
+        area["domains"][1]["open_wifi"] = 0
+        totals = endpoint_cloud.derive(area, {}, context(internal_endpoint__endpoint_mode="ad"))["endpoint_totals"]
+        self.assertEqual(totals["open_wifi"], 0)
+
+
+class DatabaseUnreadRowsTests(SimpleTestCase):
+    """Database review: Unknown, blank and unrecognised answers are not a "no"."""
+
+    ctx = context(internal_sql__user_access=True)
+
+    def derive(self, artifacts, area=None, ctx=None):
+        return database.derive(area or {}, artifacts, ctx or self.ctx)
+
+    def inventory(self, *rows):
+        return database_artifacts(inventory={"HQ": INVENTORY_HEADER + "".join(rows)})
+
+    def test_explicit_negatives_count_zero_and_fill_a_no(self):
+        values = self.derive(
+            self.inventory(inventory_row("10.50.0.1", 1433, "mssql"), inventory_row("10.50.0.2", 5432, "postgres"))
+        )
+        for key in ("non_default_port", "unencrypted", "unsupported", "internet_exposed", "open_data_stores"):
+            self.assertEqual(values[key], 0, key)
+        self.assertEqual(values["unsupported_dbs"], {"confirm": "No", "count": 0})
+        self.assertEqual(values["warnings"], [])
+
+    def test_a_header_only_inventory_counts_zero_with_no_warning(self):
+        values = self.derive(database_artifacts(inventory={"HQ": INVENTORY_HEADER}))
+        for key in ("listeners", "non_default_port", "unencrypted", "unsupported", "open_data_stores"):
+            self.assertEqual(values[key], 0, key)
+        self.assertEqual(values["unsupported_dbs"], {"confirm": "No", "count": 0})
+        self.assertEqual(values["warnings"], [])
+
+    def test_an_inventory_of_unknowns_gives_no_counts_and_fills_nothing(self):
+        rows = [
+            inventory_row(
+                f"10.50.0.{number}",
+                6379,
+                "redis",
+                default="",
+                internet="Unknown",
+                eol="Unknown",
+                offered="Unknown",
+                unauth="Unknown",
+                status="No Response",
+            )
+            for number in (1, 2)
+        ]
+        values = self.derive(self.inventory(*rows))
+        self.assertEqual(values["listeners"], 2)
+        for key in ("non_default_port", "unencrypted", "unsupported", "internet_exposed", "open_data_stores"):
+            self.assertIsNone(values[key], key)
+        self.assertNotIn("unsupported_dbs", values)
+        self.assertEqual(len(values["warnings"]), 5)
+        for warning in values["warnings"]:
+            self.assertIn("2 rows", warning)
+
+    def test_a_finding_beside_unknowns_is_counted_and_the_gap_is_reported(self):
+        values = self.derive(
+            self.inventory(
+                inventory_row("10.50.0.1", 1433, "mssql", eol="Yes", offered="No", internet="Yes", default="No"),
+                inventory_row(
+                    "10.50.0.2", 6379, "redis", eol="Unknown", offered="Unknown", internet="Unknown", default=""
+                ),
+                inventory_row("10.50.0.3", 6379, "redis", unauth="Yes"),
+                inventory_row("10.50.0.4", 6379, "redis", unauth="Unknown"),
+            )
+        )
+        self.assertEqual(
+            {key: values[key] for key in ("non_default_port", "unencrypted", "unsupported", "internet_exposed")},
+            {"non_default_port": 1, "unencrypted": 1, "unsupported": 1, "internet_exposed": 1},
+        )
+        self.assertEqual(values["open_data_stores"], 1)
+        self.assertEqual(values["unsupported_dbs"], {"confirm": "Yes", "count": 1})
+        self.assertEqual(len(values["warnings"]), 5)
+        for warning in values["warnings"]:
+            self.assertIn("1 row", warning)
+
+    def test_a_no_is_not_filled_while_a_version_is_not_known(self):
+        values = self.derive(
+            self.inventory(
+                inventory_row("10.50.0.1", 1433, "mssql"), inventory_row("10.50.0.2", 3306, "mysql", eol="Unknown")
+            )
+        )
+        self.assertEqual(values["unsupported"], 0)
+        self.assertNotIn("unsupported_dbs", values)
+        self.assertIn("db_types", values)
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("end-of-support", values["warnings"][0])
+
+    def test_stored_rows_with_a_word_the_tool_does_not_write_are_not_a_no(self):
+        artifacts = self.inventory(inventory_row("10.50.0.1", 1433, "mssql"))
+        artifacts["database"]["db_inventory"]["HQ"][0].update(
+            {"EndOfSupport": "Maybe", "EncryptionOffered": "", "UnauthAccess": "Open?", "DefaultPort": "n/a"}
+        )
+        values = self.derive(artifacts)
+        for key in ("non_default_port", "unencrypted", "unsupported", "open_data_stores"):
+            self.assertIsNone(values[key], key)
+        self.assertEqual(values["internet_exposed"], 0)
+        self.assertNotIn("unsupported_dbs", values)
+        for warning in values["warnings"]:
+            for word in ("Maybe", "Open?", "n/a"):
+                self.assertNotIn(word, warning)
+
+    def test_a_reconciliation_that_matched_nothing_either_way_gives_no_counts(self):
+        header = "Source,Host,Port,Instance,ServiceAccount,AccountType,Result\n"
+        unknown = "AD,sql04.hq.test,,APPS,HQ\\svc-app,User,Unknown: the instance name could not be read\n"
+        values = self.derive(database_artifacts(reconcile={"HQ": header + unknown + unknown}))
+        self.assertIsNone(values["not_in_ad"])
+        self.assertIsNone(values["ad_not_seen"])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("2 rows of the Active Directory reconciliation", values["warnings"][0])
+        self.assertNotIn("instance name", values["warnings"][0])
+
+        mixed = self.derive(database_artifacts(reconcile={"HQ": RECONCILE_HQ}))
+        self.assertEqual((mixed["not_in_ad"], mixed["ad_not_seen"]), (1, 2))
+        self.assertIn("1 row of the Active Directory reconciliation", mixed["warnings"][0])
+
+        matched = header + "AD,sql01.hq.test,1433,,HQ\\svc-sql,User,Matched a listener\n"
+        clean = self.derive(database_artifacts(reconcile={"HQ": matched}))
+        self.assertEqual((clean["not_in_ad"], clean["ad_not_seen"], clean["warnings"]), (0, 0, []))
+
+    def test_logins_that_errored_or_were_not_tried_are_not_refusals(self):
+        row = "10.50.0.{n},sql0{n}.hq.test,1433,,hq.test,{result},,,{sysadmin},,,,,,,,,,,\n"
+        errors = SQL_ACCESS_HEADER + "".join(
+            [
+                row.format(n=1, result="Error", sysadmin="Unknown"),
+                row.format(n=2, result="Not attempted (check stopped)", sysadmin="Unknown"),
+            ]
+        )
+        values = self.derive(database_artifacts(access={"HQ": errors}))
+        self.assertIsNone(values["sql_login_allowed"])
+        self.assertIsNone(values["sql_elevated"])
+        self.assertEqual(len(values["warnings"]), 2)
+        self.assertNotIn("check stopped", " ".join(values["warnings"]))
+
+        refused_only = SQL_ACCESS_HEADER + row.format(n=1, result="Denied", sysadmin="")
+        values = self.derive(database_artifacts(access={"HQ": refused_only}))
+        self.assertEqual((values["sql_login_allowed"], values["sql_elevated"], values["warnings"]), (0, 0, []))
+
+        with_error = SQL_ACCESS_HQ + row.format(n=9, result="Error", sysadmin="")
+        mixed = self.derive(database_artifacts(access={"HQ": with_error}))
+        self.assertEqual((mixed["sql_login_allowed"], mixed["sql_elevated"]), (2, 1))
+        self.assertEqual(len(mixed["warnings"]), 2)
+        self.assertIn("1 row of the SQL Server access file", mixed["warnings"][0])
+
+    def test_a_login_that_succeeded_without_a_role_answer_is_not_counted_as_not_elevated(self):
+        row = "10.50.0.1,sql01.hq.test,1433,,hq.test,Success,,HQ\\jdoe,{sysadmin},,,,,,,,,,,\n"
+        values = self.derive(database_artifacts(access={"HQ": SQL_ACCESS_HEADER + row.format(sysadmin="Unknown")}))
+        self.assertEqual(values["sql_login_allowed"], 1)
+        self.assertIsNone(values["sql_elevated"])
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertIn("sysadmin", values["warnings"][0])
+
+    def test_sql_access_outside_the_scope_warns_about_nothing(self):
+        row = "10.50.0.1,sql01.hq.test,1433,,hq.test,Error,,,,,,,,,,,,,,\n"
+        artifacts = database_artifacts(access={"HQ": SQL_ACCESS_HEADER + row})
+        values = self.derive(artifacts, ctx=context(internal_sql__user_access=False))
+        self.assertEqual(values["warnings"], [])
+        self.assertIsNone(values["sql_login_allowed"])
+
+    def test_a_stores_file_beside_an_inventory_that_does_not_say_is_not_a_disagreement(self):
+        artifacts = database_artifacts(
+            inventory={"HQ": INVENTORY_HEADER + inventory_row("10.50.0.4", 6379, "redis", unauth="Unknown")},
+            stores={"HQ": STORES_HQ},
+        )
+        values = self.derive(artifacts)
+        self.assertEqual(values["open_data_stores"], 1)
+        self.assertEqual(values["warnings"], [])
+
+    def test_the_card_lists_the_rows_the_counts_leave_out(self):
+        sections = database.DEFINITIONS[0].card["sections"]
+        self.assertIn(("warnings", "warnings"), [(section["type"], section.get("path")) for section in sections])
+
+    def test_the_inventory_is_refused_for_an_answer_it_does_not_use(self):
+        put({}, database.OPTION_ID, database.DB_INVENTORY, INVENTORY_HQ, scope="HQ")
+        for change, column in (
+            ({"unauth": "Open"}, "UnauthAccess"),
+            ({"unauth": ""}, "UnauthAccess"),
+            ({"eol": "Soon"}, "EndOfSupport"),
+            ({"eol": ""}, "EndOfSupport"),
+            ({"ip": ""}, "IP"),
+            ({"engine": ""}, "Engine"),
+        ):
+            values = {"ip": "10.50.0.1", "port": 1433, "engine": "mssql"}
+            values.update(change)
+            refused(
+                self,
+                database.OPTION_ID,
+                database.DB_INVENTORY,
+                INVENTORY_HEADER + inventory_row(**values),
+                column,
+                leaked=("Open", "Soon"),
+            )
+
+    def test_the_other_files_are_refused_for_a_blank_cell_the_tool_always_writes(self):
+        cases = (
+            (database.DB_OPEN_DATA_STORES, STORES_HEADER + ",db.hq.test,6379,redis,7.0,Plain,2,340,,\n", "IP"),
+            (database.DB_OPEN_DATA_STORES, STORES_HEADER + "10.50.0.4,db.hq.test,6379,,7.0,Plain,2,340,,\n", "Engine"),
+            (
+                database.DB_AD_RECONCILE,
+                "Source,Host,Port,Instance,ServiceAccount,AccountType,Result\n,sql01.hq.test,1433,,,User,Not in AD\n",
+                "Source",
+            ),
+            (
+                database.DB_AD_RECONCILE,
+                "Source,Host,Port,Instance,ServiceAccount,AccountType,Result\nAD,sql01.hq.test,1433,,,User,\n",
+                "Result",
+            ),
+            (
+                database.DB_SQL_ACCESS,
+                SQL_ACCESS_HEADER + "10.50.0.1,sql01.hq.test,1433,,hq.test,,,,,,,,,,,,,,,\n",
+                "LoginResult",
+            ),
+        )
+        for spec, text, column in cases:
+            refused(self, database.OPTION_ID, spec, text, column)
 
 
 # ---------------------------------------------------------------------------
