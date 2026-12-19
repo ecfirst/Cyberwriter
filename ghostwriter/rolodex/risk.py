@@ -216,6 +216,28 @@ def build_project_risk_summary(
     return results
 
 
+def stored_risk_differences(project: Any) -> Dict[str, Dict[str, Any]]:
+    """Return each risk ``project`` has stored that is not what its workbook and scope give now.
+
+    By key: ``stored`` (what ``Project.risks`` holds, ``None`` when it
+    holds nothing for the key) and ``current`` (what the project's own
+    summary gives now, ``None`` when it gives nothing). Empty when the
+    stored copy is up to date. A project last saved by an older version of
+    the application holds what that version worked out until its next
+    save. Reads only.
+    """
+
+    stored = getattr(project, "risks", None)
+    stored = dict(stored) if isinstance(stored, dict) else {}
+    current = dict(project.current_risks())
+    differences: Dict[str, Dict[str, Any]] = {}
+    for key in sorted(set(stored) | set(current), key=str):
+        before, now = stored.get(key), current.get(key)
+        if before != now:
+            differences[str(key)] = {"stored": before, "current": now}
+    return differences
+
+
 def backfill_missing_project_risks(*, using: str = "default", batch_size: int = 200) -> int:
     """Populate stored risk summaries for existing projects missing this data.
 

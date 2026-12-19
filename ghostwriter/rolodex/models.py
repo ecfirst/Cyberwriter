@@ -1887,6 +1887,20 @@ class Project(models.Model):
         self.risks = summary
         return summary
 
+    def current_risks(self) -> Dict[str, str]:
+        """Return the risks this project's workbook and scope give now.
+
+        ``risks`` is the copy each save of the workbook stores. A project
+        last saved by an older version of the application holds what that
+        version worked out, until its next save. Whatever is put in a
+        report or decides what a person is shown reads this, so it cannot
+        carry a rating the project no longer has. ``refresh_project_risks``
+        lists the projects whose stored copy differs, and brings it up to
+        date.
+        """
+
+        return self.build_risk_summary()
+
     def save(self, force_insert=False, force_update=False, using=None, update_fields=None):
         # Django's own arguments, by name: a save is checked for the fields
         # it writes, however the caller passed them.

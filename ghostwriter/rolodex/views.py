@@ -469,10 +469,12 @@ def _build_ai_review_prompt(
     risk_lookup: dict[str, str] = {}
     if isinstance(workbook_risks, Mapping):
         risk_lookup.update({k: str(v) for k, v in workbook_risks.items() if v not in (None, "")})
-    if derived and getattr(project, "is_ca_model", False):
+    if derived:
         # The summary just worked out from the workbook is the whole
-        # answer. The stored copy is the same thing as of the last save,
-        # and laid over it could only bring back a rating since removed.
+        # answer, for every project. The stored copy is the same thing as
+        # of the last save (which an older version may have made), and
+        # laid over it could only bring back a rating the project no
+        # longer has.
         project_risks = {}
     if isinstance(project_risks, Mapping):
         risk_lookup.update({k: str(v) for k, v in project_risks.items() if v not in (None, "")})
@@ -1805,7 +1807,7 @@ def update_project_badges(request, pk):
         project_instance.workbook_data,
         project_type_name,
         data_artifacts=project_instance.data_artifacts,
-        project_risks=project_instance.risks,
+        project_risks=project_instance.current_risks(),
         scoping=scoping_state,
     )
     normalized_responses = prepare_data_responses_initial(
@@ -3569,7 +3571,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             object.workbook_data,
             project_type_name,
             data_artifacts=object.data_artifacts,
-            project_risks=object.risks,
+            project_risks=object.current_risks(),
             scoping=scoping_state,
         )
         _log_memory_checkpoint("after build_data_configuration")
@@ -7339,7 +7341,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 project.workbook_data,
                 project_type_name,
                 data_artifacts=project.data_artifacts,
-                project_risks=project.risks,
+                project_risks=project.current_risks(),
                 scoping=normalize_project_scoping(project.scoping),
             )
             existing_grouped = ensure_data_responses_defaults(
@@ -7565,7 +7567,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             project.workbook_data,
             project_type_name,
             data_artifacts=project.data_artifacts,
-            project_risks=project.risks,
+            project_risks=project.current_risks(),
             scoping=normalize_project_scoping(project.scoping),
         )
         existing_grouped = ensure_data_responses_defaults(
@@ -8497,7 +8499,7 @@ class ProjectDataResponsesUpdate(RoleBasedAccessControlMixin, SingleObjectMixin,
             project.workbook_data,
             project_type_name,
             data_artifacts=project.data_artifacts,
-            project_risks=project.risks,
+            project_risks=project.current_risks(),
             scoping=scoping_state,
         )
         form = ProjectDataResponsesForm(request.POST, question_definitions=questions)

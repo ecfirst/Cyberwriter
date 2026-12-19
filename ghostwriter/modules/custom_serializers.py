@@ -68,6 +68,7 @@ from ghostwriter.rolodex.models import (
     ProjectTarget,
     WhiteCard,
 )
+from ghostwriter.rolodex.report_card_grades import has_provenance, sync_grade_aliases
 from ghostwriter.rolodex.workbook import AD_DOMAIN_METRICS
 from ghostwriter.shepherd.models import (
     AuxServerAddress,
@@ -771,6 +772,21 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         self._apply_dns_report_values(data)
         # Profile, Depth and Size values (spec 5.8). Present on every project.
         data.update(build_ca_report_context(instance))
+        # The risks the project's workbook and scope give now. The stored
+        # ``risks`` is what the last save worked out, and that save may have
+        # been made by an older version: a report never reads it.
+        current_risks = getattr(instance, "current_risks", None)
+        if callable(current_risks):
+            data["risks"] = dict(current_risks())
+        # The same for a grade kept under an older name: once the workbook
+        # records which grades were set by hand, the report card's entry is
+        # the grade, and an older name never says anything else. A workbook
+        # that records nothing yet is handed over as it is stored.
+        workbook = data.get("workbook_data")
+        if isinstance(workbook, dict) and has_provenance(workbook):
+            current_workbook = dict(workbook)
+            if sync_grade_aliases(current_workbook):
+                data["workbook_data"] = current_workbook
         risk_rich_text_map = RiskScoreRangeMapping.get_risk_rich_text_map()
         self._apply_project_risk_rich_text(data.get("risks"), risk_rich_text_map)
         self._apply_workbook_risk_rich_text(data.get("workbook_data"), risk_rich_text_map)

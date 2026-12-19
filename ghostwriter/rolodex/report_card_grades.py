@@ -192,6 +192,60 @@ def adopt_legacy_grades(workbook: MutableMapping[str, Any]) -> bool:
     return True
 
 
+def _named_alias_holders(workbook: Mapping[str, Any]) -> Iterator[Tuple[str, Any, bool]]:
+    """Yield what :func:`sync_grade_aliases` writes to, each with where it is in the workbook."""
+
+    report_card = workbook.get("report_card")
+    if isinstance(report_card, Mapping):
+        yield "report_card", report_card, False
+        nested = report_card.get(_GRADES_KEY)
+        if isinstance(nested, Mapping):
+            yield f"report_card.{_GRADES_KEY}", nested, True
+    root = workbook.get(_GRADES_KEY)
+    if isinstance(root, Mapping):
+        yield _GRADES_KEY, root, True
+        nested = root.get(_GRADES_KEY)
+        if isinstance(nested, Mapping):
+            yield f"{_GRADES_KEY}.{_GRADES_KEY}", nested, True
+    for area_key, entry in _area_entries(workbook).items():
+        if isinstance(entry, Mapping):
+            yield f"external_internal_grades.{area_key}", entry, False
+
+
+def alias_differences(workbook: Any) -> List[Dict[str, Any]]:
+    """List each older name in ``workbook`` that holds something other than the report card's grade.
+
+    Exactly what :func:`sync_grade_aliases` would change, and nothing is
+    changed here. One entry for each: ``where`` (the name, with its place
+    in the workbook), ``grade`` (the report card entry it is an older name
+    for), ``stored`` (what the older name holds) and ``report_card`` (what
+    the entry holds). What a difference means depends on the workbook
+    (rules 1 to 3 above): once it records which grades were set by hand
+    the older name is simply out of date; until then the older name may be
+    the only place a grade was ever kept.
+    """
+
+    if not isinstance(workbook, Mapping):
+        return []
+    report_card = workbook.get("report_card")
+    if not isinstance(report_card, Mapping):
+        return []
+    keys = grade_keys(workbook)
+    found: List[Dict[str, Any]] = []
+    for where, holder, holds_own_name in _named_alias_holders(workbook):
+        for key in keys:
+            current = report_card.get(key)
+            names = (alias_of(key), key) if holds_own_name else (alias_of(key),)
+            for name in names:
+                if name not in holder:
+                    continue
+                value = holder[name]
+                if isinstance(value, (Mapping, list)) or value == current:
+                    continue
+                found.append({"where": f"{where}.{name}", "grade": key, "stored": value, "report_card": current})
+    return found
+
+
 def sync_grade_aliases(workbook: MutableMapping[str, Any]) -> bool:
     """Set every older name ``workbook`` carries for a grade to the report card's value.
 
