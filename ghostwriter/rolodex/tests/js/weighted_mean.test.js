@@ -117,3 +117,28 @@ test('the enabled ratio needs both totals, and they must agree', function () {
   assert.strictEqual(flag({total_accounts: 100, enabled_accounts: 74}, 'total_accounts'), true);
   assert.strictEqual(flag({total_accounts: 100, enabled_accounts: 0}, 'total_accounts'), true);
 });
+
+/* ---- a typed score nobody is on record as having decided (finding CW-C08) ---- */
+
+const confirmSandbox = {};
+vm.createContext(confirmSandbox);
+vm.runInContext(
+  take('scoreNeedsConfirming', 'const buildConfirmScoreNote')
+  + '\nthis.scoreNeedsConfirming = scoreNeedsConfirming;',
+  confirmSandbox
+);
+const needsConfirming = confirmSandbox.scoreNeedsConfirming;
+
+test('the page offers to confirm the scores the server leaves out of calibration', function () {
+  const typed = {score: 3, score_source: 'typed', score_typed_by: 'analyst', score_typed_at: '2026-12-01T10:00:00'};
+  // As rolodex/scoring/provenance.py judges them (ScoreReferenceTests).
+  assert.strictEqual(needsConfirming({score: 3, score_source: 'typed'}), true);
+  assert.strictEqual(needsConfirming({score: 3, score_source: 'typed', score_typed_by: 'analyst'}), true);
+  assert.strictEqual(needsConfirming(Object.assign({}, typed, {score_typed_via: 'import'})), true);
+  assert.strictEqual(needsConfirming(typed), false);
+  assert.strictEqual(needsConfirming(Object.assign({}, typed, {score_typed_via: 'confirmed'})), false);
+  assert.strictEqual(needsConfirming({score: null, score_source: 'typed'}), false);
+  assert.strictEqual(needsConfirming({score: 3, score_source: 'computed'}), false);
+  assert.strictEqual(needsConfirming({score: 3, score_source: 'override'}), false);
+  assert.strictEqual(needsConfirming(null), false);
+});

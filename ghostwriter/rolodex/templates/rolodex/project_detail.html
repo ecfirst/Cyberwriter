@@ -8907,6 +8907,55 @@
         // marked edited may replace a computed score.
         // Advisory: the computed score and its reason, beside the score the
         // analyst types. The typed score is saved as any typed score is.
+        // A typed score nobody is on record as having decided: typed with
+        // no record of who typed it, or brought in by an imported workbook
+        // (rolodex/scoring/provenance.py). It stays the option's score. It
+        // is left out of calibration until someone confirms it or types a
+        // score in its place.
+        const scoreNeedsConfirming = function(entry) {
+          if (!entry || entry.score_source !== 'typed' || typeof entry.score !== 'number') {
+            return false;
+          }
+          return !entry.score_typed_by || !entry.score_typed_at || entry.score_typed_via === 'import';
+        };
+        const buildConfirmScoreNote = function(entry, input) {
+          const line = document.createElement('div');
+          line.className = 'workbook-score-confirm-note';
+          const text = document.createElement('span');
+          text.textContent = (entry.score_typed_via === 'import'
+            ? 'This score came in with an imported workbook'
+              + (entry.score_typed_by ? ' (imported by ' + entry.score_typed_by + ')' : '') + '.'
+            : 'There is no record of who typed this score.')
+            + ' It is not counted in calibration until someone confirms it or types a score in its place. ';
+          line.appendChild(text);
+          const confirm = document.createElement('button');
+          confirm.type = 'button';
+          confirm.className = 'btn btn-link btn-sm p-0 align-baseline';
+          confirm.textContent = 'Confirm this score';
+          confirm.addEventListener('click', function() {
+            input.setAttribute('data-confirmed', '1');
+            confirm.disabled = true;
+            confirm.textContent = 'Recorded as confirmed by you when you save';
+          });
+          line.appendChild(confirm);
+          return line;
+        };
+        const collectScoreConfirmations = function() {
+          const confirmed = {};
+          document.querySelectorAll('.workbook-score-input[data-confirmed]').forEach(function(input) {
+            const category = input.getAttribute('data-category');
+            const option = input.getAttribute('data-option');
+            if (!category || !option) {
+              return;
+            }
+            if (!confirmed[category]) {
+              confirmed[category] = [];
+            }
+            confirmed[category].push(option);
+          });
+          return confirmed;
+        };
+
         const buildAdvisoryScoreNote = function(info, entry, input) {
           const note = document.createElement('div');
           note.className = 'small text-muted mb-2 workbook-score-advisory-note';
@@ -8933,6 +8982,9 @@
             why.className = 'workbook-score-advisory-reason';
             why.textContent = reasons[reasonKeys[0]];
             note.appendChild(why);
+          }
+          if (scoreNeedsConfirming(entry)) {
+            note.appendChild(buildConfirmScoreNote(entry, input));
           }
           if (entry.rule_version) {
             note.title = 'Scored by ' + entry.rule_version;
@@ -9023,6 +9075,9 @@
               updateTotalsAndGrades();
             });
             note.appendChild(takeComputed);
+            if (scoreNeedsConfirming(entry)) {
+              note.appendChild(buildConfirmScoreNote(entry, input));
+            }
           } else {
             text.textContent = computed === null
               ? 'Computed from the uploaded evidence. Nothing has been assessed yet.'
@@ -9630,6 +9685,7 @@
               score_overrides: collectScoreOverrideFlags('data-edited'),
               score_resets: collectScoreOverrideFlags('data-reset'),
               score_override_notes: collectScoreOverrideNotes(),
+              score_confirmations: collectScoreConfirmations(),
             };
             runWithButtonLoading(saveScoringButton, 'Saving...', function() {
               return submitWorkbookUpdate(payload, function() {

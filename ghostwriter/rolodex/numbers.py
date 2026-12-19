@@ -88,6 +88,40 @@ def whole_number(value: Any) -> Optional[int]:
     return int(value)
 
 
+def whole_number_between(value: Any, minimum: Optional[float] = 0, maximum: Optional[float] = None) -> Optional[int]:
+    """Return ``value`` as a whole number within ``minimum`` and ``maximum``, or ``None``.
+
+    Read exactly, as :func:`whole_number` reads a count: text is never
+    passed through a binary fraction first, where ``999999999999.00001``
+    would round to a whole number and be taken for one. ``minimum`` may be
+    below zero for a field that allows it; nothing past
+    :data:`MAX_COUNT` either way is taken.
+    """
+
+    if _is_blank(value) or isinstance(value, bool):
+        return None
+    negative = False
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("-"):
+            negative, value = True, text[1:]
+    elif isinstance(value, (int, float, Decimal)):
+        try:
+            if value < 0:
+                negative, value = True, -value
+        except (TypeError, ArithmeticError):
+            return None
+    number = whole_number(value)
+    if number is None:
+        return None
+    number = -number if negative else number
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
+
+
 def finite_number(value: Any, minimum: Optional[float] = None, maximum: Optional[float] = None) -> Optional[float]:
     """Return ``value`` as a number that may have a fraction, or ``None``.
 
@@ -183,7 +217,7 @@ def invalid_numbers(
             for index, item in enumerate(value):
                 walk(item, f"{path}[{index}]", False)
             return
-        if isinstance(value, bool) or value is None:
+        if value is None or (isinstance(value, bool) and not is_count):
             return
         if is_count:
             problem = whole_number_problem(value)

@@ -45,6 +45,8 @@ from ghostwriter.rolodex.scoring.rules import (
     lock_option_rules,
     option_mode,
     option_version,
+    DEFAULT_RULES_VERSION,
+    KIND_WORDS,
     record_rules_change,
     rules_out_of_step,
     validate_rule,
@@ -453,8 +455,14 @@ def scoring_rule_options():
                 "version": option_version(definition, ruleset),
                 "rule_count": len((ruleset.get("rules") or {}).get(key, [])),
                 # No rule of its own in the table: it is scored by the rules that ship with the code.
-                "uses_defaults": key not in stored and option_version(definition, ruleset) == "rules-default",
+                "uses_defaults": key not in stored
+                and str(option_version(definition, ruleset)).startswith(DEFAULT_RULES_VERSION),
                 "inputs": sorted(definition.input_names.items()),
+                # The same, with what each name holds: a number, a yes or no, or text.
+                "inputs_with_kinds": [
+                    (name, meaning, KIND_WORDS.get(definition.input_kinds.get(name, ""), ""))
+                    for name, meaning in sorted(definition.input_names.items())
+                ],
             }
         )
     return options
@@ -464,6 +472,18 @@ RULES_CHANGED_MESSAGE = (
     "Another change to this option's rules was saved at the same moment, so this one was not. "
     "Look at the rules as they are now and make the change again."
 )
+RULE_REMOVED_MESSAGE = (
+    "This rule was removed while it was being edited, so nothing was saved. "
+    "Add it again if it is still wanted."
+)
+RULES_CHANGED_SINCE_MESSAGE = (
+    "This option's rules were changed after this page was opened, so nothing was saved. "
+    "Open the rule again to see the rules as they are now, then make the change."
+)
+
+
+class _StaleRule(Exception):
+    """An edit of a rule that is no longer the rule the form was filled in from."""
 
 
 class ScoringRuleMixin:
@@ -538,12 +558,33 @@ class ScoringRuleFormMixin(ScoringRuleMixin):
         # changed on an edit). Changes to one option's rules happen one at a
         # time: the lock is taken before the rule is saved, and the new
         # version and its copy are written in the same transaction.
+        #
+        # An edit was filled in from a rule read before the lock was taken.
+        # Under the lock the rule is read again: if it has been removed, or
+        # the option's rules have moved to another version since the page
+        # was opened, the edit is of something that is no longer there and
+        # nothing is saved. Without this, saving would put a removed rule
+        # back (a save of a row that is gone inserts it).
         key = (form.instance.area, form.instance.option)
+        editing = form.instance.pk
         try:
             with transaction.atomic():
                 lock_option_rules([key])
+                if editing:
+                    current = ScoringRule.objects.filter(pk=editing).values_list("version", flat=True).first()
+                    if current is None:
+                        raise _StaleRule(RULE_REMOVED_MESSAGE)
+                    expected = form.cleaned_data.get("expected_version")
+                    if expected is None:
+                        expected = getattr(self, "loaded_version", current)
+                    if int(expected) != int(current):
+                        raise _StaleRule(RULES_CHANGED_SINCE_MESSAGE)
+                    form.instance.version = current
                 response = super().form_valid(form)
                 record_rules_change(key[0], key[1], self.request.user)
+        except _StaleRule as stale:
+            form.add_error(None, str(stale))
+            return self.form_invalid(form)
         except IntegrityError:
             # Another change took the position between the check and the save. Nothing was saved.
             form.add_error(None, RULES_CHANGED_MESSAGE)
@@ -578,6 +619,12 @@ class ScoringRuleUpdateView(ScoringRuleFormMixin, BaseMatrixEntryFormView, Updat
     form_class = ScoringRuleForm
     form_heading = "Edit scoring rule"
     success_message = "Scoring rule updated."
+
+    def get_object(self, queryset=None):
+        rule = super().get_object(queryset)
+        # The version of the option's rules this request read the rule at.
+        self.loaded_version = rule.version
+        return rule
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -656,7 +703,9 @@ class ScoringRuleImportView(ScoringRuleMixin, MatrixImportView):
             active_word = (row.get("active") or "true").lower()
             if active_word not in _TRUE_WORDS | _FALSE_WORDS:
                 problem("active must be true or false.")
-            for text in validate_rule(definition.input_names, row.get("condition"), row.get("explanation")):
+            for text in validate_rule(
+                definition.input_names, row.get("condition"), row.get("explanation"), definition.input_kinds
+            ):
                 problem(text)
             key = (definition.area, definition.option, metric, position)
             if position is not None and key in seen:

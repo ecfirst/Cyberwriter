@@ -104,12 +104,15 @@ def derive_web_workbook_section(
     if not isinstance(summary, dict):
         return web
 
+    # A count the summary does not hold, or holds as something that is not a
+    # count, is left empty. It is not a 0: the card would then show "none
+    # found" for a scan whose result is not known.
     web.update(
         {
-            "combined_unique": safe_int(summary.get("unique")),
-            "combined_unique_high": safe_int(summary.get("unique_high")),
-            "combined_unique_med": safe_int(summary.get("unique_med")),
-            "combined_unique_low": safe_int(summary.get("unique_low")),
+            "combined_unique": numbers.whole_number(summary.get("unique")),
+            "combined_unique_high": numbers.whole_number(summary.get("unique_high")),
+            "combined_unique_med": numbers.whole_number(summary.get("unique_med")),
+            "combined_unique_low": numbers.whole_number(summary.get("unique_low")),
         }
     )
 

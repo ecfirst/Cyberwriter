@@ -53,7 +53,7 @@ from datetime import date
 from django.utils import timezone
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping
 
-from ghostwriter.rolodex.numbers import MAX_COUNT
+from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number_between
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex.scoring.apply import definitions_in_scope
 from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
@@ -289,25 +289,17 @@ def coerce_field(field: Mapping[str, Any], value: Any) -> Any:
     if value in (None, ""):
         return None
     if field_type in ("number", "decimal"):
-        if isinstance(value, bool):
-            return None
-        try:
-            number = float(str(value).strip())
-        except (TypeError, ValueError):
-            return None
-        if number != number or number in (float("inf"), float("-inf")):
-            return None
+        # The shared readers (rolodex/numbers.py), so a card takes exactly
+        # the numbers every other way in takes. A yes or no is not a number.
         minimum = field.get("min", 0)
         maximum = field.get("max")
-        if minimum is not None and number < minimum:
-            return None
-        if maximum is not None and number > maximum:
-            return None
         if field_type == "number":
-            # A whole number. A fraction is not cut down to one, and a
-            # figure too large to be a count is not taken.
-            return int(number) if number == int(number) and abs(number) <= MAX_COUNT else None
-        return number
+            # A whole number, read exactly: a fraction is not cut down to
+            # one or rounded into one, and a figure too large to be a
+            # count is not taken.
+            return whole_number_between(value, minimum, MAX_COUNT if maximum is None else maximum)
+        # A measure that may carry a fraction: finite, up to twelve decimal places.
+        return finite_number(value, minimum=minimum, maximum=maximum)
     if field_type == "select":
         text = str(value).strip()
         return text if text in _choice_values(field.get("choices")) else None

@@ -21,6 +21,7 @@ from ghostwriter.rolodex.models import OptionScoringMode, ScoringRule, ScoringRu
 from ghostwriter.rolodex.scoring.rules import (
     DEFAULT_RULES_VERSION,
     default_rules,
+    default_rules_version,
     load_scoring_modes,
     load_scoring_rules,
     lock_option_rules,
@@ -302,6 +303,119 @@ class ConcurrentScreenTests(TransactionTestCase):
         self.assertNotIn(500, results.values())
 
 
+def waiting_for_a_lock():
+    """How many sessions are waiting for an advisory lock right now."""
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+        return cursor.fetchone()[0]
+
+
+class StaleEditConcurrencyTests(TransactionTestCase):
+    """An edit that waits for the option's lock while another change removes or replaces its rule.
+
+    Review round 2, CW-C04. The edit's form was filled in from the rule as
+    it was. When the lock is its, the rule is read again: saving a rule
+    that has gone would put it back.
+    """
+
+    def setUp(self):
+        self.user = MgrFactory(password=PASSWORD)
+        set_only_rule(2, "first")
+        self.rule = ScoringRule.objects.get(area="internal", option="sql")
+
+    def signed_in(self):
+        client = Client()
+        self.assertTrue(client.login(username=self.user.username, password=PASSWORD))
+        return client
+
+    def edit_while(self, change):
+        """Run ``change`` under the option's lock and post an edit that has to wait for it. Return the response."""
+
+        editor = self.signed_in()
+        holding = threading.Event()
+        result = {}
+
+        def holder():
+            with transaction.atomic():
+                lock_option_rules([KEY])
+                change()
+                holding.set()
+                # Commit only once the edit is known to be waiting behind this change.
+                for _ in range(600):
+                    if waiting_for_a_lock():
+                        break
+                    threading.Event().wait(0.05)
+                else:
+                    raise AssertionError("the edit never waited for the lock")
+
+        def edit():
+            holding.wait(30)
+            result["response"] = editor.post(
+                reverse("rolodex:scoring_rule_edit", kwargs={"pk": self.rule.pk}),
+                {"option_id": "internal.sql", "metric": "score", "position": 1, "condition": "listeners > 5",
+                 "score": 5, "explanation": "edited", "active": "on", "expected_version": 1},
+            )
+
+        self.assertEqual(in_threads(holder, edit), [])
+        return result["response"]
+
+    def test_a_delete_that_commits_while_the_edit_waits(self):
+        def delete():
+            ScoringRule.objects.filter(pk=self.rule.pk).delete()
+            record_rules_change(*KEY)
+
+        response = self.edit_while(delete)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "was removed while it was being edited")
+        # The rule is not back, and the edit wrote no version.
+        self.assertFalse(ScoringRule.objects.filter(area="internal", option="sql").exists())
+        revisions = list(ScoringRuleRevision.objects.filter(area="internal", option="sql").order_by("version"))
+        self.assertEqual([(revision.version, len(revision.rules)) for revision in revisions], [(1, 1), (2, 0)])
+        stored = load_scoring_rules()
+        self.assertEqual((stored["versions"][KEY], stored["rules"][KEY]), ("rules-2", []))
+        self.assertEqual(rules_out_of_step(), [])
+
+    def test_an_import_that_replaces_the_rules_while_the_edit_waits(self):
+        def replace():
+            ScoringRule.objects.filter(area="internal", option="sql").delete()
+            ScoringRule.objects.create(area="internal", option="sql", metric="score", position=1,
+                                       condition="listeners > 0", score=4, explanation="imported")
+            record_rules_change(*KEY)
+
+        response = self.edit_while(replace)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "was removed while it was being edited")
+        self.assertEqual(list(ScoringRule.objects.filter(area="internal", option="sql")
+                              .values_list("condition", "score", "explanation")), [("listeners > 0", 4, "imported")])
+        self.assertEqual(list(ScoringRuleRevision.objects.filter(area="internal", option="sql")
+                              .order_by("version").values_list("version", flat=True)), [1, 2])
+
+    def test_another_change_to_the_option_while_the_edit_waits(self):
+        def add_another():
+            ScoringRule.objects.create(area="internal", option="sql", metric="score", position=2,
+                                       condition="listeners == 0", score=1, explanation="added")
+            record_rules_change(*KEY)
+
+        response = self.edit_while(add_another)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "were changed after this page was opened")
+        self.rule.refresh_from_db()
+        self.assertEqual((self.rule.condition, self.rule.score, self.rule.explanation, self.rule.version),
+                         ("true", 2, "first", 2))
+        self.assertEqual(ScoringRuleRevision.objects.filter(area="internal", option="sql").count(), 2)
+
+    def test_an_edit_nothing_got_in_the_way_of_is_saved(self):
+        response = self.signed_in().post(
+            reverse("rolodex:scoring_rule_edit", kwargs={"pk": self.rule.pk}),
+            {"option_id": "internal.sql", "metric": "score", "position": 1, "condition": "listeners > 5",
+             "score": 5, "explanation": "edited", "active": "on", "expected_version": 1},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.rule.refresh_from_db()
+        self.assertEqual((self.rule.condition, self.rule.version), ("listeners > 5", 2))
+
+
 class RevisionReadTests(TestCase):
     """What the scorers are given, and how a stored version is explained later."""
 
@@ -349,6 +463,69 @@ class RevisionReadTests(TestCase):
         self.assertEqual((stored["versions"][KEY], stored["rules"][KEY][0]["score"]), ("rules-2", 6))
         self.assertEqual(rules_out_of_step(), [])
 
+    def edit(self, rule, **changes):
+        data = {"option_id": "internal.sql", "metric": "score", "position": 1, "condition": "true", "score": 3,
+                "explanation": "edited", "active": "on"}
+        data.update(changes)
+        return self.client_auth.post(reverse("rolodex:scoring_rule_edit", kwargs={"pk": rule.pk}), data)
+
+    def test_the_edit_page_carries_the_version_it_was_opened_at(self):
+        set_only_rule(1, "v1")
+        rule = ScoringRule.objects.get(area=KEY[0], option=KEY[1])
+        response = self.client_auth.get(reverse("rolodex:scoring_rule_edit", kwargs={"pk": rule.pk}))
+        self.assertContains(response, 'name="expected_version" value="1"')
+        self.assertEqual(response.context["form"]["expected_version"].value(), 1)
+
+    def test_an_edit_from_a_page_opened_before_another_change_is_refused(self):
+        set_only_rule(1, "v1")
+        rule = ScoringRule.objects.get(area=KEY[0], option=KEY[1])
+        # Someone else adds a rule: the option's rules are now version 2.
+        with transaction.atomic():
+            ScoringRule.objects.create(area=KEY[0], option=KEY[1], metric="score", position=2,
+                                       condition="listeners == 0", score=1, explanation="added")
+            record_rules_change(*KEY)
+        response = self.edit(rule, expected_version=1)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "were changed after this page was opened")
+        rule.refresh_from_db()
+        self.assertEqual((rule.score, rule.explanation), (1, "v1"))
+        self.assertEqual(ScoringRuleRevision.objects.filter(area=KEY[0], option=KEY[1]).count(), 2)
+        # Opened again, it carries the version as it is now, and the edit is saved as the next one.
+        page = self.client_auth.get(reverse("rolodex:scoring_rule_edit", kwargs={"pk": rule.pk}))
+        current = page.context["form"]["expected_version"].value()
+        self.assertEqual(current, 2)
+        self.assertEqual(self.edit(rule, expected_version=current).status_code, 302)
+        rule.refresh_from_db()
+        self.assertEqual((rule.score, rule.version), (3, 3))
+        # A version that is not a number is a form error, not a save.
+        self.assertEqual(self.edit(rule, expected_version="latest").status_code, 200)
+        self.assertEqual(ScoringRuleRevision.objects.filter(area=KEY[0], option=KEY[1]).count(), 3)
+
+    def test_an_edit_of_a_rule_that_is_gone_saves_nothing(self):
+        # The removal itself, committed by another request while this one
+        # waits, is in StaleEditConcurrencyTests. Here: what the view does
+        # once it finds the rule gone under its lock.
+        set_only_rule(1, "v1")
+        rule = ScoringRule.objects.get(area=KEY[0], option=KEY[1])
+        from ghostwriter.rolodex import views_matrices
+
+        real = views_matrices.lock_option_rules
+        seen = {}
+
+        def removed_while_waiting(keys):
+            ScoringRule.objects.filter(pk=rule.pk).delete()
+            seen["gone"] = not ScoringRule.objects.filter(pk=rule.pk).exists()
+            return real(keys)
+
+        with mock.patch.object(views_matrices, "lock_option_rules", side_effect=removed_while_waiting):
+            response = self.edit(rule)
+        self.assertTrue(seen["gone"])
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "was removed while it was being edited")
+        # Nothing of the edit was written: no rule with its values, no new version.
+        self.assertFalse(ScoringRule.objects.filter(explanation="edited").exists())
+        self.assertEqual(ScoringRuleRevision.objects.filter(area=KEY[0], option=KEY[1]).count(), 1)
+
     def test_rows_with_no_revision_are_scored_as_they_are(self):
         ScoringRule.objects.create(area=KEY[0], option=KEY[1], metric="score", position=1, condition="true",
                                    score=3, explanation="By hand.")
@@ -358,7 +535,7 @@ class RevisionReadTests(TestCase):
 
     def test_an_option_nobody_configured_takes_the_shipped_rules(self):
         stored = load_scoring_rules()
-        self.assertEqual(stored["versions"][KEY], DEFAULT_RULES_VERSION)
+        self.assertEqual(stored["versions"][KEY], default_rules_version(*KEY))
         self.assertEqual(stored["rules"][KEY], default_rules()[KEY])
 
     def test_deleting_every_rule_does_not_bring_the_shipped_ones_back(self):
@@ -404,10 +581,15 @@ class RevisionReadTests(TestCase):
         self.assertEqual((second.aggregate, second.explanations["score"], second.extra["rule_version"]),
                          (5.0, "3 listeners.", "rules-2"))
         self.assertEqual(replay_rules(KEY[0], KEY[1], 2, inputs).aggregate, 5.0)
-        shipped = replay_rules(KEY[0], KEY[1], DEFAULT_RULES_VERSION, dict.fromkeys(
+        clean = dict.fromkeys(
             ("weak_creds", "open_data_stores", "sql_elevated", "internet_exposed", "unsupported", "unencrypted",
-             "sql_login_allowed", "listeners"), 0))
+             "sql_login_allowed", "listeners"), 0)
+        shipped = replay_rules(KEY[0], KEY[1], default_rules_version(*KEY), clean)
         self.assertEqual(shipped.aggregate, 1.0)
+        # The rules of a release that is not named, or of another release, are not guessed at.
+        self.assertIsNone(replay_rules(KEY[0], KEY[1], DEFAULT_RULES_VERSION, clean))
+        self.assertIsNone(replay_rules(KEY[0], KEY[1], DEFAULT_RULES_VERSION + ".000000000000", clean))
+        self.assertIsNone(replay_rules(KEY[0], KEY[1], "rules-0", clean))
         self.assertIsNone(replay_rules(KEY[0], KEY[1], "rules-9", inputs))
         self.assertIsNone(replay_rules(KEY[0], KEY[1], "nonsense", inputs))
 

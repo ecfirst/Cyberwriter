@@ -304,7 +304,8 @@ class RuleStoreTests(TestCase):
         ruleset = load_scoring_rules()
         self.assertEqual(set(ruleset["rules"]), set(defaults))
         for key, rules in defaults.items():
-            self.assertEqual(ruleset["versions"][key], DEFAULT_RULES_VERSION)
+            self.assertEqual(ruleset["versions"][key], scoring_rules.default_rules_version(*key))
+            self.assertTrue(ruleset["versions"][key].startswith(DEFAULT_RULES_VERSION + "."))
             self.assertEqual(ruleset["rules"][key], rules)
 
     def test_stored_rules_replace_the_shipped_ones_for_their_option_only(self):
@@ -316,7 +317,7 @@ class RuleStoreTests(TestCase):
         self.assertEqual(ruleset["versions"][("external", "osint")], "rules-1")
         for key in scoring_rules.default_rules():
             if key != ("external", "osint"):
-                self.assertEqual(ruleset["versions"][key], DEFAULT_RULES_VERSION)
+                self.assertEqual(ruleset["versions"][key], scoring_rules.default_rules_version(*key))
 
     def test_rules_an_administrator_removed_do_not_come_back(self):
         add_rules()

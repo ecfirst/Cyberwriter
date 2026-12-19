@@ -42,22 +42,37 @@
       <code>reach in ("domain_controller", "database")</code>. Use <code>==</code>, <code>!=</code>,
       <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>,
       <code>and</code>, <code>or</code>, <code>not</code> and brackets. Write <code>true</code> for a rule that
-      always applies; put it last. A value that is not known makes its comparison unknown, and a rule whose
-      condition is not known to be true is passed over. In the explanation, a name in braces such as
+      always applies; put it last. In the explanation, a name in braces such as
       <code>{unique_high}</code> is replaced by its value.
+    </p>
+    <p class="small">
+      A value that is not known makes its comparison unknown, and a rule whose condition is not known to be
+      true does not give the score. It may still have applied, so a rule below it gives a score that is "at
+      least" that, and the explanation says what was not recorded. A score of 1 reached that way is not
+      given: nothing found in part of the evidence is not nothing found.
+    </p>
+    <p class="small">
+      Each name holds a number, a yes or no, or text (the table below says which). Compare like with like:
+      a number with a number, a yes or no with <code>true</code> or <code>false</code>, text with quoted text.
+      <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code> compare numbers only. A
+      rule that sets one kind beside another could never be decided, and is not saved.
     </p>
     <h5>Names each option provides</h5>
     <div class="table-responsive">
       <table class="table table-sm">
         <thead>
-        <tr><th class="text-left">Option</th><th class="text-left">Name</th><th class="text-left">Meaning</th></tr>
+        <tr>
+          <th class="text-left">Option</th><th class="text-left">Name</th><th class="text-left">Holds</th>
+          <th class="text-left">Meaning</th>
+        </tr>
         </thead>
         <tbody>
         {% for option in rule_options %}
-          {% for name, meaning in option.inputs %}
+          {% for name, meaning, kind in option.inputs_with_kinds %}
             <tr>
               <td class="text-left">{% if forloop.first %}{{ option.option_id }}{% endif %}</td>
               <td class="text-left"><code>{{ name }}</code></td>
+              <td class="text-left small">{{ kind }}</td>
               <td class="text-left small">{{ meaning }}</td>
             </tr>
           {% endfor %}

@@ -81,21 +81,26 @@ class Command(BaseCommand):
                     continue
                 rows.append(row)
 
-        self.stdout.write("project  option                          computed  typed  diff  source    counted")
+        self.stdout.write(
+            "project  option                          computed  typed  diff  source    reference     counted"
+        )
         for row in rows:
             if row["computed"] is None and row["typed"] is None:
                 continue
             shown = {key: ("" if row[key] is None else row[key]) for key in COLUMNS}
             shown["counted"] = "yes" if row["eligible"] else "no: " + row["excluded"]
+            if row.get("partial"):
+                # "At least": a rule above the one that applied could not be decided.
+                shown["computed"] = f">={shown['computed']}"
             self.stdout.write(
                 "{project_id:<8} {option:<31} {computed:<9} {typed:<6} {difference:<5} {typed_source:<9} "
-                "{counted}".format(**shown)
+                "{reference:<13} {counted}".format(**shown)
             )
 
         self.stdout.write("")
         self.stdout.write(
-            "Agreement per option (computed within one point of a score an analyst gave, "
-            "for options in the project's scope):"
+            "Agreement per option (a whole computed score within one point of a score an analyst is on "
+            "record as having decided, for options in the project's scope):"
         )
         for summary in summarise(rows):
             left_out = ", ".join(f"{count} {reason}" for reason, count in sorted(summary["excluded"].items()))

@@ -1504,8 +1504,12 @@ class ZeroWeightProjectTests(EditorBase):
 
 def row(project_id, computed, typed, source, in_scope=True, option="internal.sql", **extra):
     difference = None if computed is None or typed is None else round(computed - typed, 1)
+    # What kind of reference the stored score is: here, one that is what its source says
+    # (whose score a stored score is, is tested in test_ca_part_c_round2).
+    reference = source if source in ("typed", "override") else ""
     return dict({"option": option, "project_id": project_id, "model": "profile-depth-size", "in_scope": in_scope,
-                 "computed": computed, "typed": typed, "typed_source": source, "difference": difference}, **extra)
+                 "computed": computed, "typed": typed, "typed_source": source, "reference": reference,
+                 "difference": difference}, **extra)
 
 
 class CalibrationEligibilityTests(SimpleTestCase):
@@ -1616,8 +1620,9 @@ class CalibrationProjectTests(TestCase):
         workbook["firewall"] = {"rules_total": 100, "rules_no_reason": 30, "rules_any_any": 0}
         workbook["osint"] = {"total_buckets": 3}
         grades = dict(workbook.get("external_internal_grades") or {})
-        grades["firewall"] = dict(grades.get("firewall") or {}, rules={"score": 4.0, "score_source": "typed"})
-        grades["external"] = dict(grades.get("external") or {}, osint={"score": 5.0, "score_source": "typed"})
+        typed = {"score_source": "typed", "score_typed_by": "analyst", "score_typed_at": "2026-12-01T10:00:00+00:00"}
+        grades["firewall"] = dict(grades.get("firewall") or {}, rules=dict(typed, score=4.0))
+        grades["external"] = dict(grades.get("external") or {}, osint=dict(typed, score=5.0))
         workbook["external_internal_grades"] = grades
         scoping = json.loads(json.dumps(project.scoping))
         self.assertTrue(scoping["firewall"]["rules"])

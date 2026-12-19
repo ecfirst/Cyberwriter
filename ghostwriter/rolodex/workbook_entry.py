@@ -27,6 +27,7 @@ from ghostwriter.rolodex.scoring.overrides import (
 )
 from ghostwriter.rolodex.scoring.rules import MODE_ADVISORY, load_scoring_modes, option_mode, prefill_options
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
+from ghostwriter.rolodex.workbook_numbers import part_whole_problems
 
 
 _SCORE_PRECISION = Decimal("0.1")
@@ -173,12 +174,11 @@ def _as_int(value: Any) -> Optional[int]:
 
     A fraction is not cut down to a whole number, and a value with no
     whole form (infinity, a figure too large to be a count, a negative
-    number) is not a count. ``None`` leaves the field empty: it is then
+    number) is not a count. Neither is a yes or no: ``false`` posted for a
+    count is not "none found". ``None`` leaves the field empty: it is then
     not assessed, never a 0.
     """
 
-    if isinstance(value, bool):
-        return int(value)
     return numbers.whole_number(value)
 
 
@@ -1210,6 +1210,7 @@ def _apply_computed_option_score(
     note: Any = _NO_NOTE,
     category: str = "",
     raw: Any = None,
+    confirmed: bool = False,
 ) -> Optional[Decimal]:
     """Set the score of an option that is scored in code and return it.
 
@@ -1285,10 +1286,40 @@ def _apply_computed_option_score(
             )
     else:
         score = _as_decimal(entry.get("score"))
+    if confirmed and typed_before and entry.get("score_source") == "typed":
+        # The typed score stands, and someone now says it is theirs.
+        _confirm_typed_score(entry, score, user)
     entry["score"] = None if score is None else float(score)
     entry["risk"] = _score_to_risk(score, risk_score_map)
     category_entry[option_key] = entry
     return score
+
+
+def _confirm_typed_score(entry: MutableMapping[str, Any], score: Optional[Decimal], user: Any) -> bool:
+    """Record that ``user`` confirms a typed score nobody is on record as having decided.
+
+    For a score stored as typed with no typist, or one that came in with
+    an imported workbook (``scoring/provenance.py``). The score does not
+    change. Who confirmed it and when are stored as that, marked
+    ``confirmed`` and added to the option's history: it is not recorded as
+    having been typed by them, and nothing is said about who typed it
+    first. A score that is already someone's is left as it is.
+    """
+
+    from ghostwriter.rolodex.scoring.provenance import TYPED_VIA_CONFIRMED, needs_confirming
+
+    if score is None or not needs_confirming(entry) or not user_label(user):
+        return False
+    now = timezone.now().isoformat(timespec="seconds")
+    entry["score_source"] = "typed"
+    entry["score_typed_by"] = user_label(user)
+    entry["score_typed_at"] = now
+    entry["score_typed_via"] = TYPED_VIA_CONFIRMED
+    entry[OVERRIDE_HISTORY_KEY] = extend_history(
+        entry.get(OVERRIDE_HISTORY_KEY),
+        [history_entry("option", "confirmed", _plain_score(score), _plain_score(score), None, user, now)],
+    )
+    return True
 
 
 def _apply_typed_option_score(
@@ -1298,6 +1329,7 @@ def _apply_typed_option_score(
     *,
     risk_score_map: Mapping[str, Any],
     user: Any = None,
+    confirmed: bool = False,
 ) -> Optional[Decimal]:
     """Set the score of an option whose computed score is advisory, and return it.
 
@@ -1310,11 +1342,18 @@ def _apply_typed_option_score(
     A stored override that is typed over stops being an override: its
     reason no longer describes the score. The change is added to the
     option's history, and the earlier entries stay.
+
+    ``confirmed`` is the analyst saying that the score as it stands is
+    theirs, for a score nobody is on record as having decided
+    (:func:`_confirm_typed_score`). It counts only when the score posted
+    is the one stored: a changed score is typed, not confirmed.
     """
 
     entry = category_entry.get(option_key)
     entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
     stored = _as_decimal(entry.get("score"))
+    if confirmed and posted == stored:
+        _confirm_typed_score(entry, stored, user)
     if posted != stored:
         now = timezone.now().isoformat(timespec="seconds")
         if entry.get("score_source") == "override":
@@ -1372,6 +1411,7 @@ def build_workbook_entry_payload(
     score_overrides: Optional[Mapping[str, Any]] = None,
     score_resets: Optional[Mapping[str, Any]] = None,
     score_override_notes: Optional[Mapping[str, Any]] = None,
+    score_confirmations: Optional[Mapping[str, Any]] = None,
     grades_edited: Any = None,
     user: Any = None,
 ) -> Dict[str, Any]:
@@ -1395,6 +1435,13 @@ def build_workbook_entry_payload(
     :class:`~ghostwriter.rolodex.scoring.overrides.OverrideError`, as does a
     metric override posted in ``areas`` without its reason. Nothing is
     stored when that happens: the project is not touched by this function.
+
+    ``score_confirmations`` names, per area, the options whose typed score
+    the analyst confirmed as it stands (a score that was typed with no
+    record of who typed it, or that came in with an imported workbook).
+
+    A count typed as larger than the count it is part of (more captive
+    guest networks than open networks) refuses the save the same way.
     """
 
     from ghostwriter.rolodex.workbook import scoping_option_selected  # pylint: disable=import-outside-toplevel
@@ -1628,6 +1675,7 @@ def build_workbook_entry_payload(
             option_scores: Dict[str, Optional[Decimal]] = {}
             overridden_options = _option_names(score_overrides, category)
             reset_options = _option_names(score_resets, category)
+            confirmed_options = _option_names(score_confirmations, category)
             for option_key, value in option_payload.items():
                 score_value = _as_decimal(value)
                 if (category, option_key) in computed_options:
@@ -1645,6 +1693,7 @@ def build_workbook_entry_payload(
                         note=_option_note(score_override_notes, category, option_key),
                         category=category,
                         raw=value,
+                        confirmed=in_scope and option_key in confirmed_options,
                     )
                     if not in_scope:
                         option_scores.pop(option_key, None)
@@ -1654,7 +1703,12 @@ def build_workbook_entry_payload(
                     # outside the project's scope has no score to set.
                     if scoping_option_selected(scoping_state, category, option_key):
                         option_scores[option_key] = _apply_typed_option_score(
-                            category_entry, option_key, score_value, risk_score_map=risk_score_map, user=user
+                            category_entry,
+                            option_key,
+                            score_value,
+                            risk_score_map=risk_score_map,
+                            user=user,
+                            confirmed=option_key in confirmed_options,
                         )
                     continue
                 option_scores[option_key] = score_value
@@ -1746,5 +1800,13 @@ def build_workbook_entry_payload(
         # From here the report card is the grade: an older name the
         # workbook still carries for one says what the report card says.
         report_card_grades.sync_grade_aliases(normalized_workbook)
+
+    # A count this save made larger than the count it is part of. One that
+    # was already stored that way is not this save's to refuse: the scorer
+    # leaves it out and says so.
+    stored_problems = set(part_whole_problems(getattr(project, "workbook_data", None)))
+    for place, problem in part_whole_problems(normalized_workbook):
+        if (place, problem) not in stored_problems:
+            raise OverrideError(f"{problem[:1].upper()}{problem[1:]}. Correct one of the two.", f"areas.{place}")
 
     return normalized_workbook

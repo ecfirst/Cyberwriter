@@ -152,6 +152,9 @@ class OptionDefinition:
     response_key: Optional[str] = None
     inputs: Optional[InputsFunction] = None
     input_names: Mapping[str, str] = field(default_factory=dict)
+    # What each name holds: "number", "yes_no" or "text" (scoring/rules.py).
+    # A rule that compares two kinds is refused when it is saved.
+    input_kinds: Mapping[str, str] = field(default_factory=dict)
     default_mode: str = "prefill"
     version: str = "code-1"
     risk_words: bool = True

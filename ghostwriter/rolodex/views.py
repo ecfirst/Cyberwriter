@@ -7543,6 +7543,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             score_overrides=payload.get("score_overrides"),
             score_resets=payload.get("score_resets"),
             score_override_notes=payload.get("score_override_notes"),
+            score_confirmations=payload.get("score_confirmations"),
             grades_edited=payload.get("grades_edited"),
             user=request.user,
         )

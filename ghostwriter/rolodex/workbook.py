@@ -13,6 +13,7 @@ from ghostwriter.rolodex.constants import (
     WIRELESS_DATA_FILE_NAME_KEY,
 )
 from ghostwriter.rolodex.forms_workbook import MultiValueField, SummaryMultipleChoiceField
+from ghostwriter.rolodex.numbers import safe_int as stored_int
 from ghostwriter.rolodex.workbook_defaults import (
     WORKBOOK_META_KEY,
     ensure_data_responses_defaults,
@@ -115,12 +116,11 @@ AD_DOMAIN_METRICS = (
 
 
 def _as_int(value: Any) -> int:
-    try:
-        if isinstance(value, bool):  # pragma: no cover - defensive guard
-            return int(value)
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
+    # Never raises: infinity and a figure too large to be a count give 0,
+    # where ``int(float(value))`` failed on them (rolodex/numbers.py).
+    if isinstance(value, bool):  # pragma: no cover - defensive guard
+        return int(value)
+    return stored_int(value, 0)
 
 
 def _as_str(value: Any) -> str:

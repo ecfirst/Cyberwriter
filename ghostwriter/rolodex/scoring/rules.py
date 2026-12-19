@@ -30,17 +30,35 @@ whoever writes a rule:
 * A rule that holds while a rule above it could not be decided gives a
   *floor*: the score is at least that. A floor of 1 says nothing, so the
   metric is then not assessed; a higher floor is given as the score and
-  the explanation says what was not recorded.
+  the explanation says what was not recorded. A rule can be undecided
+  because a value it reads is not recorded, because the values it compares
+  cannot be compared (a number against quoted text), or because it cannot
+  be read at all. All three count: none of them is passed over in silence.
+
+**Kinds.** Each name is a number, a yes or no, or text
+(``OptionDefinition.input_kinds``). A rule that compares two kinds can
+never be decided, so the screens and the import refuse it
+(:func:`validate_rule`). The engine does not rely on that: a stored rule
+that cannot be decided is handled as above.
+
+**Working a score out again.** The values a score was worked out from are
+stored with it exactly as they were read (``details.inputs``), with the
+engine's :data:`ENGINE_VERSION` and the version of the rules.
+:func:`replay_grade` reads them back and scores them by that version of
+the rules. It says so, and works nothing out, when the rules or the
+values are not kept in a form that gives the same answer.
 """
 
 from __future__ import annotations
 
 import ast
 import hashlib
+import json
+import math
 import re
 from collections import OrderedDict
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore
 
@@ -65,6 +83,26 @@ NOTHING_FOUND_SO_FAR = "Nothing was found in what is recorded, but that is not a
 # itself (out of date, could not be read). Not a name a rule can use.
 NOTES_KEY = "_notes"
 LOWEST_SCORE = 1
+NOT_DECIDED = "A rule above the one that applies could not be decided, so no score was worked out."
+
+# How conditions are worked out and how the values they read are stored.
+# Raised whenever either changes what a stored score would come to, so a
+# score stored by another engine is never said to be reproducible by this one.
+#   1: the first rule engine.
+#   2: a check that is not in scope; a rule that holds while one above it
+#      could not be decided is a floor.
+#   3: values stored exactly as read; a rule that cannot be compared or
+#      read counts as undecided.
+ENGINE_VERSION = 3
+ENGINE_KEY = "engine"
+
+# What a name holds.
+KIND_NUMBER = "number"
+KIND_YES_NO = "yes_no"
+KIND_TEXT = "text"
+KIND_WORDS = {KIND_NUMBER: "a number", KIND_YES_NO: "a yes or no", KIND_TEXT: "text"}
+# The largest number a condition may hold or a value may be.
+MAX_VALUE = 1e15
 
 
 class _NotInScope:
@@ -81,6 +119,10 @@ class _NotInScope:
 
 NOT_IN_SCOPE = _NotInScope()
 NOT_IN_SCOPE_TEXT = "not in scope"
+# How "not in scope" is stored with a score. Never text: a value that reads
+# "not in scope" is text like any other.
+_STORED_MARK = "__scoring__"
+_STORED_NOT_IN_SCOPE = "not_in_scope"
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
@@ -101,16 +143,30 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
+def _check_number(value: Any) -> None:
+    """Refuse a number no value could be compared with: not finite, or past :data:`MAX_VALUE`."""
+
+    try:
+        usable = math.isfinite(value) and abs(value) <= MAX_VALUE
+    except (OverflowError, ArithmeticError, TypeError, ValueError):
+        usable = False
+    if not usable:
+        raise RuleError("A number in a condition must be an ordinary number, no larger than 1,000,000,000,000,000.")
+
+
 def _check_constant(node: ast.AST) -> None:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         node = node.operand
         if not (isinstance(node, ast.Constant) and _is_number(node.value)):
             raise RuleError("A minus sign may only stand before a number.")
+        _check_number(node.value)
         return
     if not isinstance(node, ast.Constant) or not (
         isinstance(node.value, (str, bool)) or _is_number(node.value)
     ):
         raise RuleError("A list may hold only numbers and quoted text.")
+    if _is_number(node.value):
+        _check_number(node.value)
 
 
 def _check(node: ast.AST) -> None:
@@ -369,11 +425,116 @@ def render_explanation(explanation: Any, values: Optional[Mapping[str, Any]]) ->
     return _PLACEHOLDER.sub(_fill, str(explanation or "")).strip()
 
 
-def validate_rule(input_names: Iterable[str], condition: Any, explanation: Any = "") -> List[str]:
+def _operand_kind(node: ast.AST, kinds: Mapping[str, str]) -> Optional[str]:
+    """Return what kind of value ``node`` gives; ``None`` for a name whose kind is not declared."""
+
+    if isinstance(node, ast.Name):
+        name = node.id.lower()
+        return KIND_YES_NO if name in _CONSTANT_NAMES else kinds.get(name)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return KIND_NUMBER
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return KIND_YES_NO
+        if _is_number(node.value):
+            return KIND_NUMBER
+        return KIND_TEXT if isinstance(node.value, str) else None
+    # A comparison, or comparisons joined by and, or, not.
+    return KIND_YES_NO
+
+
+def _operand_text(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id.lower()
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return f"-{node.operand.value}"  # type: ignore[attr-defined]
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return "true" if node.value else "false"
+        return f'"{node.value}"' if isinstance(node.value, str) else str(node.value)
+    return "a comparison"
+
+
+def kind_problems(condition: Any, kinds: Optional[Mapping[str, str]]) -> List[str]:
+    """Return why ``condition`` could never be decided, given what kind of value each name holds.
+
+    A number can be set beside a number, a yes or no beside a yes or no,
+    text beside text; ``<``, ``<=``, ``>`` and ``>=`` need numbers. A
+    comparison of two kinds is neither true nor false whatever the values
+    are, so a rule that makes one would be undecided on every project. A
+    name whose kind is not declared is not judged.
+    """
+
+    kinds = {str(name).lower(): str(kind) for name, kind in (kinds or {}).items()}
+    try:
+        tree = parse_condition(condition)
+    except RuleError:
+        return []
+    problems: List[str] = []
+
+    def said(node: ast.AST, kind: str) -> str:
+        return f"{_operand_text(node)} is {KIND_WORDS.get(kind, kind)}"
+
+    def differ(left: ast.AST, right: ast.AST, how: str) -> None:
+        left_kind, right_kind = _operand_kind(left, kinds), _operand_kind(right, kinds)
+        if left_kind is None or right_kind is None or left_kind == right_kind:
+            return
+        problems.append(
+            f"{said(left, left_kind)} and {said(right, right_kind)}, so {how} can never be decided."
+        )
+
+    def truth(node: ast.AST) -> None:
+        if isinstance(node, ast.BoolOp):
+            for value in node.values:
+                truth(value)
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            truth(node.operand)
+            return
+        if isinstance(node, ast.Compare):
+            left = node.left
+            for operator, right in zip(node.ops, node.comparators):
+                if isinstance(operator, (ast.In, ast.NotIn)):
+                    for element in right.elts:  # type: ignore[attr-defined]
+                        differ(left, element, "whether it is in the list")
+                elif isinstance(operator, (ast.Eq, ast.NotEq)):
+                    differ(left, right, "whether they are equal")
+                else:
+                    for side in (left, right):
+                        kind = _operand_kind(side, kinds)
+                        if kind is not None and kind != KIND_NUMBER:
+                            problems.append(
+                                f"{said(side, kind)}, and <, <=, > and >= compare numbers only."
+                            )
+                for side in (left, right):
+                    if isinstance(side, (ast.BoolOp, ast.Compare)) or (
+                        isinstance(side, ast.UnaryOp) and isinstance(side.op, ast.Not)
+                    ):
+                        truth(side)
+                left = right
+            return
+        if _operand_kind(node, kinds) == KIND_TEXT:
+            problems.append(
+                f"{_operand_text(node)} is text and cannot stand alone as a condition. Compare it with quoted text."
+            )
+
+    truth(tree)
+    # The same sentence once, in the order found.
+    return list(OrderedDict.fromkeys(problems))
+
+
+def validate_rule(
+    input_names: Iterable[str],
+    condition: Any,
+    explanation: Any = "",
+    kinds: Optional[Mapping[str, str]] = None,
+) -> List[str]:
     """Return what is wrong with a rule, as sentences; empty when it can be used.
 
-    The condition must parse and read only names the option declares. The
-    explanation may name only those too.
+    The condition must parse and read only names the option declares. With
+    ``kinds`` (what each name holds), it must also be one that can be
+    decided: see :func:`kind_problems`. The explanation may name only the
+    option's names too.
     """
 
     known = {str(name).lower() for name in input_names}
@@ -392,6 +553,8 @@ def validate_rule(input_names: Iterable[str], condition: Any, explanation: Any =
                 + (", ".join(sorted(known)) or "nothing")
                 + "."
             )
+        else:
+            problems.extend(kind_problems(condition, kinds))
     text = str(explanation or "")
     if len(text) > MAX_EXPLANATION_LENGTH:
         problems.append(f"An explanation may be at most {MAX_EXPLANATION_LENGTH} characters long.")
@@ -448,6 +611,36 @@ def default_rules() -> "OrderedDict[Tuple[str, str], List[Dict[str, Any]]]":
 
 def version_label(version: Any) -> str:
     return f"rules-{int(version)}"
+
+
+def rules_digest(rules: Sequence[Mapping[str, Any]]) -> str:
+    """Return a short fingerprint of a list of rules: the same rules always give the same one."""
+
+    rows = [
+        [
+            str(rule.get("metric") or DEFAULT_METRIC),
+            int(rule.get("position") or 0),
+            str(rule.get("condition") or ""),
+            int(rule.get("score") or 0),
+            str(rule.get("explanation") or ""),
+            bool(rule.get("active", True)),
+        ]
+        for rule in rules
+    ]
+    text = json.dumps(sorted(rows), ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def default_rules_version(area: str, option: str) -> str:
+    """Return the version a score is stored with when the shipped rules produced it.
+
+    The shipped rules change from one release to the next, so the label
+    carries a fingerprint of the option's shipped rules: a score stored
+    with it can be worked out again only by a release that ships the same
+    ones (``rules-default.3f9c0a1b2c4d``).
+    """
+
+    return f"{DEFAULT_RULES_VERSION}.{rules_digest(default_rules().get((area, option), []))}"
 
 
 def _snapshot_rules(snapshot: Any) -> List[Dict[str, Any]]:
@@ -535,7 +728,7 @@ def load_scoring_rules() -> Dict[str, Any]:
     for key, defaults in default_rules().items():
         if key not in rules:
             rules[key] = defaults
-            versions[key] = DEFAULT_RULES_VERSION
+            versions[key] = f"{DEFAULT_RULES_VERSION}.{rules_digest(defaults)}"
     return {"rules": rules, "versions": versions}
 
 
@@ -597,14 +790,59 @@ def option_version(definition: OptionDefinition, ruleset: Optional[Mapping[str, 
     return versions.get((definition.area, definition.option), DEFAULT_RULES_VERSION)
 
 
-def _plain(value: Any) -> Any:
-    if value is NOT_IN_SCOPE:
-        return NOT_IN_SCOPE_TEXT
+def usable_value(value: Any) -> Any:
+    """Return ``value`` as the conditions work with it; ``None`` for anything they cannot.
+
+    A number is kept exactly as it is (never rounded), a decimal as the
+    number it is compared as. A number that is not finite, or too large to
+    compare, and anything that is not a number, a yes or no, text or "not
+    in scope" is not known. Scoring reads only what this returns, so what
+    is stored with a score is exactly what the score was worked out from.
+    """
+
+    if value is None or value is NOT_IN_SCOPE or isinstance(value, (bool, str)):
+        return value
     if isinstance(value, Decimal):
-        return float(value)
+        try:
+            value = float(value) if value.is_finite() else None
+        except (OverflowError, ArithmeticError, ValueError):
+            return None
+    if isinstance(value, int):
+        return value if abs(value) <= MAX_VALUE else None
     if isinstance(value, float):
-        return round(value, 2)
-    return value
+        return value if math.isfinite(value) and abs(value) <= MAX_VALUE else None
+    return None
+
+
+def stored_inputs(inputs: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the values a score was worked out from, in a form JSON holds without loss.
+
+    Numbers, yes and no, text and "not known" are stored as they are.
+    "Not in scope" has no JSON form of its own and is stored as a small
+    marked object, which no value read from evidence can be.
+    """
+
+    return {
+        str(key): ({_STORED_MARK: _STORED_NOT_IN_SCOPE} if value is NOT_IN_SCOPE else value)
+        for key, value in inputs.items()
+    }
+
+
+def read_stored_inputs(stored: Any) -> Optional[Dict[str, Any]]:
+    """Return stored values as the conditions read them; ``None`` when they are not in that form."""
+
+    if not isinstance(stored, Mapping):
+        return None
+    values: Dict[str, Any] = {}
+    for key, value in stored.items():
+        if isinstance(value, Mapping):
+            if dict(value) != {_STORED_MARK: _STORED_NOT_IN_SCOPE}:
+                return None
+            value = NOT_IN_SCOPE
+        elif isinstance(value, (list, tuple)):
+            return None
+        values[str(key)] = usable_value(value)
+    return values
 
 
 def _unknown_names(condition: Any, inputs: Mapping[str, Any]) -> Set[str]:
@@ -622,6 +860,28 @@ def _named(names: Iterable[str], labels: Optional[Mapping[str, str]]) -> str:
     return ", ".join(str(labels.get(name) or name).rstrip(".") for name in sorted(names))
 
 
+def _positions(positions: Sequence[Any]) -> str:
+    shown = [str(position) for position in positions]
+    if len(shown) == 1:
+        return f"The rule at position {shown[0]}"
+    return "The rules at positions " + ", ".join(shown[:-1]) + " and " + shown[-1]
+
+
+def _undecided_sentences(cannot_compare: Sequence[Any], unreadable: Sequence[Any]) -> List[str]:
+    """Say which rules above the one that applies could not be decided for a reason other than a missing value."""
+
+    sentences: List[str] = []
+    if cannot_compare:
+        verb = "compares" if len(cannot_compare) == 1 else "compare"
+        sentences.append(
+            f"{_positions(cannot_compare)} {verb} values that cannot be compared with each other, "
+            "so it is not known whether it applies. The rule needs correcting."
+        )
+    if unreadable:
+        sentences.append(f"{_positions(unreadable)} cannot be read. The rule needs correcting.")
+    return sentences
+
+
 def score_from_rules(
     inputs: Optional[Mapping[str, Any]],
     rules: Sequence[Mapping[str, Any]],
@@ -634,16 +894,24 @@ def score_from_rules(
     not assessed and the option has no score. A metric no rule holds for is
     not assessed either. Neither is ever a 1.
 
-    A rule above the one that holds may not have been decidable, because a
-    value it reads is not recorded. The score is then a floor: what is
-    recorded proves at least that much. The values that were missing are
-    listed in ``extra["incomplete"]`` and named in the explanation. A floor
-    of 1 proves nothing ("nothing found" in half the evidence is not
-    "nothing found"), so that metric is not assessed.
+    A rule above the one that holds may not have been decidable: a value
+    it reads is not recorded, the values it compares cannot be compared, or
+    the rule cannot be read. The score is then a floor: what is recorded
+    proves at least that much. A floor of 1 proves nothing ("nothing found"
+    in half the evidence is not "nothing found"), so that metric is not
+    assessed. The explanation says which, and ``extra`` keeps it:
+    ``incomplete`` names the values that were missing and ``undecided`` the
+    rules that could not be compared or read, per metric.
 
     ``labels`` are the option's ``input_names``, used to name what is
     missing. ``inputs`` may carry sentences about the evidence under
     :data:`NOTES_KEY`; they are added to every explanation.
+
+    The values are brought to what the conditions can work with first
+    (:func:`usable_value`), and that is what is stored in
+    ``extra["inputs"]`` (:func:`stored_inputs`), with the engine's version:
+    exactly what the score was worked out from, and enough to work it out
+    again (:func:`replay_grade`).
     """
 
     from ghostwriter.rolodex.scoring.common import finalize
@@ -656,7 +924,7 @@ def score_from_rules(
             metrics.append(metric)
     if not metrics:
         metrics = [DEFAULT_METRIC]
-    extra: Dict[str, Any] = {"rule_version": version}
+    extra: Dict[str, Any] = {"rule_version": version, ENGINE_KEY: ENGINE_VERSION}
     scores: Dict[str, Optional[int]] = {}
     explanations: Dict[str, str] = {}
     if inputs is None:
@@ -668,21 +936,25 @@ def score_from_rules(
 
     raw_notes = inputs.get(NOTES_KEY)
     notes = [str(note).strip() for note in raw_notes if str(note).strip()] if isinstance(raw_notes, list) else []
-    inputs = {key: value for key, value in inputs.items() if key != NOTES_KEY}
-    extra["inputs"] = {str(key): _plain(value) for key, value in inputs.items()}
+    inputs = {str(key): usable_value(value) for key, value in inputs.items() if key != NOTES_KEY}
+    extra["inputs"] = stored_inputs(inputs)
     if notes:
         extra["notes"] = notes
     for metric in metrics:
         scores[metric] = None
         missing: Set[str] = set()
+        cannot_compare: List[Any] = []
+        unreadable: List[Any] = []
         matched: Optional[Mapping[str, Any]] = None
         for rule in active:
             if str(rule.get("metric") or DEFAULT_METRIC) != metric:
                 continue
             try:
                 holds = evaluate_condition(rule.get("condition"), inputs)
-            except RuleError:
-                # A rule that cannot be read is passed over, never guessed at.
+            except (RuleError, OverflowError, ArithmeticError, RecursionError):
+                # A rule that cannot be read is never guessed at. It may
+                # have applied, so what follows it is a floor at most.
+                unreadable.append(rule.get("position"))
                 extra.setdefault("unreadable_rules", []).append(rule.get("position"))
                 continue
             if holds is True:
@@ -691,26 +963,51 @@ def score_from_rules(
                     matched = rule
                     break
             elif holds is None:
-                missing |= _unknown_names(rule.get("condition"), inputs)
+                names = _unknown_names(rule.get("condition"), inputs)
+                missing |= names
+                if not names:
+                    # Every value is there and the rule still cannot be
+                    # decided: it compares values of different kinds.
+                    cannot_compare.append(rule.get("position"))
+        open_above = bool(missing or cannot_compare or unreadable)
         parts: List[str] = []
-        if matched is not None and (not missing or int(matched.get("score")) > LOWEST_SCORE):
+        if matched is not None and (not open_above or int(matched.get("score")) > LOWEST_SCORE):
             scores[metric] = int(matched.get("score"))
             parts.append(render_explanation(matched.get("explanation"), inputs))
             extra.setdefault("matched", {})[metric] = matched.get("position")
             if missing:
                 parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+            parts.extend(_undecided_sentences(cannot_compare, unreadable))
+            if open_above:
                 parts.append(COULD_BE_HIGHER)
         elif matched is not None:
-            parts.append(NOTHING_FOUND_SO_FAR)
-            parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+            if missing:
+                parts.append(NOTHING_FOUND_SO_FAR)
+                parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+            else:
+                parts.append(NOT_DECIDED)
+            parts.extend(_undecided_sentences(cannot_compare, unreadable))
         else:
             parts.append(NO_RULE_MATCHED)
             if missing:
                 parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+            parts.extend(_undecided_sentences(cannot_compare, unreadable))
         if missing:
             extra.setdefault("incomplete", {})[metric] = sorted(missing)
+        if cannot_compare or unreadable:
+            extra.setdefault("undecided", {})[metric] = {
+                "cannot_compare": list(cannot_compare),
+                "unreadable": list(unreadable),
+            }
         explanations[metric] = " ".join(part for part in parts + notes if part)
     return finalize(scores, {}, explanations, extra=extra)
+
+
+def is_floor(extra: Any) -> bool:
+    """Whether a result's score is a floor: a rule above the one that applied could not be decided."""
+
+    extra = extra if isinstance(extra, Mapping) else {}
+    return bool(extra.get("incomplete") or extra.get("undecided"))
 
 
 def run_scorer(
@@ -852,26 +1149,148 @@ def rules_out_of_step() -> List[str]:
     )
 
 
-def replay_rules(area: str, option: str, version: Any, inputs: Optional[Mapping[str, Any]]) -> Optional[OptionScore]:
-    """Score ``inputs`` by the rules as they stood at ``version``; ``None`` when that version is not kept.
+class Replay(NamedTuple):
+    """A stored score worked out again, or why it was not.
 
-    ``version`` is a stored ``rule_version`` (``rules-3``) or its number.
-    The shipped rules answer for ``rules-default``.
+    ``result`` is ``None`` when nothing was worked out; ``reason`` then
+    says why. ``matches`` says whether the result is the stored one: the
+    same score, the same score for each metric, the same rule applied and
+    the same explanation.
+    """
+
+    result: Optional[OptionScore]
+    reason: str = ""
+    matches: Optional[bool] = None
+
+
+RULES_NOT_KEPT = "The rules of version {version} are not kept, so the score cannot be worked out again."
+
+
+def rules_at_version(area: str, option: str, version: Any) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """Return the rules of ``area.option`` as they stood at ``version``, or ``None`` and why they are not known.
+
+    * ``rules-3`` (or ``3``): the copy kept with revision 3.
+    * ``rules-default.<fingerprint>``: the shipped rules, only when this
+      release ships the rules that fingerprint names.
+    * ``rules-0`` (rows nobody recorded a version for) and the older plain
+      ``rules-default`` name no particular rules: nothing is returned for
+      them, since any rules handed back would be a guess.
     """
 
     from ghostwriter.rolodex.models import ScoringRuleRevision
-    from ghostwriter.rolodex.scoring import registry
 
-    definition = registry.get_definition(area, option)
-    labels = definition.input_names if definition is not None else None
-    label = str(version)
-    if label == DEFAULT_RULES_VERSION:
-        return score_from_rules(inputs, default_rules().get((area, option), []), label, labels)
+    label = str(version).strip()
+    not_kept = RULES_NOT_KEPT.format(version=label or "?")
+    if label.startswith(DEFAULT_RULES_VERSION):
+        if label == default_rules_version(area, option):
+            return default_rules().get((area, option), []), ""
+        if label == DEFAULT_RULES_VERSION:
+            return None, (
+                "The score was worked out from the rules that shipped with an earlier release, "
+                "and which release is not recorded, so it cannot be worked out again."
+            )
+        return None, (
+            "The score was worked out from the rules that shipped with another release, "
+            "so it cannot be worked out again by this one."
+        )
     try:
         number = int(label.rsplit("-", 1)[-1])
     except ValueError:
-        return None
+        return None, not_kept
+    if number < 1:
+        return None, (
+            "The score was worked out from rules that had no recorded version, and no copy of them was kept, "
+            "so it cannot be worked out again."
+        )
     revision = ScoringRuleRevision.objects.filter(area=area, option=option, version=number).first()
     if revision is None:
+        return None, not_kept
+    return _snapshot_rules(revision.rules), ""
+
+
+def replay_rules(area: str, option: str, version: Any, inputs: Optional[Mapping[str, Any]]) -> Optional[OptionScore]:
+    """Score ``inputs`` by the rules as they stood at ``version``; ``None`` when those rules are not known.
+
+    ``version`` is a stored ``rule_version`` (``rules-3``,
+    ``rules-default.<fingerprint>``) or a revision's number. See
+    :func:`rules_at_version` for which versions can be answered for, and
+    :func:`replay_grade` for working a stored score out again.
+    """
+
+    from ghostwriter.rolodex.scoring import registry
+
+    rules, _reason = rules_at_version(area, option, version)
+    if rules is None:
         return None
-    return score_from_rules(inputs, _snapshot_rules(revision.rules), version_label(number), labels)
+    definition = registry.get_definition(area, option)
+    labels = definition.input_names if definition is not None else None
+    label = str(version).strip()
+    return score_from_rules(inputs, rules, label if not label.isdigit() else version_label(label), labels)
+
+
+def replay_grade(area: str, option: str, entry: Any) -> Replay:
+    """Work a stored grade's computed score out again from what was stored with it.
+
+    ``entry`` is the option's grade entry as the workbook holds it. Its
+    ``details`` carry the values the score was worked out from, the
+    sentences about the evidence, and the engine's version; its
+    ``rule_version`` names the rules. Nothing is read from the project's
+    evidence as it is now, and nothing is written.
+
+    The score is worked out only when that can give the same answer: the
+    entry was stored by this engine (:data:`ENGINE_VERSION`), its values
+    are in the stored form, and its rules are kept. Otherwise ``result``
+    is ``None`` and ``reason`` says which of these is missing. Values
+    stored by an earlier engine were rounded and held "not in scope" as
+    text; they are not put back together by guessing.
+    """
+
+    from ghostwriter.rolodex.scoring import registry
+
+    definition = registry.get_definition(area, option)
+    if definition is not None and not definition.rule_scored:
+        return Replay(None, "This option is scored in code, not from the rule table.")
+    if not isinstance(entry, Mapping):
+        return Replay(None, "No score is stored for this option.")
+    details = entry.get("details")
+    details = details if isinstance(details, Mapping) else {}
+    engine = details.get(ENGINE_KEY)
+    if engine != ENGINE_VERSION:
+        return Replay(
+            None,
+            "The score was stored by an earlier version of the scoring engine"
+            + (f" ({engine})" if engine not in (None, "") else ", before its values were kept exactly")
+            + ", so it cannot be worked out again exactly. Rebuild the project to store it afresh.",
+        )
+    version = entry.get("rule_version") or details.get("rule_version")
+    rules, reason = rules_at_version(area, option, version)
+    if rules is None:
+        return Replay(None, reason)
+    inputs: Optional[Dict[str, Any]] = None
+    if "inputs" in details:
+        inputs = read_stored_inputs(details.get("inputs"))
+        if inputs is None:
+            return Replay(None, "The values stored with the score are not in a form that can be read back.")
+        notes = details.get("notes")
+        if isinstance(notes, list) and notes:
+            inputs[NOTES_KEY] = [str(note) for note in notes]
+    labels = definition.input_names if definition is not None else None
+    result = score_from_rules(inputs, rules, str(version), labels)
+
+    def number(value: Any) -> Optional[float]:
+        try:
+            return None if value is None else round(float(value), 1)
+        except (TypeError, ValueError):
+            return None
+
+    stored_metrics = entry.get("metric_scores") if isinstance(entry.get("metric_scores"), Mapping) else {}
+    stored_explanations = entry.get("explanations") if isinstance(entry.get("explanations"), Mapping) else {}
+    matches = (
+        number(result.aggregate) == number(entry.get("computed_score"))
+        and {key: number(value) for key, value in result.metric_scores.items()}
+        == {key: number(value) for key, value in stored_metrics.items()}
+        and dict(result.explanations) == dict(stored_explanations)
+        and (result.extra.get("matched") or {}) == (details.get("matched") or {})
+        and is_floor(result.extra) == is_floor(details)
+    )
+    return Replay(result, "", matches)

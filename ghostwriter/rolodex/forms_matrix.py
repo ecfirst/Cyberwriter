@@ -96,6 +96,9 @@ class ScoringRuleForm(forms.ModelForm):
     """
 
     option_id = forms.ChoiceField(label="Option", help_text="The option this rule scores.")
+    # The version of the option's rules the page was opened at. An edit is
+    # saved only if that is still their version (views_matrices.py).
+    expected_version = forms.IntegerField(required=False, widget=forms.HiddenInput)
 
     class Meta:
         model = ScoringRule
@@ -120,6 +123,7 @@ class ScoringRuleForm(forms.ModelForm):
         if self.instance and self.instance.pk:
             # A rule stays with its option: moving it would change two options' rules at once.
             current = f"{self.instance.area}.{self.instance.option}"
+            self.fields["expected_version"].initial = self.instance.version
             self.fields["option_id"].initial = current
             self.fields["option_id"].disabled = True
             if current not in dict(self.fields["option_id"].choices):
@@ -146,7 +150,9 @@ class ScoringRuleForm(forms.ModelForm):
             return cleaned
         cleaned["condition"] = str(cleaned.get("condition") or "").strip()
         cleaned["explanation"] = str(cleaned.get("explanation") or "").strip()
-        for problem in validate_rule(definition.input_names, cleaned["condition"], cleaned["explanation"]):
+        for problem in validate_rule(
+            definition.input_names, cleaned["condition"], cleaned["explanation"], definition.input_kinds
+        ):
             self.add_error("explanation" if problem.startswith("The explanation") else "condition", problem)
         metric, position = cleaned.get("metric"), cleaned.get("position")
         if metric and position:

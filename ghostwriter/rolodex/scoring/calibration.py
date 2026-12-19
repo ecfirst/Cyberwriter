@@ -10,11 +10,20 @@ option's agreement figure only when all of these hold (``row_eligibility``):
 * the option is in the project's own scope: selected in the scope the
   project was assessed under, whether that scope came from the CA model or
   from a tier. An option outside it was not assessed, whatever is stored;
-* the scorer gave a score from the project's evidence;
-* the project holds a score an analyst gave: one typed, or an override made
-  with a reason. A score the rebuild computed agrees with itself and is
-  not an analyst's opinion; a score with no source recorded counts as
-  typed only for an option that had no scorer when it was saved.
+* everything the scorer reads could be worked out from the project's
+  evidence, and the scorer gave a whole score from it. A score that is
+  only a floor (a rule above the one that applied could not be decided)
+  says "at least this", which is not what the analyst's score is being
+  compared with: it is listed and left out;
+* the project holds a score an analyst is on record as having decided
+  (:mod:`ghostwriter.rolodex.scoring.provenance`): typed on the page with
+  who and when, an older or imported score a person has confirmed, an
+  override with its reason, or the score of a project scoped by tier. The
+  word ``typed`` or ``override`` stored beside a score is not enough: a
+  typed score with no typist, a typed score that came in with a file and
+  has not been confirmed, an override with no reason and a score outside 1
+  to 6 are each left out, with that as the reason. A score the rebuild
+  computed agrees with itself and is not an analyst's opinion.
 
 Every other row is still listed, with the reason it was left out, and the
 summary says how many rows were left out for each reason. An option with
@@ -26,9 +35,15 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from ghostwriter.rolodex.scoring import registry
+from ghostwriter.rolodex.scoring import provenance, registry
 from ghostwriter.rolodex.scoring.context import build_scoring_context, refresh_cross_option_facts
-from ghostwriter.rolodex.scoring.rules import load_scoring_modes, load_scoring_rules, option_mode, run_scorer
+from ghostwriter.rolodex.scoring.rules import (
+    is_floor,
+    load_scoring_modes,
+    load_scoring_rules,
+    option_mode,
+    run_scorer,
+)
 from ghostwriter.rolodex.scoring.types import OptionDefinition
 
 # Agreement is "within one point"; a difference of two or more is reviewed
@@ -40,13 +55,20 @@ AGREEMENT_TARGET = 0.9
 
 ANALYST_SOURCES = ("typed", "override")
 
-# Why a row is left out of the agreement figures.
+# Why a row is left out of the agreement figures. The reasons that are
+# about whose score the stored score is come from ``provenance.REASONS``.
 EXCLUDED_OUT_OF_SCOPE = "out of scope"
 EXCLUDED_NOT_SCORED = "no computed score"
-EXCLUDED_NO_ANALYST_SCORE = "no analyst score"
-EXCLUDED_COMPUTED = "stored score was computed"
-EXCLUDED_UNKNOWN_SOURCE = "stored score has no trusted source"
+EXCLUDED_NO_ANALYST_SCORE = provenance.REASONS[provenance.REFERENCE_NONE]
+EXCLUDED_COMPUTED = provenance.REASONS[provenance.REFERENCE_COMPUTED]
+EXCLUDED_UNKNOWN_SOURCE = provenance.REASONS[provenance.REFERENCE_UNKNOWN]
+EXCLUDED_UNATTRIBUTED = provenance.REASONS[provenance.REFERENCE_UNATTRIBUTED]
+EXCLUDED_IMPORTED = provenance.REASONS[provenance.REFERENCE_IMPORTED]
+EXCLUDED_NO_REASON = provenance.REASONS[provenance.REFERENCE_NO_REASON]
+EXCLUDED_OUT_OF_RANGE = provenance.REASONS[provenance.REFERENCE_OUT_OF_RANGE]
 EXCLUDED_ERROR = "could not be scored"
+EXCLUDED_DERIVE_ERROR = "its evidence could not be worked out"
+EXCLUDED_FLOOR = "computed score is a floor (evidence incomplete)"
 
 COLUMNS = (
     "project_id",
@@ -60,6 +82,8 @@ COLUMNS = (
     "computed",
     "typed",
     "typed_source",
+    "reference",
+    "partial",
     "difference",
     "rule_version",
     "explanation",
@@ -103,42 +127,51 @@ def _explanation(definition: OptionDefinition, result: Any) -> str:
 
 
 def stored_score_source(entry: Any, definition: OptionDefinition) -> str:
-    """Return where an option's stored score came from: ``typed``, ``override``, ``computed`` or ``""``.
+    """Return where an option's stored score says it came from (``provenance.stored_source``).
 
-    ``""`` when no score is stored. A score with no source recorded was
-    saved before sources were kept: an analyst typed it if the option had
-    no scorer then (its default is advisory), and the rebuild computed it
-    if the option has always been scored in code (Attack Paths on a tier
-    project). Anything else that is stored as a source is not one of ours
-    and is reported as it is, so the row is left out.
+    What is stored as the source is a label. Whether the score counts is
+    decided by :func:`ghostwriter.rolodex.scoring.provenance.score_reference`,
+    from who and when and why as well.
     """
 
-    from ghostwriter.rolodex.scoring.rules import MODE_ADVISORY
-
-    if not isinstance(entry, Mapping) or _number(entry.get("score")) is None:
-        return ""
-    source = entry.get("score_source")
-    if source in (None, ""):
-        return "typed" if definition.default_mode == MODE_ADVISORY else "computed"
-    return str(source)
+    return provenance.stored_source(entry, definition)
 
 
 def row_eligibility(row: Mapping[str, Any]) -> Tuple[bool, str]:
-    """Return whether a row counts towards agreement, and why not when it does not."""
+    """Return whether a row counts towards agreement, and why not when it does not.
+
+    A row counts only on what it positively says: it is in scope, its
+    analyst score is from 1 to 6 and is a trusted reference
+    (``row["reference"]``, from ``provenance.score_reference``), and its
+    computed score is a whole score. A row that does not say what kind of
+    reference its score is does not count, whatever source it names.
+    """
 
     if row.get("in_scope") is not True:
         return False, EXCLUDED_OUT_OF_SCOPE
     if row.get("error"):
-        return False, EXCLUDED_ERROR
-    if _number(row.get("typed")) is None:
+        return False, EXCLUDED_DERIVE_ERROR if row.get("error") == "derive" else EXCLUDED_ERROR
+    typed = _number(row.get("typed"))
+    if typed is None:
         return False, EXCLUDED_NO_ANALYST_SCORE
+    if not 1 <= typed <= 6:
+        return False, EXCLUDED_OUT_OF_RANGE
     source = row.get("typed_source")
     if source == "computed":
         return False, EXCLUDED_COMPUTED
     if source not in ANALYST_SOURCES:
         return False, EXCLUDED_UNKNOWN_SOURCE
-    if _number(row.get("computed")) is None or _number(row.get("difference")) is None:
+    reference = row.get("reference")
+    if reference not in provenance.TRUSTED_REFERENCES:
+        # Named typed or an override, and not shown to be an analyst's.
+        return False, provenance.REASONS.get(reference or "?", EXCLUDED_UNKNOWN_SOURCE)
+    computed = _number(row.get("computed"))
+    if computed is None or _number(row.get("difference")) is None:
         return False, EXCLUDED_NOT_SCORED
+    if not 1 <= computed <= 6:
+        return False, EXCLUDED_NOT_SCORED
+    if row.get("partial"):
+        return False, EXCLUDED_FLOOR
     return True, ""
 
 
@@ -151,9 +184,15 @@ def compare_project(project: Any, definitions: Iterable[OptionDefinition]) -> Li
     read (a score set aside when the option left the scope is not a
     current result).
 
-    ``typed`` is the option's stored score and ``typed_source`` where it
-    came from (:func:`stored_score_source`). ``eligible`` and ``excluded``
-    say whether the row counts towards agreement (:func:`row_eligibility`).
+    ``typed`` is the option's stored score, ``typed_source`` where it says
+    it came from and ``reference`` what kind of reference it is
+    (``provenance.score_reference``). ``partial`` is true when the computed
+    score is a floor. ``eligible`` and ``excluded`` say whether the row
+    counts towards agreement (:func:`row_eligibility`).
+
+    An option whose uploads could not be worked into its values is not
+    scored from the values it held before: its row says the evidence could
+    not be worked out.
     """
 
     from ghostwriter.rolodex.workbook import scoping_option_selected
@@ -176,6 +215,10 @@ def compare_project(project: Any, definitions: Iterable[OptionDefinition]) -> Li
         if getattr(project, "is_ca_model", False)
         else []
     )
+    # The workbook sections whose values could not be worked out. Every
+    # option that reads one is left out: what the section holds is older
+    # than the uploads, and a score from it is not a score of this project.
+    failed_sections: set = set()
     for definition in derived_definitions:
         for function in (definition.derive, definition.late_derive):
             if function is None:
@@ -186,6 +229,7 @@ def compare_project(project: Any, definitions: Iterable[OptionDefinition]) -> Li
                 updates = function(area, artifacts, context)
             except Exception:  # pylint: disable=broad-except
                 # One option's data that cannot be read must not stop the comparison of the others.
+                failed_sections.add(definition.workbook_key)
                 continue
             if isinstance(updates, Mapping) and updates:
                 merged = dict(existing) if isinstance(existing, Mapping) else {}
@@ -213,11 +257,19 @@ def compare_project(project: Any, definitions: Iterable[OptionDefinition]) -> Li
             "computed": None,
             "typed": None,
             "typed_source": "",
+            "reference": "",
+            "partial": False,
             "difference": None,
             "rule_version": "",
             "explanation": "",
         }
         if not row["in_scope"]:
+            row["eligible"], row["excluded"] = row_eligibility(row)
+            rows.append(row)
+            continue
+        if definition.workbook_key in failed_sections:
+            row["explanation"] = "The option's uploads could not be worked into its values."
+            row["error"] = "derive"
             row["eligible"], row["excluded"] = row_eligibility(row)
             rows.append(row)
             continue
@@ -233,11 +285,15 @@ def compare_project(project: Any, definitions: Iterable[OptionDefinition]) -> Li
             row["computed"] = _number(result.aggregate)
             row["rule_version"] = str((result.extra or {}).get("rule_version") or "")
             row["explanation"] = _explanation(definition, result)
+            row["partial"] = row["computed"] is not None and is_floor(result.extra)
         entry = grades.get(definition.area)
         entry = entry.get(definition.option) if isinstance(entry, Mapping) else None
         if isinstance(entry, Mapping):
             row["typed"] = _number(entry.get("score"))
             row["typed_source"] = stored_score_source(entry, definition)
+            row["reference"] = provenance.score_reference(
+                entry, definition, bool(getattr(project, "is_ca_model", False))
+            )
         if row["computed"] is not None and row["typed"] is not None:
             row["difference"] = round(row["computed"] - row["typed"], 1)
         row["eligible"], row["excluded"] = row_eligibility(row)

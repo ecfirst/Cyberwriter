@@ -33,6 +33,7 @@ from ghostwriter.rolodex.scoring.rules import (
     NOT_IN_SCOPE,
     NOTES_KEY,
     default_rules,
+    default_rules_version,
     load_scoring_rules,
     score_from_rules,
     validate_rule,
@@ -723,10 +724,12 @@ class InputTests(TestCase):
             {"open_networks": 3, "open_not_guest": 1, "psk_networks": 4, "weak_psk": False, "hidden": 1,
              "rogue": 5, "rogue_confirmed": 1, "rogue_unconfirmed": 4, "psk_recovered": None, "undeclared": 0},
         )
-        # Blank counts as no captive guest networks; more than there are counts as all of them.
+        # Blank counts as no captive guest networks. More than there are open networks is two numbers
+        # that disagree: the open networks that are not guest networks are then not known, and it says so.
         self.assertEqual(rule_inputs.wireless_walkthru_inputs({"open_count": 2}, {}, CONTEXT)["open_not_guest"], 2)
         over = rule_inputs.wireless_walkthru_inputs({"open_count": 2, "open_captive_guest_count": 9}, {}, CONTEXT)
-        self.assertEqual(over["open_not_guest"], 0)
+        self.assertIsNone(over["open_not_guest"])
+        self.assertIn("More captive guest networks (9)", over[NOTES_KEY][0])
         # Not validated: every apparent rogue is unconfirmed, whatever count is left from before.
         express = rule_inputs.wireless_walkthru_inputs({"rogue_count": 2, "rogue_confirmed": 1}, {}, EXPRESS)
         self.assertEqual((express["rogue_confirmed"], express["rogue_unconfirmed"]), (NOT_IN_SCOPE, 2))
@@ -914,7 +917,7 @@ class SeedMigrationTests(TestCase):
 
     def test_before_the_seed_the_shipped_rules_are_used(self):
         stored = load_scoring_rules()
-        self.assertEqual(stored["versions"][("external", "web")], DEFAULT_RULES_VERSION)
+        self.assertEqual(stored["versions"][("external", "web")], default_rules_version("external", "web"))
         self.assertEqual(len(stored["rules"][("external", "web")]), 5)
 
     def test_rules_already_there_and_rules_removed_on_purpose_are_left_alone(self):
@@ -965,7 +968,8 @@ class RuleScoredOptionViewTests(TestCase):
         self.assertEqual((grade["score"], grade["score_source"], grade["score_mode"]), (2.0, "typed", "advisory"))
         self.assertEqual(grade["computed_score"], 6.0)
         self.assertIn("Default or guessed credentials: 1", grade["explanations"]["score"])
-        self.assertEqual(grade["rule_version"], DEFAULT_RULES_VERSION)
+        self.assertEqual(grade["rule_version"], default_rules_version("internal", "sql"))
+        self.assertTrue(grade["rule_version"].startswith(DEFAULT_RULES_VERSION + "."))
         self.assertEqual(grade["details"]["inputs"]["listeners"], 3)
         self.assertEqual(self.grade("internal", "sql")["score"], 2.0)
 
@@ -1116,8 +1120,10 @@ class CalibrationTests(TestCase):
     @staticmethod
     def row(project_id, computed, typed, source, option="internal.sql", in_scope=True):
         difference = None if computed is None or typed is None else round(computed - typed, 1)
+        # What kind of reference the stored score is: here, one that is what its source says.
+        reference = source if source in ("typed", "override") else ""
         return {"option": option, "project_id": project_id, "in_scope": in_scope, "computed": computed,
-                "typed": typed, "typed_source": source, "difference": difference}
+                "typed": typed, "typed_source": source, "reference": reference, "difference": difference}
 
     def test_the_command_prints_a_comparison_and_writes_nothing_to_a_project(self):
         before = {

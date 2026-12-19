@@ -8,7 +8,16 @@ workbook is replaced with it.
 
 ``COUNT_FIELDS`` names where the workbook holds counts: a path, and the
 keys under it. In a path ``[]`` stands for each entry of a list and ``*``
-for any key.
+for any key. It covers every count a scorer reads from the workbook,
+typed or worked out from an upload: a rebuild works the second kind out
+again where the option is in scope, but a file that holds one that is not
+a count is still a file with a mistake in it, and the value stays where no
+rebuild replaces it. ``tests/test_ca_part_c_round2.py`` reads the scorers'
+source and fails when one reads a count that is not listed here.
+
+``PART_OF`` names pairs of counts where one is part of the other, so a
+part larger than its whole is a mistake (more captive guest networks than
+open networks).
 """
 
 from __future__ import annotations
@@ -39,13 +48,16 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
         ("web",),
         frozenset({"combined_unique", "combined_unique_high", "combined_unique_med", "combined_unique_low"}),
     ),
-    (("external_nexpose",), frozenset({"validated_tested", "validated_exploitable"})),
+    (
+        ("external_nexpose",),
+        frozenset({"validated_tested", "validated_exploitable", "total", "total_high", "total_med", "total_low"}),
+    ),
     (
         ("internal_nexpose",),
         frozenset(
             {
                 "validated_tested", "validated_exploitable", "hosts_scanned", "access_full",
-                "access_limited", "access_failed",
+                "access_limited", "access_failed", "total", "total_high", "total_med", "total_low",
             }
         ),
     ),
@@ -84,6 +96,8 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
         frozenset(
             {
                 "open_count", "psk_count", "hidden_count", "rogue_count", "open_captive_guest_count",
+                # Worked out from the wireless uploads where they are in scope.
+                "rogue_confirmed", "undeclared_count", "psk_recovered_count",
             }
         ),
     ),
@@ -95,11 +109,14 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
         ("endpoint", "domains", "[]"),
         frozenset({"total_computers", "audited_computers", "systems_ood", "open_wifi"}),
     ),
+    (("endpoint", "endpoint_totals"), frozenset({"audited_computers", "systems_ood"})),
+    (("endpoint", "cloud"), frozenset({"missing", "protected", "unread"})),
     (("cloud_config", "platforms", "*"), frozenset({"pass", "fail", "manual", "not_assessed"})),
     (("cloud_config",), frozenset({"pass", "fail"})),
     (("iam_cloud_config",), frozenset({"pass", "fail"})),
     (("system_config",), frozenset({"manual", "not_assessed"})),
     (("db_benchmark", "instances", "[]"), frozenset({"pass", "fail", "manual", "not_assessed"})),
+    (("db_benchmark",), frozenset({"pass_total", "fail_total"})),
     (
         ("ad", "domains", "[]"),
         frozenset(
@@ -124,6 +141,13 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
 # Numbers that may carry a fraction: averages across the systems reviewed.
 MEASURE_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
     (("system_config",), frozenset({"average_pass", "average_fail"})),
+)
+
+# (where, the part, the whole, the part in words, the whole in words).
+PART_OF: Tuple[Tuple[Path, str, str, str, str], ...] = (
+    (("wireless",), "open_captive_guest_count", "open_count", "captive guest networks", "open networks"),
+    (("firewall",), "rules_no_reason", "rules_total", "rules with no stated reason", "rules reviewed"),
+    (("firewall",), "rules_any_any", "rules_total", "any-to-any rules", "rules reviewed"),
 )
 
 MAX_PROBLEMS = 12
@@ -173,6 +197,30 @@ def _unusable_anywhere(data: Any, shown: str, found: List[Tuple[str, str]]) -> N
         found.append((shown, "the number is too large"))
 
 
+def part_whole_problems(workbook: Any) -> List[Tuple[str, str]]:
+    """Return ``(where, what is wrong)`` for each count that is larger than the count it is part of.
+
+    Only where both are there and are counts: a blank on either side says
+    nothing, and a value that is not a count is reported as that.
+    """
+
+    found: List[Tuple[str, str]] = []
+    for path, part_key, whole_key, part_words, whole_words in PART_OF:
+        for where, holder in _targets(workbook, path):
+            if not isinstance(holder, Mapping):
+                continue
+            part = numbers.whole_number(holder.get(part_key))
+            whole = numbers.whole_number(holder.get(whole_key))
+            if part is not None and whole is not None and part > whole:
+                found.append(
+                    (
+                        f"{where}.{part_key}",
+                        f"{part_words} ({part}) cannot be more than {whole_words} ({whole})",
+                    )
+                )
+    return found
+
+
 def invalid_workbook_numbers(workbook: Any) -> List[Tuple[str, str]]:
     """Return ``(where, what is wrong)`` for each number in ``workbook`` that cannot be used.
 
@@ -200,12 +248,21 @@ def invalid_workbook_numbers(workbook: Any) -> List[Tuple[str, str]]:
                 continue
             for key in sorted(keys):
                 value = holder.get(key)
-                if value in (None, "") or isinstance(value, bool):
+                if value is None or (isinstance(value, str) and not value.strip()):
                     continue
                 place = f"{where}.{key}"
-                if numbers.finite_number(value, minimum=0, maximum=numbers.MAX_COUNT) is None and place not in seen:
+                if place in seen:
+                    continue
+                if isinstance(value, bool):
+                    seen.add(place)
+                    found.append((place, "a yes or no is not a number"))
+                elif numbers.finite_number(value, minimum=0, maximum=numbers.MAX_COUNT) is None:
                     seen.add(place)
                     found.append((place, "this is not a number from 0 up"))
+    for place, problem in part_whole_problems(workbook):
+        if place not in seen:
+            seen.add(place)
+            found.append((place, problem))
     rest: List[Tuple[str, str]] = []
     _unusable_anywhere(workbook, "", rest)
     for place, problem in rest:

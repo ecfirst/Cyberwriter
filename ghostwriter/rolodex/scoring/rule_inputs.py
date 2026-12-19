@@ -42,7 +42,7 @@ from ghostwriter.rolodex.scoring import (
     wireless_extra,
 )
 from ghostwriter.rolodex.scoring.context import option_flag
-from ghostwriter.rolodex.scoring.rules import NOT_IN_SCOPE, NOTES_KEY
+from ghostwriter.rolodex.scoring.rules import KIND_NUMBER, KIND_TEXT, KIND_YES_NO, NOT_IN_SCOPE, NOTES_KEY
 from ghostwriter.rolodex.scoring.types import OptionDefinition
 
 Inputs = Optional[Dict[str, Any]]
@@ -209,6 +209,33 @@ def external_nexpose_inputs(
 def external_web_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
+    """The unique findings by severity: from the scan's own summary where there is a scan, else as typed.
+
+    The counts on the card are filled in from an uploaded scan, and can be
+    typed where there is none. Where the project holds a scan, its summary
+    is what is read, as it was stored: the card's copy went through a
+    reader that shows a missing count as 0, and a 0 that stands for "not
+    there" must never count as "none found". A summary that is not there,
+    or that lacks a count, leaves that count unknown.
+    """
+
+    metrics = _mapping(artifacts).get("web_metrics")
+    if isinstance(metrics, Mapping):
+        summary = metrics.get("summary")
+        if not isinstance(summary, Mapping):
+            values: Dict[str, Any] = {"unique_high": None, "unique_medium": None, "unique_low": None}
+            _note(values, "The stored web scan results hold no summary of their findings. Upload the scan again.")
+            return values
+        values = dict(_severity_counts(summary))
+        missing = [SEVERITY_NAMES[name] for name, value in values.items() if value is None]
+        if missing:
+            _note(
+                values,
+                "The stored web scan summary holds no usable count of: "
+                + ", ".join(missing)
+                + ". Upload the scan again.",
+            )
+        return values
     area = _mapping(area)
     values = {
         "unique_high": count(area.get("combined_unique_high")),
@@ -822,8 +849,32 @@ def wireless_walkthru_inputs(
     hidden, rogue = count(area.get("hidden_count")), count(area.get("rogue_count"))
     if _all_missing(open_count, psk_count, hidden, rogue):
         return None
-    # A blank count of captive guest networks counts as none.
-    guest = count(area.get("open_captive_guest_count")) or 0
+    notes: List[str] = []
+    # A blank count of captive guest networks counts as none. One that is
+    # there and is not a count is not a blank: it is not known.
+    guest_raw = area.get("open_captive_guest_count")
+    guest: Optional[int] = count(guest_raw)
+    if guest is None:
+        if guest_raw is None or (isinstance(guest_raw, str) and not guest_raw.strip()):
+            guest = 0
+        else:
+            notes.append("The number of captive guest networks recorded is not a count, so it is not used.")
+    not_guest: Optional[int] = None
+    if open_count == 0:
+        # No open network, so none that is not a guest network.
+        not_guest = 0
+        if guest:
+            notes.append(f"{guest} captive guest network(s) are recorded and no open network is.")
+    elif open_count is not None and guest is not None:
+        if guest > open_count:
+            # The two do not describe the same survey. Taking the larger
+            # away from the smaller and calling it none would hide that.
+            notes.append(
+                f"More captive guest networks ({guest}) are recorded than open networks ({open_count}), "
+                "so how many open networks are not guest networks is not known."
+            )
+        else:
+            not_guest = open_count - guest
     weak = yes_no(area.get("weak_psks"))
     if weak is None and psk_count == 0:
         weak = False
@@ -843,19 +894,40 @@ def wireless_walkthru_inputs(
         recovered = count(area.get("psk_recovered_count"))
         if recovered is None and psk_count == 0:
             recovered = 0
-    known_confirmed = confirmed if isinstance(confirmed, int) else 0
-    return {
+    # The apparent rogues that are not confirmed. Where confirmation is
+    # not in scope, or its result is not recorded, none of them is.
+    unconfirmed: Optional[int] = rogue
+    if rogue is not None and isinstance(confirmed, int) and not isinstance(confirmed, bool):
+        if confirmed > rogue:
+            # A confirmed rogue stands (it is evidence of its own). What
+            # is left over cannot be worked out from numbers that disagree.
+            unconfirmed = None
+            notes.append(
+                f"More rogue access points are recorded as confirmed ({confirmed}) than were found ({rogue}), "
+                "so how many are not confirmed is not known."
+            )
+        else:
+            unconfirmed = rogue - confirmed
+    if isinstance(recovered, int) and psk_count is not None and recovered > psk_count:
+        notes.append(
+            f"More pre-shared keys are recorded as recovered ({recovered}) than pre-shared key networks "
+            f"were found ({psk_count})."
+        )
+    values: Dict[str, Any] = {
         "open_networks": open_count,
-        "open_not_guest": None if open_count is None else max(open_count - guest, 0),
+        "open_not_guest": not_guest,
         "psk_networks": psk_count,
         "weak_psk": weak,
         "hidden": hidden,
         "rogue": rogue,
         "rogue_confirmed": confirmed,
-        "rogue_unconfirmed": None if rogue is None else max(rogue - known_confirmed, 0),
+        "rogue_unconfirmed": unconfirmed,
         "psk_recovered": recovered,
         "undeclared": undeclared,
     }
+    for sentence in notes:
+        _note(values, sentence)
+    return values
 
 
 def wireless_segmentation_inputs(
@@ -1182,6 +1254,30 @@ INPUT_NAMES: Dict[Tuple[str, str], Dict[str, str]] = {
 for _platform in benchmarks.PLATFORMS:
     INPUT_NAMES[("cloud", _platform)] = dict(PASS_FAIL_NAMES)
 
+# What each name holds. A name means the same wherever it is used, so the
+# two short lists cover every option; every other name is a number. A rule
+# that sets one kind beside another could never be decided, and is refused
+# when it is saved (scoring/rules.py, ``kind_problems``).
+YES_NO_INPUTS = frozenset(
+    {
+        "is_comprehensive", "zone_transfer", "dmarc_missing", "spf_missing", "dmarc_none", "any_findings",
+        "is_sample", "validated_on_required", "read_write", "privileged_cracked", "any_cracked", "lockout_set",
+        "policy_meets_reference", "weak_psk",
+    }
+)
+TEXT_INPUTS = frozenset({"hosts_scanned_source", "scanned_text", "reach"})
+
+
+def input_kind(name: str) -> str:
+    if name in YES_NO_INPUTS:
+        return KIND_YES_NO
+    return KIND_TEXT if name in TEXT_INPUTS else KIND_NUMBER
+
+
+INPUT_KINDS: Dict[Tuple[str, str], Dict[str, str]] = {
+    key: {name: input_kind(name) for name in names} for key, names in INPUT_NAMES.items()
+}
+
 
 # ---------------------------------------------------------------------------
 # Cards: the typed values the rules need that nothing else collects
@@ -1312,7 +1408,12 @@ def _typed_keys(
 def _rule_scored(definition: OptionDefinition, inputs: Callable[..., Inputs], **changes: Any) -> OptionDefinition:
     key = (definition.area, definition.option)
     return replace(
-        definition, inputs=inputs, input_names=INPUT_NAMES[key], default_mode="advisory", **changes
+        definition,
+        inputs=inputs,
+        input_names=INPUT_NAMES[key],
+        input_kinds=INPUT_KINDS[key],
+        default_mode="advisory",
+        **changes,
     )
 
 
@@ -1324,6 +1425,7 @@ def _new(area: str, option: str, workbook_key: str, label: str, inputs: Callable
         label=label,
         inputs=inputs,
         input_names=INPUT_NAMES[(area, option)],
+        input_kinds=INPUT_KINDS[(area, option)],
         default_mode="advisory",
         **values,
     )
