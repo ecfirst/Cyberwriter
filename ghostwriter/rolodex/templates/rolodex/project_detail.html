@@ -4708,6 +4708,18 @@
           return weights;
         };
 
+        // A score box's text as the score that is posted for it: a number
+        // from 0 to 6, or null for an empty box.
+        const scoreFromBox = function(text) {
+          const value = parseFloat(text);
+          return Number.isNaN(value) ? null : Math.min(Math.max(value, 0), 6);
+        };
+        // The option's own stored score, or null. (getExistingScoreValue
+        // also looks under the option's earlier name.)
+        const getOwnScoreValue = function(categoryKey, optionKey) {
+          const entry = ((workbookState.external_internal_grades || {})[categoryKey] || {})[optionKey];
+          return entry && typeof entry.score === 'number' ? entry.score : null;
+        };
         const getScoresFromInputs = function() {
           const scoreInputs = document.querySelectorAll('.workbook-score-input');
           const scores = {};
@@ -4717,14 +4729,34 @@
             if (!category || !option) {
               return;
             }
-            const value = parseFloat(input.value);
-            const sanitized = Number.isNaN(value) ? null : Math.min(Math.max(value, 0), 6);
             if (!scores[category]) {
               scores[category] = {};
             }
-            scores[category][option] = sanitized;
+            scores[category][option] = scoreFromBox(input.value);
           });
           return scores;
+        };
+        // What each score box held when it was drawn from the stored
+        // scores (data-shown), read the same way as what is posted. Every
+        // score is posted on a save, changed or not: with this the server
+        // can tell a box that was changed from one that is only older than
+        // the stored score, and leaves the stored score alone for the
+        // second. A box with no data-shown is left out, and its score is
+        // taken as it always was.
+        const getScoresShown = function() {
+          const shown = {};
+          document.querySelectorAll('.workbook-score-input[data-shown]').forEach(function(input) {
+            const category = input.getAttribute('data-category');
+            const option = input.getAttribute('data-option');
+            if (!category || !option) {
+              return;
+            }
+            if (!shown[category]) {
+              shown[category] = {};
+            }
+            shown[category][option] = scoreFromBox(input.getAttribute('data-shown'));
+          });
+          return shown;
         };
 
         const updateTotalsAndGrades = function() {
@@ -8918,6 +8950,18 @@
           }
           return !entry.score_typed_by || !entry.score_typed_at || entry.score_typed_via === 'import';
         };
+        // The score a pending confirmation is sent for, or null when there
+        // is none to send. A confirmation is for the stored score the page
+        // showed. It is sent only while the box still holds that score and
+        // the score is not being handed back to the computed one: a score
+        // is confirmed as it stands or changed, never both.
+        const pendingConfirmation = function(confirmedValue, boxValue, isReset) {
+          const confirmed = parseFloat(confirmedValue);
+          if (isReset || Number.isNaN(confirmed) || parseFloat(boxValue) !== confirmed) {
+            return null;
+          }
+          return confirmed;
+        };
         const buildConfirmScoreNote = function(entry, input) {
           const line = document.createElement('div');
           line.className = 'workbook-score-confirm-note';
@@ -8931,13 +8975,60 @@
           const confirm = document.createElement('button');
           confirm.type = 'button';
           confirm.className = 'btn btn-link btn-sm p-0 align-baseline';
-          confirm.textContent = 'Confirm this score';
+          const status = document.createElement('div');
+          status.className = 'workbook-score-confirm-status';
+          const offer = function(message) {
+            input.removeAttribute('data-confirmed');
+            confirm.textContent = 'Confirm this score (' + entry.score + ')';
+            status.textContent = message || '';
+          };
+          const pending = function() {
+            // The score confirmed is the stored one this page showed, not
+            // whatever the box holds when the save is sent.
+            input.setAttribute('data-confirmed', String(entry.score));
+            confirm.textContent = 'Do not confirm';
+            status.textContent = 'Not recorded yet. ' + entry.score
+              + ' will be recorded as confirmed by you if the save is accepted.';
+          };
+          // Nothing is confirmed until the server takes the save. Until
+          // then the choice can be withdrawn, and it is withdrawn here when
+          // the score in the box stops being the one confirmed.
+          const stillTheScore = function() {
+            return pendingConfirmation(entry.score, input.value, input.hasAttribute('data-reset')) !== null;
+          };
           confirm.addEventListener('click', function() {
-            input.setAttribute('data-confirmed', '1');
-            confirm.disabled = true;
-            confirm.textContent = 'Recorded as confirmed by you when you save';
+            if (input.hasAttribute('data-confirmed')) {
+              offer('');
+            } else if (stillTheScore()) {
+              pending();
+            } else {
+              offer('The box no longer holds ' + entry.score + ', so there is nothing to confirm. '
+                + 'A changed score is saved as a change, not as a confirmation.');
+            }
           });
+          const withdrawIfChanged = function() {
+            if (input.hasAttribute('data-confirmed') && !stillTheScore()) {
+              offer('The score was changed, so it is no longer being confirmed.');
+            }
+          };
+          input.addEventListener('input', withdrawIfChanged);
+          input.addEventListener('workbook:score-set', withdrawIfChanged);
+          input.addEventListener('workbook:confirmation-refused', function() {
+            offer('Not confirmed: the server refused the confirmation and saved nothing. Reload the page to '
+              + 'see the score as it is stored now.');
+          });
+          offer('');
           line.appendChild(confirm);
+          line.appendChild(status);
+          return line;
+        };
+        // Who confirmed a score, once the server has recorded it.
+        const buildConfirmedScoreNote = function(entry) {
+          const line = document.createElement('div');
+          line.className = 'workbook-score-confirmed-note';
+          line.textContent = 'Confirmed'
+            + (entry.score_typed_by ? ' by ' + entry.score_typed_by : '')
+            + (entry.score_typed_at ? ' on ' + String(entry.score_typed_at).slice(0, 10) : '') + '.';
           return line;
         };
         const collectScoreConfirmations = function() {
@@ -8945,13 +9036,16 @@
           document.querySelectorAll('.workbook-score-input[data-confirmed]').forEach(function(input) {
             const category = input.getAttribute('data-category');
             const option = input.getAttribute('data-option');
-            if (!category || !option) {
+            const score = pendingConfirmation(
+              input.getAttribute('data-confirmed'), input.value, input.hasAttribute('data-reset')
+            );
+            if (!category || !option || score === null) {
               return;
             }
             if (!confirmed[category]) {
-              confirmed[category] = [];
+              confirmed[category] = {};
             }
-            confirmed[category].push(option);
+            confirmed[category][option] = score;
           });
           return confirmed;
         };
@@ -8970,6 +9064,7 @@
             use.textContent = 'Use computed';
             use.addEventListener('click', function() {
               input.value = computed;
+              input.dispatchEvent(new CustomEvent('workbook:score-set'));
               updateTotalsAndGrades();
               updateWorkbookCardProgress('scoring');
             });
@@ -8985,6 +9080,8 @@
           }
           if (scoreNeedsConfirming(entry)) {
             note.appendChild(buildConfirmScoreNote(entry, input));
+          } else if (entry.score_source === 'typed' && entry.score_typed_via === 'confirmed') {
+            note.appendChild(buildConfirmedScoreNote(entry));
           }
           if (entry.rule_version) {
             note.title = 'Scored by ' + entry.rule_version;
@@ -9045,6 +9142,7 @@
               input.value = computed === null ? '' : computed;
               input.removeAttribute('data-edited');
               input.setAttribute('data-reset', '1');
+              input.dispatchEvent(new CustomEvent('workbook:score-set'));
               reason.value = '';
               reason.style.display = 'none';
               updateTotalsAndGrades();
@@ -9070,6 +9168,7 @@
               input.value = computed === null ? '' : computed;
               input.removeAttribute('data-edited');
               input.setAttribute('data-reset', '1');
+              input.dispatchEvent(new CustomEvent('workbook:score-set'));
               reason.value = '';
               reason.style.display = 'none';
               updateTotalsAndGrades();
@@ -9077,6 +9176,8 @@
             note.appendChild(takeComputed);
             if (scoreNeedsConfirming(entry)) {
               note.appendChild(buildConfirmScoreNote(entry, input));
+            } else if (entry.score_typed_via === 'confirmed') {
+              note.appendChild(buildConfirmedScoreNote(entry));
             }
           } else {
             text.textContent = computed === null
@@ -9202,6 +9303,12 @@
               input.setAttribute('data-option', optionKey);
               const scoreValue = getExistingScoreValue(categoryKey, optionKey);
               input.value = typeof scoreValue === 'number' ? scoreValue : '';
+              // What the box shows of the option's own stored score, for
+              // getScoresShown. Not set where the value came from the
+              // option's earlier name: saving is what stores it under this one.
+              if (typeof scoreValue !== 'number' || getOwnScoreValue(categoryKey, optionKey) !== null) {
+                input.setAttribute('data-shown', input.value);
+              }
               input.addEventListener('input', function() {
                 updateTotalsAndGrades();
                 updateWorkbookCardProgress('scoring');
@@ -9637,6 +9744,7 @@
               return response.json().catch(function() { return {}; }).then(function(body) {
                 const refusal = new Error('Unable to update workbook data');
                 refusal.serverMessage = body && typeof body.error === 'string' ? body.error : '';
+                refusal.field = body && typeof body.field === 'string' ? body.field : '';
                 throw refusal;
               });
             }
@@ -9648,6 +9756,15 @@
             handleWorkbookUpdateResponse(data, renderOptions);
           }).catch(function(error) {
             console.error(error);
+            // A confirmation the server refused is withdrawn here, so no
+            // score is left looking as if it were about to be, or had been,
+            // confirmed. (Refused for another reason, a pending confirmation
+            // stays pending and says it is not recorded yet.)
+            if (error && typeof error.field === 'string' && error.field.indexOf('score_confirmations') === 0) {
+              document.querySelectorAll('.workbook-score-input[data-confirmed]').forEach(function(input) {
+                input.dispatchEvent(new CustomEvent('workbook:confirmation-refused'));
+              });
+            }
             alert(error && error.serverMessage ? error.serverMessage : 'Unable to save workbook data.');
           });
         };
@@ -9686,6 +9803,7 @@
               score_resets: collectScoreOverrideFlags('data-reset'),
               score_override_notes: collectScoreOverrideNotes(),
               score_confirmations: collectScoreConfirmations(),
+              scores_shown: getScoresShown(),
             };
             runWithButtonLoading(saveScoringButton, 'Saving...', function() {
               return submitWorkbookUpdate(payload, function() {

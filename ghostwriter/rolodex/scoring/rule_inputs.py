@@ -113,6 +113,18 @@ def _all_missing(*values: Any) -> bool:
     return all(value is None for value in values)
 
 
+def _blank(value: Any) -> bool:
+    """Whether nothing was recorded: no value, or empty text.
+
+    A count that goes without saying (none of something there is none of)
+    is filled in only for a blank. A value that is there and is not a
+    count is not a blank: what it was meant to say is not known, and it is
+    not read as none.
+    """
+
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _found(values: List[Optional[int]]) -> Tuple[Optional[int], int]:
     """Add up counts that together answer one question, and say how many are missing.
 
@@ -454,7 +466,7 @@ def internal_nexpose_inputs(
     if _flag(context, internal_scan.OPTION_ID, "validation"):
         validated = count(area.get("validated_exploitable"))
         on_required = None
-        if validated is None and any_findings is False:
+        if validated is None and any_findings is False and _blank(area.get("validated_exploitable")):
             # With nothing found there is nothing to confirm.
             validated = 0
         if validated == 0:
@@ -620,7 +632,8 @@ def internal_sql_inputs(
         return None
     if listeners == 0:
         for key in _SQL_LISTENER_COUNTS:
-            if values[key] is None:
+            # Only a blank goes without saying. A value that is not a count stays unknown.
+            if values[key] is None and _blank(area.get(key)):
                 values[key] = 0
     if not _is_ca_model(context):
         for key in _SQL_REVIEW_COUNTS:
@@ -855,20 +868,23 @@ def wireless_walkthru_inputs(
     guest_raw = area.get("open_captive_guest_count")
     guest: Optional[int] = count(guest_raw)
     if guest is None:
-        if guest_raw is None or (isinstance(guest_raw, str) and not guest_raw.strip()):
+        if _blank(guest_raw):
             guest = 0
         else:
-            notes.append("The number of captive guest networks recorded is not a count, so it is not used.")
+            notes.append(
+                "The number of captive guest networks recorded is not a count, so how many open networks "
+                "are not guest networks is not known."
+            )
+    # The open networks that are not guest networks: one count taken from
+    # the other, and only where both are known and agree. The same test as
+    # the one a typed or imported workbook is held to
+    # (workbook_numbers.part_whole_problems), and for every total, none
+    # included: guest networks recorded where no open network is are two
+    # numbers that do not describe the same survey, and "none" cannot be
+    # read out of them.
     not_guest: Optional[int] = None
-    if open_count == 0:
-        # No open network, so none that is not a guest network.
-        not_guest = 0
-        if guest:
-            notes.append(f"{guest} captive guest network(s) are recorded and no open network is.")
-    elif open_count is not None and guest is not None:
+    if open_count is not None and guest is not None:
         if guest > open_count:
-            # The two do not describe the same survey. Taking the larger
-            # away from the smaller and calling it none would hide that.
             notes.append(
                 f"More captive guest networks ({guest}) are recorded than open networks ({open_count}), "
                 "so how many open networks are not guest networks is not known."
@@ -885,15 +901,19 @@ def wireless_walkthru_inputs(
     undeclared: Any = NOT_IN_SCOPE
     if _flag(context, wireless_extra.OPTION_ID, "rogue_validation"):
         confirmed = count(area.get("rogue_confirmed"))
-        if confirmed is None and rogue == 0:
+        if confirmed is None and rogue == 0 and _blank(area.get("rogue_confirmed")):
             # With no apparent rogue there is none to confirm.
             confirmed = 0
+        elif confirmed is None and not _blank(area.get("rogue_confirmed")):
+            notes.append("The number of confirmed rogue access points recorded is not a count, so it is not used.")
         undeclared = count(area.get("undeclared_count"))
     recovered: Any = NOT_IN_SCOPE
     if _flag(context, wireless_extra.OPTION_ID, "psk_crack"):
         recovered = count(area.get("psk_recovered_count"))
-        if recovered is None and psk_count == 0:
+        if recovered is None and psk_count == 0 and _blank(area.get("psk_recovered_count")):
             recovered = 0
+        elif recovered is None and not _blank(area.get("psk_recovered_count")):
+            notes.append("The number of pre-shared keys recovered recorded is not a count, so it is not used.")
     # The apparent rogues that are not confirmed. Where confirmation is
     # not in scope, or its result is not recorded, none of them is.
     unconfirmed: Optional[int] = rogue

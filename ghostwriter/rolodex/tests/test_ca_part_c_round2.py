@@ -241,10 +241,17 @@ class WirelessContradictionTests(SimpleTestCase):
         for blank in (None, "", "  "):
             self.assertEqual(self.inputs(open_count=2, open_captive_guest_count=blank)["open_not_guest"], 2)
         self.assertNotIn(NOTES_KEY, self.inputs(open_count=2))
-        # No open network: none that is not a guest network, whatever else is recorded.
+        # No open network and no guest network: none, and a real none.
+        for none in (0, None, ""):
+            clean = self.inputs(open_count=0, open_captive_guest_count=none)
+            self.assertEqual((clean["open_not_guest"], scored("wireless.walkthru", clean).aggregate), (0, 1.0))
+        # Guest networks recorded where no open network is: the two disagree, as they do for any
+        # other total (review round 3; the full table is in test_ca_part_c_round3).
         none_open = self.inputs(open_count=0, open_captive_guest_count=3)
-        self.assertEqual(none_open["open_not_guest"], 0)
-        self.assertIn("no open network", none_open[NOTES_KEY][0])
+        self.assertIsNone(none_open["open_not_guest"])
+        self.assertIn("More captive guest networks (3) are recorded than open networks (0)",
+                      none_open[NOTES_KEY][0])
+        self.assertIsNone(scored("wireless.walkthru", none_open).aggregate)
 
     def test_a_guest_count_that_is_not_a_count_is_not_read_as_none(self):
         for bad in ("two", 1.5, "1.5", -1, True, False, float("inf"), [1], {"n": 1}):
@@ -1082,7 +1089,7 @@ class CalibrationProvenanceProjectTests(EditorBase):
         self.assertFalse(self.row()["eligible"])
 
         # Confirming it does, as the person who confirmed it, and says that is what happened.
-        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": {"rules": 4.0}}})
         grade = self.grade("firewall", "rules")
         self.assertEqual((grade["score"], grade["score_source"], grade["score_typed_via"]),
                          (4.0, "typed", "confirmed"))
@@ -1094,34 +1101,41 @@ class CalibrationProvenanceProjectTests(EditorBase):
         row = self.row()
         self.assertEqual((row["reference"], row["eligible"]), (provenance.REFERENCE_CONFIRMED, True))
         self.assertEqual(provenance.unattributed_scores(self.stored()), [])
-        # Confirming again changes nothing: it is already someone's.
+        # The same confirmation sent again changes nothing: it is already recorded.
         at = grade["score_typed_at"]
-        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": {"rules": 4.0}}})
         again = self.grade("firewall", "rules")
         self.assertEqual((again["score_typed_at"], len(again[OVERRIDE_HISTORY_KEY])), (at, 1))
 
-    def test_confirming_with_a_changed_score_is_typing_not_confirming(self):
+    def test_a_score_typed_in_place_of_one_that_needed_confirming_is_typed_not_confirmed(self):
         self.typed_values()
         self.set_entry(score=4.0, risk="Medium", score_source="typed")
-        self.post_json({"scores": {"firewall": {"rules": 2.0}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": 2.0}}})
         grade = self.grade("firewall", "rules")
         self.assertEqual((grade["score"], grade["score_typed_by"]), (2.0, self.editor.username))
         self.assertNotIn("score_typed_via", grade)
         self.assertEqual(self.row()["reference"], provenance.REFERENCE_TYPED)
 
     def test_a_confirmation_cannot_be_sent_for_what_is_not_there_to_confirm(self):
+        # Each of these was passed over in silence before review round 3. A confirmation is now
+        # recorded or the save is refused (test_ca_part_c_round3 has every case).
         self.typed_values()
         # No score: nothing to confirm.
-        self.post_json({"scores": {"firewall": {"rules": None}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": None}}, "score_confirmations": {"firewall": {"rules": 4.0}}},
+                       status=409)
         self.assertNotIn("score_typed_by", self.grade("firewall", "rules"))
         # A score typed by someone: it stays theirs.
         self.set_entry(score=4.0, risk="Medium", **TYPED_BY)
-        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": {"rules": 4.0}}},
+                       status=409)
         grade = self.grade("firewall", "rules")
         self.assertEqual((grade["score_typed_by"], grade.get("score_typed_via")), ("analyst", None))
-        # Not a list, an option of another area, an option out of scope: ignored.
-        for confirmations in ("rules", {"firewall": "rules"}, {"external": ["rules"]}, {"firewall": [None, 3]}, 7):
-            self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": confirmations})
+        # Not in the form that names the score, or for an option that has none to confirm.
+        for confirmations in ("rules", {"firewall": "rules"}, {"firewall": ["rules"]}, {"external": {"rules": 4.0}},
+                              {"firewall": [None, 3]}, 7):
+            with self.subTest(confirmations=confirmations):
+                self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": confirmations},
+                               status=400)
         self.assertEqual(self.grade("firewall", "rules")["score_typed_by"], "analyst")
 
     def test_an_imported_score_names_its_importer_and_waits_to_be_confirmed(self):
@@ -1139,7 +1153,7 @@ class CalibrationProvenanceProjectTests(EditorBase):
                          (provenance.REFERENCE_IMPORTED, False, calibration.EXCLUDED_IMPORTED))
         self.assertEqual([entry["reference"] for entry in provenance.unattributed_scores(self.stored())],
                          [provenance.REFERENCE_IMPORTED])
-        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": 4.0}}, "score_confirmations": {"firewall": {"rules": 4.0}}})
         self.assertEqual(self.grade("firewall", "rules")["score_typed_via"], "confirmed")
         self.assertTrue(self.row()["eligible"])
 
@@ -1171,7 +1185,7 @@ class CalibrationProvenanceProjectTests(EditorBase):
         grade = self.grade("firewall", "rules")
         self.assertEqual((grade["score"], grade["score_source"], grade["computed_score"]), (2.0, "typed", 4.0))
         self.assertFalse(self.row()["eligible"])
-        self.post_json({"scores": {"firewall": {"rules": 2.0}}, "score_confirmations": {"firewall": ["rules"]}})
+        self.post_json({"scores": {"firewall": {"rules": 2.0}}, "score_confirmations": {"firewall": {"rules": 2.0}}})
         grade = self.grade("firewall", "rules")
         self.assertEqual((grade["score"], grade["score_source"], grade["score_typed_via"],
                           grade["score_typed_by"]), (2.0, "typed", "confirmed", self.editor.username))

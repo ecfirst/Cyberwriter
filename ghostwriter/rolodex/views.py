@@ -6106,7 +6106,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             # A score override that cannot be accepted (no reason given, say)
             # refuses the whole save: nothing of it is kept.
             transaction.set_rollback(True)
-            return JsonResponse({"error": str(exc), "field": exc.field}, status=400)
+            return JsonResponse({"error": str(exc), "field": exc.field}, status=getattr(exc, "status", 400))
 
     def _post_locked(self, request, project):
         if request.FILES:
@@ -7544,6 +7544,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             score_resets=payload.get("score_resets"),
             score_override_notes=payload.get("score_override_notes"),
             score_confirmations=payload.get("score_confirmations"),
+            scores_shown=payload.get("scores_shown"),
             grades_edited=payload.get("grades_edited"),
             user=request.user,
         )

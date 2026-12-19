@@ -124,10 +124,12 @@ const confirmSandbox = {};
 vm.createContext(confirmSandbox);
 vm.runInContext(
   take('scoreNeedsConfirming', 'const buildConfirmScoreNote')
-  + '\nthis.scoreNeedsConfirming = scoreNeedsConfirming;',
+  + '\nthis.scoreNeedsConfirming = scoreNeedsConfirming;'
+  + '\nthis.pendingConfirmation = pendingConfirmation;',
   confirmSandbox
 );
 const needsConfirming = confirmSandbox.scoreNeedsConfirming;
+const pendingConfirmation = confirmSandbox.pendingConfirmation;
 
 test('the page offers to confirm the scores the server leaves out of calibration', function () {
   const typed = {score: 3, score_source: 'typed', score_typed_by: 'analyst', score_typed_at: '2026-12-01T10:00:00'};
@@ -141,4 +143,67 @@ test('the page offers to confirm the scores the server leaves out of calibration
   assert.strictEqual(needsConfirming({score: 3, score_source: 'computed'}), false);
   assert.strictEqual(needsConfirming({score: 3, score_source: 'override'}), false);
   assert.strictEqual(needsConfirming(null), false);
+});
+
+test('a confirmation is sent for the score the page showed, and only while the box still holds it', function () {
+  // Review round 3, CW-C08. The server checks it again against what is stored
+  // (ConfirmationHelperTests); this is what the page sends, and when it sends nothing.
+  assert.strictEqual(pendingConfirmation('4', '4', false), 4);
+  assert.strictEqual(pendingConfirmation('4', '4.0', false), 4);
+  assert.strictEqual(pendingConfirmation('2.5', '2.5', false), 2.5);
+  // The box was changed after the score was confirmed: a change is saved, nothing is confirmed.
+  assert.strictEqual(pendingConfirmation('4', '2', false), null);
+  assert.strictEqual(pendingConfirmation('4', '', false), null);
+  assert.strictEqual(pendingConfirmation('4', '4.1', false), null);
+  // Handed back to the computed score: nothing is confirmed, whatever the box holds.
+  assert.strictEqual(pendingConfirmation('4', '4', true), null);
+  // Nothing was confirmed.
+  assert.strictEqual(pendingConfirmation(null, '4', false), null);
+  assert.strictEqual(pendingConfirmation('', '', false), null);
+  assert.strictEqual(pendingConfirmation('x', 'x', false), null);
+});
+
+test('the page posts each confirmation with its score, and withdraws one the server refused', function () {
+  const collect = SOURCE.slice(
+    SOURCE.indexOf('const collectScoreConfirmations = function('),
+    SOURCE.indexOf('const buildAdvisoryScoreNote = function(')
+  );
+  assert.ok(collect.includes('confirmed[category][option] = score;'), 'the score goes with the option');
+  assert.ok(!collect.includes('.push(option)'), 'no confirmation by name alone');
+  const note = take('buildConfirmScoreNote', 'const buildConfirmedScoreNote');
+  assert.ok(note.includes("input.setAttribute('data-confirmed', String(entry.score))"),
+    'what is confirmed is the stored score the page showed');
+  assert.ok(note.includes("'workbook:confirmation-refused'"), 'a refusal withdraws the pending confirmation');
+  assert.ok(!/Recorded as confirmed/.test(SOURCE), 'nothing is called recorded before the server has it');
+  assert.ok(SOURCE.includes("error.field.indexOf('score_confirmations') === 0"),
+    'the save handler tells the note when the confirmation was refused');
+});
+
+/* ---- a page older than the stored scores does not type over them ---- */
+
+const boxSandbox = {};
+vm.createContext(boxSandbox);
+vm.runInContext(
+  take('scoreFromBox', '// The option\'s own stored score') + '\nthis.scoreFromBox = scoreFromBox;',
+  boxSandbox
+);
+const scoreFromBox = boxSandbox.scoreFromBox;
+
+test('what a box showed is read the same way as what it posts', function () {
+  // rolodex/tests/test_stale_score_page.py has what the server does with the two.
+  assert.strictEqual(scoreFromBox('4'), 4);
+  assert.strictEqual(scoreFromBox('3.5'), 3.5);
+  assert.strictEqual(scoreFromBox(''), null);
+  assert.strictEqual(scoreFromBox(null), null);
+  assert.strictEqual(scoreFromBox('x'), null);
+  assert.strictEqual(scoreFromBox('9'), 6);
+  assert.strictEqual(scoreFromBox('-1'), 0);
+  const posted = take('getScoresFromInputs', '// What each score box held');
+  const shown = take('getScoresShown', 'const updateTotalsAndGrades');
+  assert.ok(posted.includes('scoreFromBox(input.value)'), 'the posted score');
+  assert.ok(shown.includes("scoreFromBox(input.getAttribute('data-shown'))"), 'the shown score');
+  assert.ok(SOURCE.includes('scores_shown: getScoresShown(),'), 'it is sent with the scores');
+  // Set where the box is drawn from the option's own stored score, and not from its earlier name.
+  assert.ok(SOURCE.includes("input.setAttribute('data-shown', input.value);"));
+  assert.ok(SOURCE.includes("typeof scoreValue !== 'number' || getOwnScoreValue(categoryKey, optionKey) !== null"));
 });

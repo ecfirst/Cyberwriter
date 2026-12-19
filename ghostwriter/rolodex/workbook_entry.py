@@ -19,7 +19,9 @@ from ghostwriter.rolodex.option_cards import deep_merge, normalize_option_area_p
 from ghostwriter.rolodex.scoring import registry as option_registry
 from ghostwriter.rolodex.scoring.overrides import (
     OVERRIDE_HISTORY_KEY,
+    ConfirmationError,
     OverrideError,
+    StaleScoreError,
     clean_reason,
     extend_history,
     history_entry,
@@ -1120,6 +1122,8 @@ def _option_note(notes: Optional[Mapping[str, Any]], category: str, option_key: 
 
 
 _NO_NOTE = object()
+# No confirmation was posted for the option.
+_NO_CONFIRMATION = object()
 OPTION_SCORE_MIN = Decimal("1")
 OPTION_SCORE_MAX = Decimal("6")
 
@@ -1210,7 +1214,7 @@ def _apply_computed_option_score(
     note: Any = _NO_NOTE,
     category: str = "",
     raw: Any = None,
-    confirmed: bool = False,
+    confirmation: Any = _NO_CONFIRMATION,
 ) -> Optional[Decimal]:
     """Set the score of an option that is scored in code and return it.
 
@@ -1220,10 +1224,25 @@ def _apply_computed_option_score(
     and when are stamped here. ``reset`` hands the score back to the
     computed value. Otherwise the stored score stands, whatever the page
     posted. Each set, change and reset is added to the entry's history.
+
+    ``confirmation`` is the score an analyst says is theirs, for a typed
+    score that is kept here and that nobody is on record as having
+    decided. It is checked against the score stored now
+    (:func:`_check_confirmation`), never against ``posted``: what the page
+    posts for such an option is not what is stored. One that cannot stand
+    raises :class:`ConfirmationError` and nothing is changed.
     """
 
     entry = category_entry.get(option_key)
     entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
+    confirm = False
+    if confirmation is not _NO_CONFIRMATION:
+        # Before anything is changed. A reset, or an override to another
+        # score, changes the score being confirmed.
+        changing = reset or (overridden and posted != _as_decimal(entry.get("score")))
+        confirm = _check_confirmation(
+            entry, confirmation, user, category=category, option_key=option_key, changing=changing
+        )
     field = f"score_override_notes.{category}.{option_key}"
     label = f"the {option_key.replace('_', ' ')} score"
     was_override = entry.get("score_source") == "override"
@@ -1286,13 +1305,145 @@ def _apply_computed_option_score(
             )
     else:
         score = _as_decimal(entry.get("score"))
-    if confirmed and typed_before and entry.get("score_source") == "typed":
+    if confirm:
         # The typed score stands, and someone now says it is theirs.
         _confirm_typed_score(entry, score, user)
     entry["score"] = None if score is None else float(score)
     entry["risk"] = _score_to_risk(score, risk_score_map)
     category_entry[option_key] = entry
     return score
+
+
+def _exact_score(raw: Any) -> Optional[Decimal]:
+    """Return ``raw`` when it is exactly a score from 1 to 6, to one decimal place. ``None`` otherwise.
+
+    Nothing is brought into range and nothing is rounded: 6.04 is not 6,
+    7 is not 6, and a yes or no is not a number. A confirmation says which
+    score it is for, and a score that had to be bent into shape first is
+    not the one that was looked at.
+    """
+
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
+        return None
+    try:
+        value = Decimal(str(raw).strip())
+    except Exception:
+        return None
+    if not value.is_finite() or value < OPTION_SCORE_MIN or value > OPTION_SCORE_MAX:
+        return None
+    if value != value.quantize(_SCORE_PRECISION):
+        return None
+    return value.quantize(_SCORE_PRECISION)
+
+
+RELOAD_TO_CONFIRM = "Nothing was saved. Reload the page and confirm the score you see."
+
+
+def _check_confirmation(
+    entry: Mapping[str, Any],
+    confirmation: Any,
+    user: Any,
+    *,
+    category: str,
+    option_key: str,
+    changing: bool = False,
+) -> bool:
+    """Say whether the confirmation posted for an option's score is to be recorded now.
+
+    ``confirmation`` is the score the analyst confirmed, as the page
+    showed it. It is recorded only when all of this holds, checked under
+    the project's data lock against what is stored now:
+
+    * it is exactly a score from 1 to 6 (:func:`_exact_score`);
+    * it is the score stored for the option;
+    * the same save does not also change that score (``changing``);
+    * the stored score is still a typed score nobody is on record as
+      having decided (``scoring/provenance.py``), and someone is signed in.
+
+    Anything else raises :class:`ConfirmationError`, which refuses the
+    whole save: a score other than the one looked at is never marked as
+    confirmed, and a confirmation that was not recorded is never reported
+    as saved. The one exception is the same confirmation sent twice (the
+    score is already confirmed by this user at this value): there is
+    nothing more to record, so ``False`` is returned and nothing changes.
+    """
+
+    from ghostwriter.rolodex.scoring.provenance import TYPED_VIA_CONFIRMED, needs_confirming
+
+    field = f"score_confirmations.{category}.{option_key}"
+    label = f"the {option_key.replace('_', ' ')} score"
+    expected = _exact_score(confirmation)
+    if expected is None:
+        raise ConfirmationError(
+            f"The confirmation of {label} does not name a score from 1 to 6. {RELOAD_TO_CONFIRM}", field
+        )
+    stored = _exact_score(entry.get("score"))
+    if stored is None:
+        raise ConfirmationError(
+            f"No score from 1 to 6 is stored for {label} now, so there is none to confirm. {RELOAD_TO_CONFIRM}",
+            field,
+            stale=True,
+        )
+    if stored != expected:
+        raise ConfirmationError(
+            f"The confirmation of {label} was for {expected}, and the score stored now is {stored}. "
+            f"{RELOAD_TO_CONFIRM}",
+            field,
+            stale=True,
+        )
+    if changing:
+        raise ConfirmationError(
+            f"A save cannot both confirm {label} and change it. Nothing was saved. Confirm the score as it "
+            "stands, or type the score it should be.",
+            field,
+        )
+    by = user_label(user)
+    if not by:
+        raise ConfirmationError(f"Nobody is signed in to confirm {label}. Nothing was saved.", field)
+    if (
+        entry.get("score_source") == "typed"
+        and entry.get("score_typed_via") == TYPED_VIA_CONFIRMED
+        and entry.get("score_typed_by") == by
+    ):
+        # Sent twice: it is already confirmed by this user at this score.
+        return False
+    if not needs_confirming(entry):
+        raise ConfirmationError(
+            f"As it is stored now, {label} is not a typed score waiting to be confirmed. {RELOAD_TO_CONFIRM}",
+            field,
+            stale=True,
+        )
+    return True
+
+
+def _score_confirmations(payload: Any) -> Dict[Tuple[str, str], Any]:
+    """Return the confirmations posted with a save, as ``{(category, option): the score confirmed}``.
+
+    The page posts ``{category: {option: score}}``: each confirmation
+    names the score it is for. Anything else that claims to confirm
+    something (the bare list of option names an earlier page posted, say)
+    raises :class:`ConfirmationError`, since it does not say which score
+    was looked at. Nothing posted, and a category with nothing in it, is
+    no confirmation.
+    """
+
+    if payload is None or payload == {} or payload == []:
+        return {}
+    unreadable = (
+        "The score confirmations sent with this save do not say which score each is for. "
+        f"{RELOAD_TO_CONFIRM}"
+    )
+    if not isinstance(payload, Mapping):
+        raise ConfirmationError(unreadable, "score_confirmations")
+    found: Dict[Tuple[str, str], Any] = {}
+    for category, options in payload.items():
+        if options is None or options == {} or options == []:
+            continue
+        if not isinstance(options, Mapping):
+            raise ConfirmationError(unreadable, f"score_confirmations.{category}")
+        for option_key, score in options.items():
+            found[(str(category), str(option_key))] = score
+    return found
 
 
 def _confirm_typed_score(entry: MutableMapping[str, Any], score: Optional[Decimal], user: Any) -> bool:
@@ -1329,7 +1480,8 @@ def _apply_typed_option_score(
     *,
     risk_score_map: Mapping[str, Any],
     user: Any = None,
-    confirmed: bool = False,
+    confirmation: Any = _NO_CONFIRMATION,
+    category: str = "",
 ) -> Optional[Decimal]:
     """Set the score of an option whose computed score is advisory, and return it.
 
@@ -1343,16 +1495,21 @@ def _apply_typed_option_score(
     reason no longer describes the score. The change is added to the
     option's history, and the earlier entries stay.
 
-    ``confirmed`` is the analyst saying that the score as it stands is
-    theirs, for a score nobody is on record as having decided
-    (:func:`_confirm_typed_score`). It counts only when the score posted
-    is the one stored: a changed score is typed, not confirmed.
+    ``confirmation`` is the score an analyst says is theirs, for a score
+    nobody is on record as having decided (:func:`_confirm_typed_score`).
+    It is checked against the score stored now
+    (:func:`_check_confirmation`), and a save that confirms a score and
+    posts another for it is refused: a score is either confirmed as it
+    stands or typed, and which one was meant is not guessed. A
+    confirmation that cannot stand raises :class:`ConfirmationError`.
     """
 
     entry = category_entry.get(option_key)
     entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
     stored = _as_decimal(entry.get("score"))
-    if confirmed and posted == stored:
+    if confirmation is not _NO_CONFIRMATION and _check_confirmation(
+        entry, confirmation, user, category=category, option_key=option_key, changing=posted != stored
+    ):
         _confirm_typed_score(entry, stored, user)
     if posted != stored:
         now = timezone.now().isoformat(timespec="seconds")
@@ -1376,6 +1533,108 @@ def _apply_typed_option_score(
     entry["risk"] = _score_to_risk(stored, risk_score_map)
     category_entry[option_key] = entry
     return stored
+
+
+def _scores_shown(payload: Any) -> Dict[Tuple[str, str], Optional[Decimal]]:
+    """Return what the page showed for each score it posts, as ``{(category, option): score or None}``.
+
+    The page posts ``{category: {option: score}}`` beside ``scores``: the
+    score each box held when the page was drawn, ``None`` for an empty
+    box. It is read the way a posted score is read (``_as_decimal``), so
+    a box that was not touched compares equal to itself. Nothing posted is
+    an empty answer: such a save is taken as it always was. Anything that
+    cannot be read raises :class:`StaleScoreError`, since a guard that
+    quietly switched itself off would not be one.
+    """
+
+    if payload is None:
+        return {}
+    unreadable = "This save does not say what each score showed in a form that can be read. Nothing was saved."
+    if not isinstance(payload, Mapping):
+        raise StaleScoreError(unreadable, "scores_shown", malformed=True)
+    shown: Dict[Tuple[str, str], Optional[Decimal]] = {}
+    for category, options in payload.items():
+        if options is None:
+            continue
+        if not isinstance(options, Mapping):
+            raise StaleScoreError(unreadable, f"scores_shown.{category}", malformed=True)
+        for option_key, value in options.items():
+            field = f"scores_shown.{category}.{option_key}"
+            if value is None or (isinstance(value, str) and not value.strip()):
+                shown[(str(category), str(option_key))] = None
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+                raise StaleScoreError(unreadable, field, malformed=True)
+            score = _as_decimal(value.strip() if isinstance(value, str) else value)
+            if score is None:
+                raise StaleScoreError(unreadable, field, malformed=True)
+            shown[(str(category), str(option_key))] = score
+    return shown
+
+
+def _typed_score_to_take(
+    stored: Optional[Decimal],
+    posted: Optional[Decimal],
+    shown: Optional[Decimal],
+    *,
+    category: str,
+    option_key: str,
+) -> Optional[Decimal]:
+    """Return the score a typed option is to hold after this save, given what its box showed.
+
+    The page posts every score back, changed or not, so a posted score
+    that differs from the stored one is not by itself a change someone
+    made: the page may simply be older than the stored score.
+
+    * The box still holds what it showed: nobody changed it. The stored
+      score stands, whatever it is now.
+    * The box was changed and showed the score stored now: a change, taken.
+    * The box was changed to what is stored now: nothing to do.
+    * The box was changed and showed something else: the score was changed
+      by someone else after the page was drawn. :class:`StaleScoreError`,
+      and nothing of the save is kept.
+    """
+
+    if posted == shown or posted == stored:
+        return stored
+    if shown != stored:
+
+        def words(value: Optional[Decimal]) -> str:
+            return "no score" if value is None else str(value)
+
+        raise StaleScoreError(
+            f"The {option_key.replace('_', ' ')} score was changed after this page was opened: the page showed "
+            f"{words(shown)} and {words(stored)} is stored now. Nothing was saved. Reload the page and make "
+            "the change again.",
+            f"scores.{category}.{option_key}",
+        )
+    return posted
+
+
+def _confirmable_option(category: str, option_key: str, scoping_state: Any, tracked: set) -> None:
+    """Raise :class:`ConfirmationError` unless a score of this option can be confirmed on this project.
+
+    Only an option with a scorer, on a project scoped by the CA model,
+    keeps a record of who typed its score (``tracked``), and only an
+    option in the project's scope has a score at all.
+    """
+
+    from ghostwriter.rolodex.workbook import scoping_option_selected  # pylint: disable=import-outside-toplevel
+
+    field = f"score_confirmations.{category}.{option_key}"
+    label = f"the {option_key.replace('_', ' ')} score"
+    if (category, option_key) not in tracked:
+        raise ConfirmationError(
+            f"Who typed {label} is not recorded for this option, so there is nothing to confirm. "
+            "Nothing was saved.",
+            field,
+        )
+    if not scoping_option_selected(scoping_state, category, option_key):
+        raise ConfirmationError(
+            f"The option is outside the project's scope, so {label} cannot be confirmed. {RELOAD_TO_CONFIRM}",
+            field,
+            stale=True,
+        )
 
 
 def _strict_override_score(raw: Any, label: str, field: str) -> Optional[Decimal]:
@@ -1412,6 +1671,7 @@ def build_workbook_entry_payload(
     score_resets: Optional[Mapping[str, Any]] = None,
     score_override_notes: Optional[Mapping[str, Any]] = None,
     score_confirmations: Optional[Mapping[str, Any]] = None,
+    scores_shown: Optional[Mapping[str, Any]] = None,
     grades_edited: Any = None,
     user: Any = None,
 ) -> Dict[str, Any]:
@@ -1436,9 +1696,24 @@ def build_workbook_entry_payload(
     metric override posted in ``areas`` without its reason. Nothing is
     stored when that happens: the project is not touched by this function.
 
-    ``score_confirmations`` names, per area, the options whose typed score
-    the analyst confirmed as it stands (a score that was typed with no
-    record of who typed it, or that came in with an imported workbook).
+    ``score_confirmations`` holds, per area and option, the typed score an
+    analyst confirmed as it stands (a score that was typed with no record
+    of who typed it, or that came in with an imported workbook):
+    ``{area: {option: score}}``. Each names the score it is for, and is
+    recorded only when that is the score stored now and the same save does
+    not change it. One that cannot be recorded raises
+    :class:`~ghostwriter.rolodex.scoring.overrides.ConfirmationError` and
+    nothing is stored: a confirmation is never dropped without saying so.
+
+    ``scores_shown`` holds, per area and option, the score each box held
+    when the page was drawn. With it, a typed score (one that is not
+    computed) changes only where its box was changed, and a change made
+    on a page that showed a score other than the one stored now raises
+    :class:`~ghostwriter.rolodex.scoring.overrides.StaleScoreError`
+    (:func:`_typed_score_to_take`). A score posted without it is taken as
+    it always was: a posted score that differs from the stored one is a
+    change. A computed score needs none of this: it changes only where
+    the page names an override or a reset.
 
     A count typed as larger than the count it is part of (more captive
     guest networks than open networks) refuses the save the same way.
@@ -1653,6 +1928,13 @@ def build_workbook_entry_payload(
 
     score_updates: MutableMapping[str, MutableMapping[str, Any]] = {}
     category_scores: Dict[str, Optional[Decimal]] = {}
+    # What the save confirms, each with the score it is for. Each is taken
+    # with its option's posted score below; one whose option posts no score
+    # is taken alone after that. None is left unanswered: it is recorded,
+    # or the save is refused.
+    confirmations = _score_confirmations(score_confirmations)
+    # What each score's box showed when the page was drawn, where the page says.
+    shown_scores = _scores_shown(scores_shown)
     # The options whose computed score is their score. An advisory option's
     # score is typed, like that of an option with no scorer at all.
     computed_options: set = set()
@@ -1675,9 +1957,13 @@ def build_workbook_entry_payload(
             option_scores: Dict[str, Optional[Decimal]] = {}
             overridden_options = _option_names(score_overrides, category)
             reset_options = _option_names(score_resets, category)
-            confirmed_options = _option_names(score_confirmations, category)
             for option_key, value in option_payload.items():
                 score_value = _as_decimal(value)
+                confirmation = confirmations.pop((category, option_key), _NO_CONFIRMATION)
+                if confirmation is not _NO_CONFIRMATION:
+                    _confirmable_option(
+                        category, option_key, scoping_state, computed_options | advisory_options
+                    )
                 if (category, option_key) in computed_options:
                     # An option outside the project's scope has no score to
                     # set: whatever was posted for it is left out.
@@ -1693,11 +1979,22 @@ def build_workbook_entry_payload(
                         note=_option_note(score_override_notes, category, option_key),
                         category=category,
                         raw=value,
-                        confirmed=in_scope and option_key in confirmed_options,
+                        confirmation=confirmation,
                     )
                     if not in_scope:
                         option_scores.pop(option_key, None)
                     continue
+                # A typed score from here on. Where the page says what the
+                # box showed, only a change made there is a change.
+                if (category, option_key) in shown_scores:
+                    existing = category_entry.get(option_key)
+                    score_value = _typed_score_to_take(
+                        _as_decimal(existing.get("score")) if isinstance(existing, Mapping) else None,
+                        score_value,
+                        shown_scores[(category, option_key)],
+                        category=category,
+                        option_key=option_key,
+                    )
                 if (category, option_key) in advisory_options:
                     # Typed by the analyst, and recorded as that. An option
                     # outside the project's scope has no score to set.
@@ -1708,7 +2005,8 @@ def build_workbook_entry_payload(
                             score_value,
                             risk_score_map=risk_score_map,
                             user=user,
-                            confirmed=option_key in confirmed_options,
+                            confirmation=confirmation,
+                            category=category,
                         )
                     continue
                 option_scores[option_key] = score_value
@@ -1729,6 +2027,23 @@ def build_workbook_entry_payload(
             category_entry["total"] = None if total is None else float(total)
             category_entry["grade"] = summary["grade"]
         normalized_workbook["external_internal_grades"] = score_updates
+
+    if confirmations:
+        # Confirmed with no score posted for the option: the stored score
+        # is the only one there is, and nothing else about it changes.
+        stored_grades = normalized_workbook.get("external_internal_grades")
+        confirmed_grades = deepcopy(dict(stored_grades)) if isinstance(stored_grades, Mapping) else {}
+        for (category, option_key), confirmation in confirmations.items():
+            _confirmable_option(category, option_key, scoping_state, computed_options | advisory_options)
+            category_entry = confirmed_grades.get(category)
+            category_entry = category_entry if isinstance(category_entry, MutableMapping) else {}
+            entry = category_entry.get(option_key)
+            entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
+            if _check_confirmation(entry, confirmation, user, category=category, option_key=option_key):
+                _confirm_typed_score(entry, _as_decimal(entry.get("score")), user)
+                category_entry[option_key] = entry
+                confirmed_grades[category] = category_entry
+        normalized_workbook["external_internal_grades"] = confirmed_grades
 
     # Which report card grades the analyst set by hand is recorded beside
     # them (``report_card_manual``). A rebuild keeps those and follows the

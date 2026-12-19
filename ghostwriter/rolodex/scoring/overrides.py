@@ -34,9 +34,42 @@ OVERRIDE_HISTORY_MAX = 100
 class OverrideError(ValueError):
     """An override cannot be accepted as posted. ``field`` names the input at fault."""
 
+    #: The HTTP status the save is refused with.
+    status = 400
+
     def __init__(self, message: str, field: str = ""):
         super().__init__(message)
         self.field = field
+
+
+class StaleScoreError(OverrideError):
+    """A typed score was changed on a page that no longer showed the score stored. Nothing of the save is kept.
+
+    The page says what each score showed when it was opened. A change
+    made from there to a score that someone else has changed since is
+    refused as a conflict (409), so one person's score is not typed over
+    by another who never saw it. ``malformed`` is for a request that does
+    not say what the scores showed in a form that can be read (400).
+    """
+
+    def __init__(self, message: str, field: str = "", malformed: bool = False):
+        super().__init__(message, field)
+        self.status = 400 if malformed else 409
+
+
+class ConfirmationError(OverrideError):
+    """A confirmation of a score cannot be accepted as posted. Nothing of the save is kept.
+
+    ``stale`` says the confirmation was for a score, or a state of it,
+    that is no longer the one stored: the save is refused as a conflict
+    (409) and the page is to be loaded again. Otherwise the request itself
+    is at fault (400).
+    """
+
+    def __init__(self, message: str, field: str = "", stale: bool = False):
+        super().__init__(message, field)
+        self.stale = stale
+        self.status = 409 if stale else 400
 
 
 def clean_reason(value: Any, field: str, label: str) -> str:
