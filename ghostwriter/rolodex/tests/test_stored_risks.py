@@ -15,6 +15,12 @@ three things that keep such a row from reaching anyone:
   a grade, the list of grades set by hand or an older name that may be the
   only place an analyst's grade was kept.
 
+Round 5 of the Part C validation found two more ways in (CW-B08-R1 and
+CW-B08-R2), tested at the end: the prompt for a review fell back to the
+stored copy when the current risks could not be worked out, and a
+workbook with no report card at all was passed over by the list of older
+grade names and by the report.
+
 Synthetic projects only.
 """
 
@@ -26,17 +32,19 @@ from unittest import mock
 # Django Imports
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase
 from django.urls import reverse
 
 # Ghostwriter Libraries
-from ghostwriter.factories import ProjectFactory
+from ghostwriter.factories import MgrFactory, ProjectFactory
 from ghostwriter.modules.custom_serializers import ProjectSerializer
 from ghostwriter.rolodex import views as rolodex_views
 from ghostwriter.rolodex.management.commands import refresh_project_risks as command
 from ghostwriter.rolodex.models import Project, ProjectBusyError
 from ghostwriter.rolodex.report_card_grades import alias_differences, has_provenance, sync_grade_aliases
 from ghostwriter.rolodex.risk import stored_risk_differences
+from ghostwriter.rolodex.tests.test_scoring_registry import PASSWORD
+from ghostwriter.rolodex.tests.ca_helpers import store_unchecked
 from ghostwriter.rolodex.tests.test_ca_part_b_round2 import OLDER_PLACES, ReportCardProjectBase
 
 STORED_FIELDS = ("workbook_data", "risks", "data_artifacts", "cap", "data_responses", "scoping", "ca_scope")
@@ -416,3 +424,418 @@ class RefreshCommandTests(ReportCardProjectBase):
         output = run("--all", "--apply")
         self.assertIn("0 project(s) differed. 0 brought up to date.", output)
         self.assertEqual(stored(project), once)
+
+
+# ---------------------------------------------------------------------------
+# CW-B08-R1: a prompt for a review never falls back to the stored risks
+# ---------------------------------------------------------------------------
+
+STALE = {"firewall": "High", "wireless": "High", "overall_risk": "Medium"}
+# A template that puts the risk everywhere a template can.
+TEMPLATES = {
+    key: {"instruction": "Write about it. The risk is {risk}.", "footer": "Agree with this risk: {risk}."}
+    for key in ("firewall_rt", "wireless_rt", "osint_rt")
+}
+
+
+def failing_summary(*_args, **_kwargs):
+    # Says something no log should repeat.
+    raise RuntimeError("synthetic lookup failure SECRET-WORKBOOK-VALUE")
+
+
+class PromptRiskTests(TestCase):
+    def setUp(self):
+        self.project = tier_project(risks=STALE)
+        self.workbook = self.project.workbook_data
+
+    def prompt(self, key, project=None, workbook=None):
+        project = project or self.project
+        return rolodex_views._build_ai_review_prompt(
+            key, project, project.workbook_data if workbook is None else workbook, {}, prompt_texts=TEMPLATES
+        )
+
+    def test_a_current_rating_is_carried_and_a_stored_only_one_is_not(self):
+        firewall = self.prompt("firewall_rt")
+        self.assertNotIn("High", firewall)
+        self.assertNotIn('"risk"', firewall)
+        self.assertIn("The risk is unknown.", firewall)
+        self.assertIn("Agree with this risk: unknown.", firewall)
+        wireless = self.prompt("wireless_rt")
+        self.assertIn('"risk": "High"', wireless)
+        self.assertIn("The risk is High.", wireless)
+        self.assertIn("Agree with this risk: High.", wireless)
+
+    def test_when_the_risks_cannot_be_worked_out_there_is_no_prompt(self):
+        for key in ("firewall_rt", "wireless_rt", "osint_rt"):
+            with self.subTest(section=key):
+                # The logger is stood in for: other tests switch logging off for the whole run.
+                with mock.patch.object(Project, "build_risk_summary", side_effect=failing_summary):
+                    with mock.patch.object(rolodex_views, "logger") as logger:
+                        with self.assertRaises(rolodex_views.AiReviewRisksUnavailable) as caught:
+                            self.prompt(key)
+                self.assertNotIn("High", str(caught.exception))
+                self.assertEqual(logger.warning.call_count, 1)
+                call = logger.warning.call_args
+                self.assertFalse(call.kwargs.get("exc_info"))
+                logged = call.args[0] % call.args[1:]
+                self.assertIn(f"project {self.project.pk}", logged)
+                self.assertIn("RuntimeError", logged)
+                # Nothing of the workbook, and not the failure's own words, is logged.
+                self.assertNotIn("SECRET-WORKBOOK-VALUE", logged)
+                self.assertNotIn("external_internal_grades", logged)
+        self.assertEqual(Project.objects.get(pk=self.project.pk).risks, STALE)
+
+    def test_a_summary_that_is_not_one_is_a_failure_too(self):
+        for answer in (None, ["High"], "High", 7):
+            with self.subTest(answer=answer):
+                with mock.patch.object(Project, "build_risk_summary", return_value=answer):
+                    with self.assertRaises(rolodex_views.AiReviewRisksUnavailable):
+                        self.prompt("firewall_rt")
+
+    def test_an_empty_or_partial_summary_is_the_whole_answer(self):
+        with mock.patch.object(Project, "build_risk_summary", return_value={}):
+            for key in ("firewall_rt", "wireless_rt"):
+                prompt = self.prompt(key)
+                self.assertNotIn("High", prompt)
+                self.assertIn("The risk is unknown.", prompt)
+        with mock.patch.object(Project, "build_risk_summary", return_value={"wireless": "Low", "firewall": ""}):
+            self.assertIn("The risk is Low.", self.prompt("wireless_rt"))
+            firewall = self.prompt("firewall_rt")
+            self.assertNotIn("High", firewall)
+            self.assertIn("The risk is unknown.", firewall)
+
+    def test_the_stored_copy_is_never_read(self):
+        class Stored:  # pylint: disable=too-few-public-methods
+            def __get__(self, instance, owner):
+                raise AssertionError("the stored risks were read")
+
+        with mock.patch.object(Project, "risks", Stored()):
+            self.assertIn("The risk is unknown.", self.prompt("firewall_rt"))
+            with mock.patch.object(Project, "build_risk_summary", side_effect=failing_summary):
+                with self.assertRaises(rolodex_views.AiReviewRisksUnavailable):
+                    self.prompt("firewall_rt")
+
+    def test_the_builder_writes_nothing(self):
+        before = stored(self.project)
+        self.prompt("firewall_rt")
+        with mock.patch.object(Project, "build_risk_summary", side_effect=failing_summary):
+            with self.assertRaises(rolodex_views.AiReviewRisksUnavailable):
+                self.prompt("firewall_rt")
+        self.assertEqual(stored(self.project), before)
+
+
+class CaPromptRiskTests(ReportCardProjectBase):
+    """The same on a project scoped by profile, depth and size."""
+
+    def prompt(self, key, project):
+        return rolodex_views._build_ai_review_prompt(key, project, project.workbook_data, {}, prompt_texts=TEMPLATES)
+
+    def test_an_area_out_of_scope_and_a_cleared_one_with_stored_risks(self):
+        project = self.score(external={"osint": 1.0}, firewall={"os": 6.0})
+        project = self.rescope(q6=False, firewalls=0)
+        # Firewall has left the scope, and External's only score is cleared.
+        project = self.score(external={"osint": None})
+        self.assertEqual({key: project.current_risks().get(key) for key in ("firewall", "osint")},
+                         {"firewall": None, "osint": None})
+        Project.objects.filter(pk=project.pk).update(risks={"firewall": "High", "osint": "High"})
+        project = Project.objects.get(pk=project.pk)
+        for key in ("firewall_rt", "osint_rt"):
+            with self.subTest(section=key, derivation="works"):
+                prompt = self.prompt(key, project)
+                self.assertNotIn("High", prompt)
+                self.assertIn("The risk is unknown.", prompt)
+            with self.subTest(section=key, derivation="fails"):
+                with mock.patch.object(Project, "build_risk_summary", side_effect=failing_summary):
+                    with self.assertRaises(rolodex_views.AiReviewRisksUnavailable):
+                        self.prompt(key, project)
+
+
+class AiReviewViewTests(TestCase):
+    """The signed-in request that builds the prompts and sends them, with the AI provider stood in for."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = MgrFactory(password=PASSWORD)
+
+    def setUp(self):
+        self.client_auth = Client()
+        self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
+        project = ProjectFactory()
+        project.scoping = {"firewall": {"selected": True}, "wireless": {"selected": True}}
+        project.workbook_data = tier_workbook()
+        project.ai_review = {"firewall_rt": "What was written before."}
+        project.save()
+        Project.objects.filter(pk=project.pk).update(risks=STALE)
+        self.project = Project.objects.get(pk=project.pk)
+        self.url = reverse("rolodex:ajax_generate_project_ai_review", kwargs={"pk": self.project.pk})
+        patcher = mock.patch.object(
+            rolodex_views.AIReviewPromptTemplate, "get_prompt_texts", return_value=TEMPLATES
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def generate(self, **data):
+        with mock.patch.object(rolodex_views, "submit_prompt_to_assistant", return_value="Generated text.") as sent:
+            response = self.client_auth.post(self.url, data)
+        return response, [call.args[0] for call in sent.call_args_list]
+
+    def test_a_working_request_sends_the_current_risks_only(self):
+        response, prompts = self.generate()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(sorted(response.json()["data"]), ["firewall_rt", "wireless_rt"])
+        self.assertEqual(len(prompts), 2)
+        firewall = next(prompt for prompt in prompts if "Firewall" in prompt or "firewall" in prompt)
+        wireless = next(prompt for prompt in prompts if prompt is not firewall)
+        self.assertNotIn("High", firewall)
+        self.assertIn("The risk is unknown.", firewall)
+        self.assertIn("The risk is High.", wireless)
+        self.assertIn("Generated text.", Project.objects.get(pk=self.project.pk).ai_review["firewall_rt"])
+
+    def test_when_the_risks_cannot_be_worked_out_nothing_is_sent_or_saved(self):
+        before = stored(self.project)
+        review = copy.deepcopy(self.project.ai_review)
+        for data in ({"section": "firewall_rt"}, {"section": "wireless_rt"}, {}):
+            with self.subTest(data=data):
+                with mock.patch.object(Project, "build_risk_summary", side_effect=failing_summary):
+                    response, prompts = self.generate(**data)
+                self.assertEqual(prompts, [])
+                self.assertEqual(response.status_code, 502, response.content)
+                body = response.json()
+                self.assertEqual((body["result"], body["data"]), ("warning", {}))
+                self.assertNotIn("High", response.content.decode())
+                row = Project.objects.get(pk=self.project.pk)
+                self.assertEqual(row.ai_review, review)
+                self.assertEqual(stored(self.project), before)
+
+    def test_an_empty_summary_sends_no_stored_rating(self):
+        with mock.patch.object(Project, "build_risk_summary", return_value={}):
+            response, prompts = self.generate()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(len(prompts), 2)
+        for prompt in prompts:
+            self.assertNotIn("High", prompt)
+            self.assertIn("The risk is unknown.", prompt)
+
+
+# ---------------------------------------------------------------------------
+# CW-B08-R2: older grade names in a workbook that has no report card
+# ---------------------------------------------------------------------------
+
+
+def _area_alias(workbook, key, value):
+    workbook.setdefault("external_internal_grades", {}).setdefault("external", {})[f"{key}_grade"] = value
+
+
+def _root_alias(workbook, key, value):
+    workbook.setdefault("grades", {})[f"{key}_grade"] = value
+
+
+def _root_name(workbook, key, value):
+    workbook.setdefault("grades", {})[key] = value
+
+
+def _root_nested_alias(workbook, key, value):
+    workbook.setdefault("grades", {}).setdefault("grades", {})[f"{key}_grade"] = value
+
+
+def _root_nested_name(workbook, key, value):
+    workbook.setdefault("grades", {}).setdefault("grades", {})[key] = value
+
+
+# Where an older name can be when the workbook has no report card to hold one.
+PLACES_WITHOUT_A_CARD = {
+    "grades at the top, older name": (_root_alias, "grades.overall_grade"),
+    "grades at the top, own name": (_root_name, "grades.overall"),
+    "grades inside grades, older name": (_root_nested_alias, "grades.grades.overall_grade"),
+    "grades inside grades, own name": (_root_nested_name, "grades.grades.overall"),
+    "an area's entry, older name": (_area_alias, "external_internal_grades.external.overall_grade"),
+}
+ABSENT = object()
+# No report card: none at all, an empty value, and things that are not one.
+NO_CARD = {"absent": ABSENT, "null": None, "a list": ["High"], "text": "High", "a number": 4}
+
+
+def workbook_without_a_card(card, write, provenance, grade="High"):
+    workbook = {"external_internal_grades": {"external": {"total": None, "osint": {"score": None, "risk": None}}}}
+    if card is not ABSENT:
+        workbook["report_card"] = card
+    if provenance:
+        workbook["report_card_manual"] = []
+    write(workbook, "overall", grade)
+    # Things kept beside the grades that are not grades.
+    workbook.setdefault("grades", {})["external"] = {"detail": "kept"}
+    workbook["grades"]["notes"] = ["kept"]
+    return workbook
+
+
+class NoReportCardHelperTests(SimpleTestCase):
+    def cases(self, provenance):
+        for card_name, card in NO_CARD.items():
+            for place, (write, where) in PLACES_WITHOUT_A_CARD.items():
+                yield f"{card_name}; {place}", workbook_without_a_card(card, write, provenance), where
+
+    def test_the_reviews_cases(self):
+        legacy = {"grades": {"overall_grade": "High"}}
+        self.assertEqual(
+            alias_differences(legacy),
+            [{"where": "grades.overall_grade", "grade": "overall", "stored": "High", "report_card": None}],
+        )
+        self.assertFalse(sync_grade_aliases(legacy))
+        self.assertEqual(legacy, {"grades": {"overall_grade": "High"}})
+        partial = {"report_card_manual": [], "grades": {"overall_grade": "High"}}
+        self.assertEqual(len(alias_differences(partial)), 1)
+        self.assertTrue(sync_grade_aliases(partial))
+        self.assertEqual(partial, {"report_card_manual": [], "grades": {"overall_grade": None}})
+        self.assertEqual(alias_differences(partial), [])
+
+    def test_every_older_name_is_listed_whatever_stands_where_the_report_card_would(self):
+        for provenance in (False, True):
+            for name, workbook, where in self.cases(provenance):
+                with self.subTest(case=name, provenance=provenance):
+                    before = copy.deepcopy(workbook)
+                    found = alias_differences(workbook)
+                    self.assertEqual(
+                        [(row["where"], row["grade"], row["stored"], row["report_card"]) for row in found],
+                        [(where, "overall", "High", None)],
+                    )
+                    self.assertEqual(workbook, before)
+
+    def test_a_workbook_that_records_nothing_yet_is_never_changed(self):
+        for name, workbook, _where in self.cases(False):
+            with self.subTest(case=name):
+                before = copy.deepcopy(workbook)
+                self.assertFalse(sync_grade_aliases(workbook))
+                self.assertEqual(workbook, before)
+
+    def test_where_manual_grades_are_recorded_the_older_names_are_emptied_and_nothing_is_made_up(self):
+        for card_name, card in NO_CARD.items():
+            for place, (write, _where) in PLACES_WITHOUT_A_CARD.items():
+                with self.subTest(card=card_name, place=place):
+                    workbook = workbook_without_a_card(card, write, True)
+                    expected = workbook_without_a_card(card, write, True, grade=None)
+                    self.assertTrue(sync_grade_aliases(workbook))
+                    # The older name is emptied. No report card, grade, score or list entry is made.
+                    self.assertEqual(workbook, expected)
+                    self.assertEqual("report_card" in workbook, card is not ABSENT)
+                    self.assertEqual(workbook["report_card_manual"], [])
+                    self.assertEqual(alias_differences(workbook), [])
+                    self.assertFalse(sync_grade_aliases(workbook))
+
+    def test_an_empty_older_name_is_no_difference(self):
+        for provenance in (False, True):
+            for empty in (None, ""):
+                workbook = workbook_without_a_card(ABSENT, _root_alias, provenance, grade=empty)
+                self.assertEqual(alias_differences(workbook), [])
+                self.assertFalse(sync_grade_aliases(workbook))
+                card = {"report_card": {"overall": None, "overall_grade": empty}, "report_card_manual": []}
+                self.assertEqual(alias_differences(card), [])
+
+
+class NoReportCardProjectTests(TestCase):
+    """Project rows stored with no report card, as an older tool or a partial write could leave them."""
+
+    def handed_over(self, project, workbook):
+        """What a report is given of the workbook, for the things ``workbook`` holds (a report adds its own)."""
+
+        shown = ProjectSerializer(project).data
+        self.assertEqual("report_card" in shown["workbook_data"], "report_card" in workbook)
+        return shown["risks"], {key: shown["workbook_data"].get(key) for key in workbook}
+
+    def project(self, workbook):
+        project = store_unchecked(ProjectFactory(), workbook_data=workbook)
+        project = store_unchecked(project, risks=project.current_risks())
+        # The row holds the workbook as given: nothing put a report card into it on the way.
+        self.assertEqual(project.workbook_data, workbook)
+        self.assertFalse(project.is_ca_model)
+        return project
+
+    def test_a_legacy_grade_with_no_report_card_is_listed_as_kept_and_never_changed(self):
+        for card_name, card in NO_CARD.items():
+            for place, (write, where) in PLACES_WITHOUT_A_CARD.items():
+                with self.subTest(card=card_name, place=place):
+                    project = self.project(workbook_without_a_card(card, write, False))
+                    before = stored(project)
+                    for arguments in (("--project-id", str(project.pk)), ("--project-id", str(project.pk), "--apply")):
+                        output = run(*arguments)
+                        self.assertRegex(
+                            output,
+                            rf"(?m)^{project.pk}\s+older grade name, kept\s+{where}\s+High -> \(none\)$",
+                        )
+                        self.assertIn("1 older grade name(s) are in workbooks that do not yet record", output)
+                        self.assertNotIn("stored risk", output)
+                        self.assertEqual(stored(project), before)
+                    self.assertIn("0 brought up to date", output)
+                    # What the report is handed is what is stored, and it agrees with the risks.
+                    risks, shown = self.handed_over(Project.objects.get(pk=project.pk), before["workbook_data"])
+                    self.assertEqual(shown, before["workbook_data"])
+                    self.assertEqual(
+                        {key: value for key, value in risks.items() if not key.endswith("_rt")},
+                        project.current_risks(),
+                    )
+
+    def test_the_reviews_legacy_project_keeps_its_only_grade(self):
+        project = self.project({"grades": {"overall_grade": "High"}})
+        self.assertEqual(project.current_risks(), {"overall_risk": "High"})
+        self.assertEqual(
+            command.project_differences(project),
+            [{"kind": command.OLD_NAME_KEPT, "where": "grades.overall_grade", "stored": "High", "current": None,
+              "fixed": False}],
+        )
+        before = stored(project)
+        run("--all", "--apply")
+        self.assertEqual(stored(project), before)
+        context = ProjectSerializer(Project.objects.get(pk=project.pk)).data
+        self.assertEqual(context["workbook_data"]["grades"], {"overall_grade": "High"})
+        self.assertEqual(context["risks"]["overall_risk"], "High")
+
+    def test_where_manual_grades_are_recorded_the_report_and_the_risks_do_not_disagree(self):
+        for card_name, card in NO_CARD.items():
+            for place, (write, where) in PLACES_WITHOUT_A_CARD.items():
+                with self.subTest(card=card_name, place=place):
+                    workbook = workbook_without_a_card(card, write, True)
+                    project = self.project(workbook)
+                    # The report card is the only place a grade is read from, and there is none.
+                    self.assertNotIn("overall_risk", project.current_risks())
+                    before = stored(project)
+                    row = Project.objects.get(pk=project.pk)
+                    risks, shown = self.handed_over(row, workbook)
+                    self.assertNotIn("overall_risk", risks)
+                    self.assertEqual(shown, workbook_without_a_card(card, write, True, grade=None))
+                    # The report's copy is its own: the project and the row still hold what they held.
+                    self.assertEqual(row.workbook_data, workbook)
+                    self.assertEqual(stored(project), before)
+
+                    listed = run("--project-id", str(project.pk))
+                    self.assertRegex(
+                        listed, rf"(?m)^{project.pk}\s+older grade name\s+{where}\s+High -> \(none\)$"
+                    )
+                    self.assertIn("1 project(s) differ. Nothing was changed.", listed)
+                    self.assertEqual(stored(project), before)
+
+                    applied = run("--project-id", str(project.pk), "--apply")
+                    self.assertIn("1 project(s) differed. 1 brought up to date.", applied)
+                    after = stored(project)
+                    # Exactly the older name changed: no report card, grade or list entry was made.
+                    self.assertEqual(after["workbook_data"], workbook_without_a_card(card, write, True, grade=None))
+                    for name in ("risks", "data_artifacts", "cap", "data_responses", "scoping", "ca_scope"):
+                        self.assertEqual(after[name], before[name], name)
+                    again = run("--project-id", str(project.pk), "--apply")
+                    self.assertIn("0 project(s) differed. 0 brought up to date.", again)
+                    self.assertEqual(stored(project), after)
+
+    def test_the_reviews_partial_project(self):
+        project = self.project({"report_card_manual": [], "grades": {"overall_grade": "High"}})
+        self.assertEqual(project.current_risks(), {})
+        self.assertEqual(
+            command.project_differences(project),
+            [{"kind": command.OLD_NAME, "where": "grades.overall_grade", "stored": "High", "current": None,
+              "fixed": True}],
+        )
+        context = ProjectSerializer(project).data
+        self.assertEqual(context["workbook_data"]["grades"], {"overall_grade": None})
+        self.assertEqual(context["risks"], {})
+        run("--all", "--apply")
+        self.assertEqual(
+            stored(project)["workbook_data"], {"report_card_manual": [], "grades": {"overall_grade": None}}
+        )
+        self.assertEqual(command.project_differences(Project.objects.get(pk=project.pk)), [])

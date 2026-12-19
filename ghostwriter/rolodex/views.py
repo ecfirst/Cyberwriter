@@ -431,6 +431,10 @@ def _option_ai_review_payload(section_key: str, workbook: Any) -> Optional[Dict[
     }
 
 
+class AiReviewRisksUnavailable(Exception):
+    """The project's current risks could not be worked out, so a prompt for a review was not built."""
+
+
 def _build_ai_review_prompt(
     section_key: str,
     project: Project,
@@ -442,6 +446,10 @@ def _build_ai_review_prompt(
 
     ``prompt_texts`` is the ``AIReviewPromptTemplate.get_prompt_texts()`` mapping;
     pass it when building several prompts to avoid repeated lookups.
+
+    Raises :class:`AiReviewRisksUnavailable` when the project's current
+    risks cannot be worked out: a prompt never carries a risk from anywhere
+    else.
     """
 
     normalized_key = section_key[:-3] if section_key.endswith("_rt") else section_key
@@ -451,33 +459,33 @@ def _build_ai_review_prompt(
     else:
         prompt_text = AIReviewPromptTemplate.get_prompt_text(template_key)
 
-    project_risks = project.risks if isinstance(getattr(project, "risks", None), Mapping) else {}
-    workbook_risks: dict[str, str] = {}
-    derived = False
+    # The risk a prompt carries is worked out here, the way the project's
+    # stored risks are: its scope says which results are current and the
+    # report card gives the grades. The stored ``risks`` is never read, in
+    # any case: it is what an earlier save worked out, and could bring back
+    # a rating the project no longer has. When the risks cannot be worked
+    # out there is no prompt, and the caller reports the section as failed.
+    workbook_risks: Any = {}
     if isinstance(workbook, Mapping):
+        summarize = getattr(project, "build_risk_summary", None)
         try:
-            # Worked out the way the project's stored risks are: its scope
-            # says which results are current and the report card gives the
-            # grades, so the prompt cannot carry a rating the project
-            # itself no longer has.
-            summarize = getattr(project, "build_risk_summary", None)
             workbook_risks = summarize(workbook) if callable(summarize) else build_project_risk_summary(workbook)
-            derived = True
-        except Exception:
-            logger.warning("Failed to derive workbook risk summaries for AI review prompts", exc_info=True)
+        except Exception as exc:
+            # The kind of failure only: nothing from the workbook is logged.
+            logger.warning(
+                "The current risks of project %s could not be worked out for an AI review prompt (%s)",
+                getattr(project, "pk", None),
+                type(exc).__name__,
+            )
+            raise AiReviewRisksUnavailable(
+                "The project's current risks could not be worked out, so no prompt was built."
+            ) from exc
+        if not isinstance(workbook_risks, Mapping):
+            raise AiReviewRisksUnavailable(
+                "The project's current risks could not be worked out, so no prompt was built."
+            )
 
-    risk_lookup: dict[str, str] = {}
-    if isinstance(workbook_risks, Mapping):
-        risk_lookup.update({k: str(v) for k, v in workbook_risks.items() if v not in (None, "")})
-    if derived:
-        # The summary just worked out from the workbook is the whole
-        # answer, for every project. The stored copy is the same thing as
-        # of the last save (which an older version may have made), and
-        # laid over it could only bring back a rating the project no
-        # longer has.
-        project_risks = {}
-    if isinstance(project_risks, Mapping):
-        risk_lookup.update({k: str(v) for k, v in project_risks.items() if v not in (None, "")})
+    risk_lookup: dict[str, str] = {str(k): str(v) for k, v in workbook_risks.items() if v not in (None, "")}
 
     risk_value = risk_lookup.get(normalized_key)
 

@@ -192,6 +192,19 @@ def adopt_legacy_grades(workbook: MutableMapping[str, Any]) -> bool:
     return True
 
 
+def _same_grade(value: Any, current: Any) -> bool:
+    """Whether an older name's value says what the report card's entry says. Nothing and "" both say no grade."""
+
+    return value == current or (value in (None, "") and current in (None, ""))
+
+
+def _report_card_or_none(workbook: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return ``workbook``'s report card, or an empty one where it has none: it then holds no grade."""
+
+    report_card = workbook.get("report_card")
+    return report_card if isinstance(report_card, Mapping) else {}
+
+
 def _named_alias_holders(workbook: Mapping[str, Any]) -> Iterator[Tuple[str, Any, bool]]:
     """Yield what :func:`sync_grade_aliases` writes to, each with where it is in the workbook."""
 
@@ -215,21 +228,23 @@ def _named_alias_holders(workbook: Mapping[str, Any]) -> Iterator[Tuple[str, Any
 def alias_differences(workbook: Any) -> List[Dict[str, Any]]:
     """List each older name in ``workbook`` that holds something other than the report card's grade.
 
-    Exactly what :func:`sync_grade_aliases` would change, and nothing is
-    changed here. One entry for each: ``where`` (the name, with its place
-    in the workbook), ``grade`` (the report card entry it is an older name
-    for), ``stored`` (what the older name holds) and ``report_card`` (what
-    the entry holds). What a difference means depends on the workbook
-    (rules 1 to 3 above): once it records which grades were set by hand
-    the older name is simply out of date; until then the older name may be
-    the only place a grade was ever kept.
+    Nothing is changed here. One entry for each: ``where`` (the name, with
+    its place in the workbook), ``grade`` (the report card entry it is an
+    older name for), ``stored`` (what the older name holds) and
+    ``report_card`` (what the entry holds). What a difference means depends
+    on the workbook (rules 1 to 3 above): once it records which grades were
+    set by hand the older name is simply out of date, and the list is
+    exactly what :func:`sync_grade_aliases` would change; until then the
+    older name may be the only place a grade was ever kept.
+
+    A workbook with no report card (none, an empty value, or something
+    that is not one) holds no grade in it, so every older name that holds
+    one is listed against no grade.
     """
 
     if not isinstance(workbook, Mapping):
         return []
-    report_card = workbook.get("report_card")
-    if not isinstance(report_card, Mapping):
-        return []
+    report_card = _report_card_or_none(workbook)
     keys = grade_keys(workbook)
     found: List[Dict[str, Any]] = []
     for where, holder, holds_own_name in _named_alias_holders(workbook):
@@ -240,7 +255,7 @@ def alias_differences(workbook: Any) -> List[Dict[str, Any]]:
                 if name not in holder:
                     continue
                 value = holder[name]
-                if isinstance(value, (Mapping, list)) or value == current:
+                if isinstance(value, (Mapping, list)) or _same_grade(value, current):
                     continue
                 found.append({"where": f"{where}.{name}", "grade": key, "stored": value, "report_card": current})
     return found
@@ -253,11 +268,18 @@ def sync_grade_aliases(workbook: MutableMapping[str, Any]) -> bool:
     plain value: nothing is added, and a dictionary kept under an area's
     name is something else and is left alone. Returns ``True`` when
     anything changed.
+
+    A workbook with no report card holds no grade in it. Where it records
+    which grades were set by hand (rule 1) every older name is therefore
+    emptied, and no report card, grade or score is made up for it. Where
+    it records nothing yet, an older name may be the only place a grade
+    was ever kept, and nothing is changed.
     """
 
-    report_card = workbook.get("report_card")
-    if not isinstance(report_card, Mapping):
+    held = workbook.get("report_card")
+    if not isinstance(held, Mapping) and not has_provenance(workbook):
         return False
+    report_card = _report_card_or_none(workbook)
     changed = False
     keys = grade_keys(workbook)
 
@@ -270,7 +292,7 @@ def sync_grade_aliases(workbook: MutableMapping[str, Any]) -> bool:
                 if name not in holder:
                     continue
                 value = holder[name]
-                if isinstance(value, (Mapping, list)) or value == current:
+                if isinstance(value, (Mapping, list)) or _same_grade(value, current):
                     continue
                 updates[name] = current
         if not updates:
@@ -279,19 +301,20 @@ def sync_grade_aliases(workbook: MutableMapping[str, Any]) -> bool:
         result.update(updates)
         return result
 
-    new_card = dict(report_card)
-    synced = _synced(new_card, False)
-    if synced is not None:
-        new_card = synced
-        changed = True
-    nested = new_card.get(_GRADES_KEY)
-    if isinstance(nested, Mapping):
-        synced = _synced(nested, True)
+    if isinstance(held, Mapping):
+        new_card = dict(report_card)
+        synced = _synced(new_card, False)
         if synced is not None:
-            new_card[_GRADES_KEY] = synced
+            new_card = synced
             changed = True
-    if changed:
-        workbook["report_card"] = new_card
+        nested = new_card.get(_GRADES_KEY)
+        if isinstance(nested, Mapping):
+            synced = _synced(nested, True)
+            if synced is not None:
+                new_card[_GRADES_KEY] = synced
+                changed = True
+        if changed:
+            workbook["report_card"] = new_card
 
     root = workbook.get(_GRADES_KEY)
     if isinstance(root, Mapping):

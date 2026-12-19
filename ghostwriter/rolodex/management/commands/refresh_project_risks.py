@@ -32,6 +32,12 @@ def project_differences(project):
     hand is listed and never changed: it may be the only place an
     analyst's grade was kept, and the project's next save of grades or
     scores settles it by the usual rule.
+
+    A workbook with no report card holds no grade in it, so each older
+    name that holds one is listed against no grade: kept where the
+    workbook records nothing yet, and emptied by ``--apply`` where it
+    records which grades were set by hand (the report card is then the
+    only place a grade is read from, and it has none).
     """
 
     rows = []
@@ -91,7 +97,8 @@ class Command(BaseCommand):
         "project's pages work the risks out afresh, so they are not affected; anything that reads the stored "
         "field directly is. Reads only unless --apply is given. With --apply the stored risks are replaced by "
         "the current ones, and an older grade name is set to the report card's grade where the workbook "
-        "records which grades were set by hand. No score, grade, list of grades set by hand or history is "
+        "records which grades were set by hand (emptied where the report card has no such grade, or there "
+        "is no report card). No score, grade, list of grades set by hand or history is "
         "changed, and an older grade name in a workbook that records nothing yet is listed for review and "
         "left as it is."
     )
