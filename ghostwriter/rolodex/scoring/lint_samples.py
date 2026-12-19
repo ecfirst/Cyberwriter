@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RISK = "Medium"
 SAMPLE_SCORE = 3.0
+SAMPLE_BUCKETS = ("required", "risk_flagged", "random")
 
 # The scope the sample is derived for: a Comprehensive Hybrid assessment, so
 # nothing a deeper scope adds is missing from the sample.
@@ -166,6 +167,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         "ad_not_seen": 1,
         "sql_login_allowed": 4,
         "sql_elevated": 1,
+        "unsupported_versions": ["MySQL 5.5", "MSSQL 2012"],
     },
     "snmp": {"write_tested": True, "write_result": "Confirmed"},
     "password": {"admin_cracked_count": 1, "lanman_count": 0, "hashes_tested": 245},
@@ -177,6 +179,18 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         "rogue_confirmed": 1,
         "rogue_probable": 1,
         "rogue_not_found": 4,
+        "rogue_confirmed_rows": [
+            {
+                "ssid": "linksys",
+                "bssid": "AA:BB:CC:00:11:22",
+                "address": "10.1.4.77",
+                "host_name": "AP-UNKNOWN",
+                "scope": "10.1.4.0/24",
+            }
+        ],
+        "rogue_probable_rows": [
+            {"ssid": "NETGEAR-5G", "bssid": "AA:BB:CC:00:33:44", "address": "", "host_name": "", "scope": ""}
+        ],
         "undeclared_count": 1,
         "undeclared_networks": [{"name": "Clinic-Guest-2", "facility": "Main Campus"}],
         "client_networks": True,
@@ -193,12 +207,18 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         "psk_networks": [
             {
                 "ssid": "Corp-Staff",
-                "psk_captured": "Yes",
-                "psk_method": "Handshake",
+                "crypt": "WPA2-PSK",
+                "psk_captured": "handshake",
+                "psk_method": "listen",
                 "psk_cracked": "Resisted",
                 "psk_tier": "2",
+                "psk_tier_label": "a published list of common wireless keys",
                 "psk_seconds": 3600,
                 "psk_candidates_tried": 1200000000,
+                "psk_tiers_run": "1,2,3",
+                "psk_tiers_skipped": "4",
+                "psk_disconnected": False,
+                "psk_disconnect_excluded": False,
             }
         ],
     },
@@ -208,6 +228,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "platform": "m365",
                 "cis_level": "1",
                 "cis_level_label": "Level 1",
+                "benchmark": "CIS Microsoft 365 Foundations Benchmark v7.0.0",
                 "pass": 84,
                 "fail": 22,
                 "manual": 9,
@@ -219,6 +240,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "platform": "azure",
                 "cis_level": "1+2",
                 "cis_level_label": "Levels 1 and 2",
+                "benchmark": "CIS Microsoft Azure Foundations Benchmark v6.0.0",
                 "pass": 120,
                 "fail": 41,
                 "manual": 15,
@@ -258,6 +280,18 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         "privileged_synced_accounts": 2,
         "high_priv_apps": 3,
         "not_mfa_capable": 18,
+        "checks": [
+            {
+                "id": "EB-03",
+                "key": "mfa_admins",
+                "check": "MFA is enforced for administrative roles",
+                "status": "Not-Compliant",
+                "cis_ref": "-",
+            }
+        ],
+        "check_status": {"mfa_admins": "Not-Compliant"},
+        "hygiene": [{"metric": "Inactive accounts", "count": 4, "risk": "Low"}],
+        "password_policy": [{"setting": "Password expiry", "best_practice": "Never", "current": "90 days"}],
     },
     "shares": {
         "report_rows": [
@@ -268,8 +302,27 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "path": "Payroll\\S***_W2_2024.pdf",
                 "category": "Personal information",
                 "what_matched": "Social Security number",
+                "matched_on": "File content",
+                "modified": "2024-02-11",
                 "count": 1,
-            }
+                "references": ["FS-0001"],
+                "more": False,
+                "text": "",
+            },
+            {
+                "reference": "",
+                "references": [],
+                "host": "fs01",
+                "share": "Finance",
+                "path": "",
+                "category": "",
+                "what_matched": "",
+                "matched_on": "",
+                "modified": "",
+                "count": 3,
+                "more": True,
+                "text": "and 3 more in this share",
+            },
         ],
     },
     "virt_backup": {
@@ -287,6 +340,10 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
             "backup_storage": 1,
             "storage": 1,
             "out_of_band": 0,
+            "rows": [
+                {"system": "vcenter01", "roles": "Virtualization management", "exposed": "Yes", "kev_count": 1},
+                {"system": "veeam01", "roles": "Backup server", "exposed": "No", "kev_count": 0},
+            ],
             "backup_domain_joined": 1,
             "virt_mgmt_domain_joined": 1,
             "kev_assets": 1,
@@ -372,6 +429,25 @@ def _derived_area(definition: Any) -> Dict[str, Any]:
     return area
 
 
+def _tag_sample_buckets(project_sample: MutableMapping[str, Any]) -> None:
+    """Give each internal host row a sample bucket, as an Express with a selection file has."""
+
+    workbook = project_sample.get("workbook_data")
+    artifacts = project_sample.get("data_artifacts")
+    areas = [
+        workbook.get("internal_nexpose") if isinstance(workbook, Mapping) else None,
+        artifacts.get("internal_nexpose_metrics") if isinstance(artifacts, Mapping) else None,
+    ]
+    for area in areas:
+        if not isinstance(area, Mapping):
+            continue
+        for key in ("top_hosts", "host_counts"):
+            rows = area.get(key)
+            for position, row in enumerate(rows if isinstance(rows, list) else []):
+                if isinstance(row, dict):
+                    row.setdefault("bucket", SAMPLE_BUCKETS[position % len(SAMPLE_BUCKETS)])
+
+
 def apply_option_lint_samples(project_sample: MutableMapping[str, Any]) -> None:
     """Add the option definitions' keys to the linter's sample ``project``."""
 
@@ -438,6 +514,8 @@ def apply_option_lint_samples(project_sample: MutableMapping[str, Any]) -> None:
     for workbook_key, values in SAMPLE_VALUES.items():
         existing = workbook.get(workbook_key)
         workbook[workbook_key] = deep_merge(existing if isinstance(existing, Mapping) else {}, values)
+
+    _tag_sample_buckets(project_sample)
 
     ad_responses = responses.setdefault("ad", {})
     if isinstance(ad_responses, dict):

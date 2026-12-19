@@ -29,12 +29,29 @@ PLATFORM_LABELS: Dict[str, str] = {
     "gcp": "GCP",
 }
 
+# The platform spelled out, as the report's appendix names each benchmark workbook.
+PLATFORM_EXPORT_LABELS: Dict[str, str] = {
+    "m365": "Microsoft 365",
+    "azure": "Microsoft Azure",
+    "aws": "Amazon Web Services",
+    "oci": "Oracle Cloud Infrastructure",
+    "gcp": "Google Cloud Platform",
+}
+
+
+def benchmark_export_name(subject: str) -> str:
+    """Return the supplemental workbook name of a benchmark, as the report's appendix has it."""
+
+    return f"Detailed {subject} Benchmark Assessment"
+
+
 CIS_LEVELS: Tuple[str, ...] = ("1", "1+2")
 # The wording of model spec 5.8.
 CIS_LEVEL_LABELS: Dict[str, str] = {"1": "Level 1", "1+2": "Levels 1 and 2"}
 CIS_LEVEL_CHOICES = [[level, CIS_LEVEL_LABELS[level]] for level in CIS_LEVELS]
 
 COUNT_KEYS: Tuple[str, ...] = ("pass", "fail", "manual", "not_assessed")
+BENCHMARK_NAME_MAX = 200
 # The pass and fail counts the system configuration area already holds.
 SYSTEM_PASS_KEY = "average_pass"
 SYSTEM_FAIL_KEY = "average_fail"
@@ -53,6 +70,13 @@ def typed_average(value: Any) -> Optional[float]:
     """Return a typed average, which may carry a fraction, or ``None``."""
 
     return finite_number(value, minimum=0, maximum=MAX_COUNT)
+
+
+def benchmark_name(value: Any) -> Optional[str]:
+    """Return the typed name and version of a benchmark on one line, or ``None`` when there is none."""
+
+    text = " ".join(str(value).split()) if isinstance(value, str) else ""
+    return text[:BENCHMARK_NAME_MAX] or None
 
 
 def checked_total(passed: Any, failed: Any) -> Optional[int]:
@@ -118,6 +142,7 @@ def _platform_entry(existing: Any, prefill: Any) -> Dict[str, Any]:
     entry["cis_level"] = level
     for key in COUNT_KEYS:
         entry[key] = typed_count(entry.get(key))
+    entry["benchmark"] = benchmark_name(entry.get("benchmark"))
     entry.setdefault("failed_cis_refs", None)
     entry["cis_level_label"] = CIS_LEVEL_LABELS.get(level or "")
     entry["checked"] = checked_total(entry["pass"], entry["fail"])
@@ -157,6 +182,7 @@ def derive_cloud_benchmarks(
                     "platform": platform,
                     "cis_level": entry["cis_level"],
                     "cis_level_label": entry["cis_level_label"],
+                    "benchmark": entry["benchmark"],
                     "pass": entry["pass"],
                     "fail": entry["fail"],
                     "manual": entry["manual"],
@@ -248,6 +274,12 @@ def _cloud_card(platform: str) -> Dict[str, Any]:
                         "type": "select",
                         "choices": CIS_LEVEL_CHOICES,
                         "help": "Filled from the scope until one is chosen.",
+                    },
+                    {
+                        "path": f"{prefix}.benchmark",
+                        "label": "Benchmark name and version",
+                        "type": "text",
+                        "help": 'As the report names it: "CIS Microsoft 365 Foundations Benchmark v7.0.0".',
                     },
                     {"path": f"{prefix}.pass", "label": "Settings that passed", "type": "number"},
                     {"path": f"{prefix}.fail", "label": "Settings that failed", "type": "number"},
@@ -343,6 +375,7 @@ def _cloud_definition(platform: str) -> OptionDefinition:
         option=platform,
         workbook_key=CLOUD_WORKBOOK_KEY,
         label=f"{PLATFORM_LABELS[platform]} benchmark",
+        export_name=benchmark_export_name(PLATFORM_EXPORT_LABELS[platform]),
         card=_cloud_card(platform),
         derive=derive_cloud_benchmarks,
     )
@@ -355,6 +388,7 @@ SYSTEM_CONFIGURATION = OptionDefinition(
     option="system_configuration",
     workbook_key=SYSTEM_WORKBOOK_KEY,
     label="System configuration benchmark",
+    export_name=benchmark_export_name("System Configuration"),
     card=SYSTEM_CONFIGURATION_CARD,
     derive=derive_system_configuration,
 )
@@ -364,6 +398,7 @@ DB_BENCHMARK = OptionDefinition(
     option="db_benchmark",
     workbook_key=DB_WORKBOOK_KEY,
     label="Database benchmark",
+    export_name=benchmark_export_name("Database"),
     card=DB_BENCHMARK_CARD,
     derive=derive_db_benchmark,
 )

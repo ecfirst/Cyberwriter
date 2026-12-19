@@ -21,8 +21,10 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ghostwriter.rolodex.numbers import whole_number
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import finalize, is_true, norm
+from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, OptionScore, UploadSpec
 
 ARTIFACT_KEY = "entra_identity"
@@ -693,24 +695,85 @@ _COUNT_KEYS: Tuple[str, ...] = (
 _RETIRED_UNKNOWN_COUNT = "baseline_unknown"
 
 
+OPTION_ID = "iam.entra_identity"
+HYBRID_NO_BASELINE_WARNING = (
+    "A domain is synchronized to Entra ID (the Entra Connect file has rows) and the Entra identity baseline "
+    "has not been uploaded: the hybrid identity checks are not assessed."
+)
+HYGIENE_FLAG = "account_hygiene"
+HYGIENE_TYPED_KEY = "hygiene_typed"
+POLICY_TYPED_KEY = "password_policy_typed"
+HYGIENE_RISKS: Tuple[str, ...] = ("High", "Medium", "Low")
+_TABLE_ROWS_MAX = 50
+_TABLE_TEXT_MAX = 200
+
+
+def _table_text(value: Any) -> str:
+    return " ".join(str(value).split())[:_TABLE_TEXT_MAX] if value not in (None, "") else ""
+
+
+def _typed_tables(area: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the account hygiene and password policy tables the report prints for a tenant.
+
+    Both are typed on the card, and both are handed to the report only for a
+    project with no Active Directory audit in scope: with one, the same
+    figures are reported from the domain and are not printed twice. What was
+    typed stays stored either way.
+    """
+
+    tables: Dict[str, Any] = {"hygiene": [], "password_policy": []}
+    if not option_flag(context, OPTION_ID, HYGIENE_FLAG):
+        return tables
+    rows = area.get(HYGIENE_TYPED_KEY) if isinstance(area, Mapping) else None
+    for row in (rows if isinstance(rows, list) else [])[:_TABLE_ROWS_MAX]:
+        if not isinstance(row, Mapping) or not _table_text(row.get("metric")):
+            continue
+        risk = _table_text(row.get("risk"))
+        tables["hygiene"].append(
+            {
+                "metric": _table_text(row.get("metric")),
+                "count": whole_number(row.get("count")),
+                "risk": risk if risk in HYGIENE_RISKS else None,
+            }
+        )
+    rows = area.get(POLICY_TYPED_KEY) if isinstance(area, Mapping) else None
+    for row in (rows if isinstance(rows, list) else [])[:_TABLE_ROWS_MAX]:
+        if not isinstance(row, Mapping) or not _table_text(row.get("setting")):
+            continue
+        tables["password_policy"].append(
+            {
+                "setting": _table_text(row.get("setting")),
+                "best_practice": _table_text(row.get("best_practice")),
+                "current": _table_text(row.get("current")),
+            }
+        )
+    return tables
+
+
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
     """Return the counts, the table of checks and the warnings the card and the report read."""
 
     result = evaluate_baseline(artifacts)
     if result is None:
         values: Dict[str, Any] = {key: None for key in _COUNT_KEYS}
+        values.update(_typed_tables(area, context))
         values[_RETIRED_UNKNOWN_COUNT] = None
-        values["checks"] = None
-        values["check_status"] = None
+        # Empty, not blank: a report loops over the checks and reads a status by key.
+        values["checks"] = []
+        values["check_status"] = {}
         details = [spec for spec in UPLOADS if spec is not BASELINE and upload_present(artifacts, spec)]
         values["warnings"] = (
             ["A detail file is uploaded but the baseline file is not: nothing is scored until it is."]
             if details
             else []
         )
+        facts = context.get("facts") if isinstance(context, Mapping) else None
+        if isinstance(facts, Mapping) and facts.get("entra_connect_found"):
+            values["warnings"].append(HYBRID_NO_BASELINE_WARNING)
         return values
 
     values = dict(result["counts"])
+    values.update(_typed_tables(area, context))
     values[_RETIRED_UNKNOWN_COUNT] = None
     # The file's own Check and Detail cells stay out: Detail can name accounts and policies.
     values["checks"] = [
@@ -945,6 +1008,37 @@ CARD: Dict[str, Any] = {
                 {"key": "check", "label": "Check"},
                 {"key": "status", "label": "Status"},
                 {"key": "cis_ref", "label": "CIS reference"},
+            ],
+        },
+        {
+            "type": "list",
+            "title": "Account hygiene (no Active Directory audit)",
+            "path": HYGIENE_TYPED_KEY,
+            "flag": HYGIENE_FLAG,
+            "add_label": "Add measure",
+            "max": _TABLE_ROWS_MAX,
+            "help": (
+                "The tenant's account hygiene results, one measure a row, for example inactive accounts. "
+                "Printed in the report in place of the Active Directory figures."
+            ),
+            "fields": [
+                {"path": "metric", "label": "Measure", "type": "text"},
+                {"path": "count", "label": "Count", "type": "number"},
+                {"path": "risk", "label": "Risk", "type": "select", "choices": list(HYGIENE_RISKS)},
+            ],
+        },
+        {
+            "type": "list",
+            "title": "Password policy (no Active Directory audit)",
+            "path": POLICY_TYPED_KEY,
+            "flag": HYGIENE_FLAG,
+            "add_label": "Add setting",
+            "max": _TABLE_ROWS_MAX,
+            "help": "The tenant's password policy, one setting a row.",
+            "fields": [
+                {"path": "setting", "label": "Setting", "type": "text"},
+                {"path": "best_practice", "label": "Best practice", "type": "text"},
+                {"path": "current", "label": "Current setting", "type": "text"},
             ],
         },
         {"type": "scores", "title": "Scores"},

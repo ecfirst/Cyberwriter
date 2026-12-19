@@ -770,6 +770,7 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         data["data_responses"] = self._format_data_responses(raw_responses, workbook_data)
         self._apply_share_path_masking(data)
         self._apply_dns_report_values(data)
+        self._apply_sample_buckets(data)
         # Profile, Depth and Size values (spec 5.8). Present on every project.
         data.update(build_ca_report_context(instance))
         # The risks the project's workbook and scope give now. The stored
@@ -1188,6 +1189,43 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         dns = dict(dns) if isinstance(dns, dict) else {}
         dns.update(build_dns_report_values(dns_issues))
         data["workbook_data"] = {**workbook_data, "dns": dns}
+
+    @staticmethod
+    def _apply_sample_buckets(data):
+        """Copy each internal host's sample bucket onto the scan metrics a report reads.
+
+        The bucket (why a host was in an Express sample) is worked out on
+        ``workbook_data.internal_nexpose``. A template that lists the hosts
+        of ``data_artifacts.internal_nexpose_metrics`` gets the same value on
+        its rows, matched by host, so it has no lookup to do. The stored
+        rows are not changed.
+        """
+
+        artifacts = data.get("data_artifacts")
+        workbook_data = data.get("workbook_data")
+        if not isinstance(artifacts, dict) or not isinstance(workbook_data, dict):
+            return
+        metrics = artifacts.get("internal_nexpose_metrics")
+        area = workbook_data.get("internal_nexpose")
+        if not isinstance(metrics, dict) or not isinstance(area, dict):
+            return
+        buckets = {}
+        for key in ("top_hosts", "host_counts"):
+            rows = area.get(key)
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and row.get("bucket") and row.get("host") not in (None, ""):
+                    buckets.setdefault(str(row["host"]), row["bucket"])
+        if not buckets:
+            return
+        tagged = dict(metrics)
+        for key in ("top_hosts", "host_counts"):
+            rows = metrics.get(key)
+            if isinstance(rows, list):
+                tagged[key] = [
+                    {**row, "bucket": buckets.get(str(row.get("host")))} if isinstance(row, dict) else row
+                    for row in rows
+                ]
+        data["data_artifacts"] = {**artifacts, "internal_nexpose_metrics": tagged}
 
     # What a report may read of the record kept for each uploaded File Shares
     # file. The file's name is typed by whoever uploaded it and is left out.
@@ -1921,6 +1959,12 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
 
             ood_risk_parts.append(_format_risk_value(entry.get("av_gap")))
             wifi_risk_parts.append(_format_risk_value(entry.get("open_wifi")))
+
+        if isinstance(endpoint_data, dict) and endpoint_data.get("endpoint_mode") == "cloud":
+            # Open wireless network history is not collected from
+            # cloud-managed devices: a "0" here would read as "none found".
+            wifi_count_parts = []
+            wifi_risk_parts = []
 
         return {
             "entries": ordered_entries,

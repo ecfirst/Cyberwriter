@@ -217,6 +217,45 @@ def missing_required_uploads(project: Any) -> List[str]:
     return missing
 
 
+VIRT_BACKUP_EVIDENCE_LINE = "Virtualization & Backup evidence"
+ENTRA_BASELINE_LINE = "Entra identity baseline (a domain is synchronized to Entra ID)"
+
+
+def missing_option_evidence(project: Any) -> List[str]:
+    """Name the evidence an option needs that no single required file stands for.
+
+    Two cases. Virtualization & Backup is in scope and none of its blocks
+    holds data: every file of it is optional, so no missing file says so.
+    And a domain is synchronized to Entra ID (the Entra Connect file has
+    rows) while the Entra identity baseline is neither uploaded nor an
+    option of the project, whose own required file would be listed.
+    """
+
+    from ghostwriter.rolodex.option_uploads import upload_present
+    from ghostwriter.rolodex.scoring import entra_identity, virt_backup
+
+    if not getattr(project, "is_ca_model", False):
+        return []
+    artifacts = project.data_artifacts if isinstance(getattr(project, "data_artifacts", None), Mapping) else {}
+    workbook = project.workbook_data if isinstance(getattr(project, "workbook_data", None), Mapping) else {}
+    context = build_scoring_context(project, workbook, artifacts)
+    in_scope = {definition.option_id for definition in definitions_in_scope(project, context.get("scoping"))}
+    missing: List[str] = []
+    if virt_backup.OPTION_ID in in_scope:
+        area = workbook.get(virt_backup.WORKBOOK_KEY)
+        blocks = area.get("blocks_with_data") if isinstance(area, Mapping) else None
+        if not blocks:
+            missing.append(VIRT_BACKUP_EVIDENCE_LINE)
+    facts = context.get("facts") if isinstance(context.get("facts"), Mapping) else {}
+    if (
+        facts.get("entra_connect_found")
+        and entra_identity.OPTION_ID not in in_scope
+        and not upload_present(artifacts, entra_identity.BASELINE)
+    ):
+        missing.append(ENTRA_BASELINE_LINE)
+    return missing
+
+
 def _card_actions(project: Any, definition: OptionDefinition) -> Dict[str, str]:
     """Return the URL of each document the card's ``download`` sections ask for."""
 

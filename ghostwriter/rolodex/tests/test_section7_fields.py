@@ -336,6 +336,7 @@ class CloudBenchmarkTests(SimpleTestCase):
                 "platform": "m365",
                 "cis_level": "1+2",
                 "cis_level_label": "Levels 1 and 2",
+                "benchmark": None,
                 "pass": 80,
                 "fail": 20,
                 "manual": 6,
@@ -424,11 +425,14 @@ class CloudBenchmarkTests(SimpleTestCase):
                     [field["path"] for field in fields],
                     [
                         prefix + name
-                        for name in ("cis_level", "pass", "fail", "manual", "not_assessed", "failed_cis_refs")
+                        for name in (
+                            "cis_level", "benchmark", "pass", "fail", "manual", "not_assessed", "failed_cis_refs"
+                        )
                     ],
                 )
                 self.assertEqual([choice[0] for choice in fields[0]["choices"]], ["1", "1+2"])
-                self.assertEqual(fields[5]["type"], "textarea")
+                self.assertEqual(fields[1]["type"], "text")
+                self.assertEqual(fields[6]["type"], "textarea")
 
 
 class OtherBenchmarkTests(SimpleTestCase):
@@ -741,11 +745,13 @@ class PskCrackTests(SimpleTestCase):
                 "psk_method": "disconnect",
                 "psk_cracked": "Recovered",
                 "psk_tier": "2",
+                "psk_tier_label": "a published list of common wireless keys",
                 "psk_seconds": 1864,
                 "psk_candidates_tried": 412000,
                 "psk_tiers_run": "1,2",
                 "psk_tiers_skipped": None,
                 "psk_disconnected": True,
+                "psk_disconnect_excluded": None,
             },
         )
         self.assertEqual(

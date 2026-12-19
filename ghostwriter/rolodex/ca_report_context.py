@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 # Ghostwriter Libraries
 from ghostwriter.rolodex import ca_scope as ca_scope_rules
+from ghostwriter.rolodex.numbers import whole_number
 from ghostwriter.rolodex.express_findings import (
     build_express_findings,
     empty_express_findings,
@@ -163,6 +164,25 @@ def _sample_coverage(project, selection: str) -> Dict[str, Any]:
     return coverage
 
 
+def _full_scan_hosts(project) -> Optional[int]:
+    """Return the hosts a full scan covered: the access report's three counts, else the typed number.
+
+    The same order the Internal Nexpose score uses. The access report counts
+    only when all three of its counts are recorded; a count of none is no
+    figure for a report.
+    """
+
+    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
+    area = workbook.get("internal_nexpose")
+    if not isinstance(area, dict):
+        return None
+    access = [whole_number(area.get(key)) for key in ("access_full", "access_limited", "access_failed")]
+    if all(value is not None for value in access) and sum(access) > 0:
+        return sum(access)
+    typed = whole_number(area.get("hosts_scanned"))
+    return typed if typed else None
+
+
 def build_ca_report_context(project) -> Dict[str, Any]:
     """Return every 5.8 project-level key for ``project``."""
 
@@ -211,6 +231,8 @@ def build_ca_report_context(project) -> Dict[str, Any]:
         if isinstance(nexpose_flags, dict):
             coverage["selection"] = str(nexpose_flags.get("selection") or "")
         coverage.update(_sample_coverage(project, coverage["selection"]))
+        if coverage["selection"] == "full" and coverage.get("hosts_scanned") is None:
+            coverage["hosts_scanned"] = _full_scan_hosts(project)
     context[KEY_INTERNAL_COVERAGE] = coverage
 
     # From the items in scope, not the depth: an adjustment can add the

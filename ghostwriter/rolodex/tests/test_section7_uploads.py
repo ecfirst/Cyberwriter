@@ -996,7 +996,8 @@ class DatabasePrefillTests(SimpleTestCase):
     def test_nothing_is_filled_without_an_inventory(self):
         artifacts = database_artifacts(stores={"HQ": STORES_HQ}, reconcile={"HQ": RECONCILE_HQ})
         values = database.derive({}, artifacts, self.ctx)
-        self.assertEqual(sorted(values), sorted(DB_COUNT_KEYS + ("warnings",)))
+        self.assertEqual(sorted(values), sorted(DB_COUNT_KEYS + ("warnings", "unsupported_versions")))
+        self.assertEqual(values["unsupported_versions"], [])
 
     def test_weak_creds_and_total_open_are_never_returned(self):
         area = {"weak_creds": 4, "total_open": 11, "subnets": "10.50.0.0/24"}

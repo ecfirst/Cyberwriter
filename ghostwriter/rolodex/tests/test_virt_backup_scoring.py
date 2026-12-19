@@ -604,6 +604,32 @@ class ManagementPlaneTests(VirtBackupCase):
     def metric(self, key, rows, **files):
         return self.run_block(rows, **files)[1].metric_scores[key]
 
+    def test_the_report_rows_list_each_system_the_scores_are_worked_out_from(self):
+        rows = [
+            asset("10.20.0.11", roles="VirtMgmt", Hostname="vcenter01", KEVCount="1"),
+            asset("10.20.0.12", roles="Backup;BackupStorage", KEVCount="Not Checked"),
+            asset("10.20.0.13", roles="Hypervisor", Confidence="low", KEVCount="4"),
+            asset("10.20.0.14", roles="Mainframe"),
+        ]
+        area, _result = self.run_block(rows, exposure_text=exposure("Management over cleartext"))
+        self.assertEqual(
+            area["mgmt_plane"]["rows"],
+            [
+                {"system": "vcenter01", "roles": "Virtualization management", "exposed": "Yes", "kev_count": 1},
+                {"system": "10.20.0.12", "roles": "Backup server, Backup storage", "exposed": "No", "kev_count": None},
+            ],
+        )
+        # With no exposure file nothing is said about exposure.
+        area, _result = self.run_block(rows[:1])
+        self.assertIsNone(area["mgmt_plane"]["rows"][0]["exposed"])
+
+    def test_there_are_no_report_rows_until_the_block_is_signed_off(self):
+        artifacts = {}
+        store(artifacts, vb.INVENTORY, inventory(asset(roles="VirtMgmt", KEVCount="1")))
+        area, _result = rebuild(artifacts)
+        self.assertEqual(area["mgmt_plane"]["rows"], [])
+        self.assertEqual(rebuild()[0]["mgmt_plane"]["rows"], [])
+
     def test_known_exploited(self):
         clean = [asset(KEVCount="0"), asset("10.20.0.12", KEVCount="0")]
         self.assertEqual(self.metric("mgmt_known_exploited", clean), 1)

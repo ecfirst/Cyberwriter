@@ -451,13 +451,13 @@
     timer = window.setTimeout(function () { preview(applyOptions); }, 250);
   }
 
-  function importFile(file) {
+  function importFile(file, name) {
     /* An import counts as a request: anything newer, a change to an input
        included, makes its answer out of date. */
     invalidate();
     var number = requestNumber;
     var data = new FormData();
-    data.append('file', file);
+    if (name) { data.append('file', file, name); } else { data.append('file', file); }
     fetch(importUrl, {
       method: 'POST',
       credentials: 'same-origin',
@@ -542,6 +542,21 @@
       preview(true);
     });
   });
+  /* Pasted text goes the way a file does: the server reads it under the
+     same rules and limits, and nothing is parsed here. */
+  var pasteBox = document.getElementById('ca-scope-paste');
+  var pasteButton = document.getElementById('ca-scope-paste-load');
+  if (pasteBox && pasteButton) {
+    pasteButton.addEventListener('click', function () {
+      var text = pasteBox.value;
+      if (!text.trim()) {
+        showMessages(['Paste the text of a scoping file or engagement package first.'], 'alert-warning');
+        return;
+      }
+      importFile(new Blob([text], { type: 'application/json' }), 'pasted-scope.json');
+      pasteBox.value = '';
+    });
+  }
   document.getElementById('ca-scope-apply').addEventListener('click', function () {
     if (lastScope) {
       form.applyScopingState(lastScope.resolved.scoping);

@@ -388,9 +388,10 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
         # The files each option of the Profile, Depth and Size model needs
         # (rolodex/scoring): one line per required file that is in the
         # project's scope and has not been uploaded.
-        from ghostwriter.rolodex.option_cards import missing_required_uploads
+        from ghostwriter.rolodex.option_cards import missing_option_evidence, missing_required_uploads
 
         missing.extend(missing_required_uploads(project))
+        missing.extend(missing_option_evidence(project))
 
         return missing
 

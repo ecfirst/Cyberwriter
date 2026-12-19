@@ -15,6 +15,16 @@ from ghostwriter.modules.reportwriter import jinja_funcs
 logger = logging.getLogger(__name__)
 
 
+def blank_if_none(value):
+    """Print a value that has not been recorded as nothing, where Jinja would print "None".
+
+    Only what a ``{{ ... }}`` tag prints is changed: tests, loops and filters
+    still see the ``None``.
+    """
+
+    return "" if value is None else value
+
+
 def prepare_jinja2_env(debug=False):
     """Prepare a Jinja2 environment with all custom filters."""
     if debug:
@@ -46,7 +56,12 @@ def prepare_jinja2_env(debug=False):
     else:
         undefined = jinja2.make_logging_undefined(logger=logger, base=jinja2.Undefined)
 
-    env = jinja2.sandbox.SandboxedEnvironment(undefined=undefined, extensions=["jinja2.ext.debug"], autoescape=True)
+    env = jinja2.sandbox.SandboxedEnvironment(
+        undefined=undefined,
+        extensions=["jinja2.ext.debug"],
+        autoescape=True,
+        finalize=blank_if_none,
+    )
     env.filters["filter_severity"] = jinja_funcs.filter_severity
     env.filters["filter_type"] = jinja_funcs.filter_type
     env.filters["strip_html"] = jinja_funcs.strip_html

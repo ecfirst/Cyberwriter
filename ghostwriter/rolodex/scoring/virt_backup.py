@@ -437,6 +437,17 @@ _MGMT_DERIVED_FIELDS = (
     "unrecognised_rows",
 )
 _SCANNER_ZONE_MAX = 200
+MGMT_ROWS_FIELD = "rows"
+MGMT_ROWS_MAX = 200
+# Each role in a report's words.
+MGMT_ROLE_LABELS: Dict[str, str] = {
+    "Hypervisor": "Hypervisor",
+    "VirtMgmt": "Virtualization management",
+    "Backup": "Backup server",
+    "BackupStorage": "Backup storage",
+    "Storage": "Storage",
+    "OutOfBand": "Out-of-band controller",
+}
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9]{1,128}$")
 _HISTORY_KEYS = ("signed_off_by", "signed_off_date", "account", "signed_at", "revision", "withdrawn_at", "reason")
 _HISTORY_TEXT_MAX = 200
@@ -672,6 +683,34 @@ def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _mgmt_report_rows(confident: List[Dict[str, Any]], exposed: Optional[Set[str]]) -> List[Dict[str, Any]]:
+    """Return one row per management system for the report: system, roles, exposed, KEV count.
+
+    Only rows the scores are worked out from: a low-confidence match and a
+    row with a value outside the documented set are left out, as they are
+    from every count. ``exposed`` is blank with no exposure file, and
+    ``kev_count`` is blank where the known exploited check did not run.
+    """
+
+    order = list(rules.MGMT_ROLES)
+    listed: List[Dict[str, Any]] = []
+    for values in confident[:MGMT_ROWS_MAX]:
+        roles = sorted(values["roles"], key=order.index)
+        if exposed is None:
+            exposure = None
+        else:
+            exposure = YES if values["address"] and values["address"] in exposed else NO
+        listed.append(
+            {
+                "system": values["system"],
+                "roles": ", ".join(MGMT_ROLE_LABELS.get(role, role) for role in roles),
+                "exposed": exposure,
+                "kev_count": values["kev"],
+            }
+        )
+    return listed
+
+
 def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[str, Any]) -> Dict[str, Any]:
     """Block A's workbook metrics (Layers 1-2 spec, section 5.3) beside the sign-off.
 
@@ -685,6 +724,8 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
     revision = evidence_revision(artifacts)
     out: Dict[str, Any] = _derive_sign_off(block, revision)
     out.update({field: None for field in _MGMT_DERIVED_FIELDS})
+    # The report's table of management systems. Empty until the block is signed off.
+    out[MGMT_ROWS_FIELD] = []
     inventory_present = upload_present(artifacts, INVENTORY)
     exposure_present = upload_present(artifacts, EXPOSURE)
     vulns_present = upload_present(artifacts, VULNS)
@@ -715,6 +756,8 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
         if values is None:
             inventory_unrecognised += 1
         else:
+            values["system"] = _text(row.get("Hostname")) or _text(row.get("IP"))
+            values["address"] = _text(row.get("IP")).lower()
             read.append(values)
     unrecognised = inventory_unrecognised
     confident = [values for values in read if values["confident"]]
@@ -789,6 +832,11 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
         unrecognised += len(exposure_rows) - len(row_scores)
     out["inventory_unrecognised_rows"] = inventory_unrecognised
     out["unrecognised_rows"] = unrecognised
+    if stands:
+        exposed = (
+            {_text(row.get("IP")).lower() for row in upload_rows(artifacts, EXPOSURE)} if exposure_present else None
+        )
+        out[MGMT_ROWS_FIELD] = _mgmt_report_rows(confident, exposed)
 
     warnings.append(rules.ASSISTED_REVIEW_NOTE)
     if notice:

@@ -742,8 +742,11 @@ class InputTests(TestCase):
     def test_wireless_segmentation(self):
         self.assertEqual(rule_inputs.wireless_segmentation_inputs({"segmentation_reach": "internal"}, {}, CONTEXT),
                          {"reach": "internal"})
-        # Tested at Comprehensive only: a value left from a deeper scope says nothing.
-        self.assertIsNone(rule_inputs.wireless_segmentation_inputs({"segmentation_reach": "internal"}, {}, EXPRESS))
+        # The item bought decides, not the depth: an Express with the test added is scored.
+        self.assertEqual(
+            rule_inputs.wireless_segmentation_inputs({"segmentation_reach": "internal"}, {}, EXPRESS),
+            {"reach": "internal"},
+        )
         self.assertEqual(rule_inputs.wireless_segmentation_inputs({"segmentation_reach": "isolated"}, {}, TIER),
                          {"reach": "isolated"})
         for blank in ({}, {"segmentation_reach": None}, {"segmentation_reach": "somewhere"}):

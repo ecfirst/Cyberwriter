@@ -3727,7 +3727,12 @@ class Project(models.Model):
             sql_data = None
 
         if isinstance(sql_data, dict):
-            if _safe_int(sql_data.get("total_open")) > 0:
+            # ``open_data_stores`` is the count the database review files give;
+            # ``total_open`` is the one typed on the card. Either is the finding.
+            open_access = max(
+                _safe_int(sql_data.get("total_open")), _safe_int(sql_data.get("open_data_stores"))
+            )
+            if open_access > 0:
                 entry = _clone_cap_entry("Databases allowing open access")
                 if entry:
                     sql_cap_map["Databases allowing open access"] = entry

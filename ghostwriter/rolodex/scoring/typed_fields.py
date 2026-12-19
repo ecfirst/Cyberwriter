@@ -126,7 +126,12 @@ def password_counts(policies: Any) -> Dict[str, Optional[int]]:
 def derive_password_counts(
     area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Dict[str, Any]:
-    return dict(password_counts(area.get("policies")))
+    values = dict(password_counts(area.get("policies")))
+    if context.get("is_ca_model"):
+        # Whether hash cracking is in scope, for the card and the report to
+        # read beside the counts: without it no hashes were extracted or tested.
+        values["hashes_cracked"] = bool(option_flag(context, "iam.password", "hashes_cracked"))
+    return values
 
 
 OSINT_CARD: Dict[str, Any] = {

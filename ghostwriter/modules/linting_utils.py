@@ -167,7 +167,16 @@ LINTER_CONTEXT = {
             "system_configuration_rt": "<p>System configuration benchmark summary</p>",
             "web_rt": "<p>Web application findings summary</p>",
             "ad_rt": "<p>Active Directory review summary</p>",
+            "ad_attack_paths_rt": "<p>Active Directory attack path summary</p>",
             "password_rt": "<p>Password policy and cracking summary</p>",
+            "entra_identity_rt": "<p>Entra identity baseline summary</p>",
+            "shares_rt": "<p>File share review summary</p>",
+            "virt_backup_rt": "<p>Virtualization and backup review summary</p>",
+            "m365_rt": "<p>Microsoft 365 benchmark summary</p>",
+            "azure_rt": "<p>Azure benchmark summary</p>",
+            "aws_rt": "<p>AWS benchmark summary</p>",
+            "oci_rt": "<p>OCI benchmark summary</p>",
+            "gcp_rt": "<p>GCP benchmark summary</p>",
         },
         "scoping": {
             "external": {
@@ -257,6 +266,8 @@ LINTER_CONTEXT = {
             "ad_attack_paths_rt": "High",
             "internal_nexpose": "High",
             "internal_nexpose_rt": "High",
+            "iot_iomt_nexpose": "Medium",
+            "iot_iomt_nexpose_rt": "Medium",
             "endpoint": "Medium",
             "endpoint_rt": "Medium",
             "snmp": "Low",
@@ -781,6 +792,8 @@ LINTER_CONTEXT = {
                 "old_domains_string": "'legacy.local' and 'ancient.local'",
                 "old_domains_str": "'legacy.local'/'ancient.local'",
                 "old_domains_count": 2,
+                "functionality_level_below_2016_count": 2,
+                "functionality_level_below_2016_string": "'legacy.local' and 'ancient.local'",
                 "inactive_days": 45,
                 "risk_contrib": [
                     "the number of Domain Admin accounts",
@@ -2566,6 +2579,110 @@ def _build_ad_attack_paths_data_artifacts_sample():
                     "CA Host": "corp-ca01.corp.example.com",
                     "Findings": "ESC6",
                     "Detail": "EDITF_ATTRIBUTESUBJECTALTNAME2 flag is enabled",
+                }
+            ],
+            # The later files: column labels as ``ATTACK_PATHS_NEW_CSV_HEADER_MAP`` keeps them.
+            "dcsync_rights": [
+                {
+                    "Domain": "corp.example.com",
+                    "Principal": "CORP\\svc-sync",
+                    "GetChanges": "True",
+                    "GetChangesAll": "True",
+                    "GetChangesFiltered": "False",
+                    "DCSyncCapable": "True",
+                    "Inherited": "False",
+                    "Note": "",
+                }
+            ],
+            "tier0_acl_exposure": [
+                {
+                    "Domain": "corp.example.com",
+                    "TargetType": "Group",
+                    "Target": "Domain Admins",
+                    "Principal": "CORP\\Helpdesk",
+                    "Right": "GenericAll",
+                    "AppliesTo": "This object",
+                    "Inherited": "False",
+                }
+            ],
+            "domain_settings": [
+                {
+                    "Domain": "corp.example.com",
+                    "Setting": "ms-DS-MachineAccountQuota",
+                    "Value": "10",
+                    "Finding": "Yes",
+                    "Detail": "Any user can join ten computers to the domain",
+                }
+            ],
+            "trusts": [
+                {
+                    "Domain": "corp.example.com",
+                    "TrustPartner": "partner.example.net",
+                    "Direction": "Bidirectional",
+                    "TrustType": "External",
+                    "TrustAttributes": "",
+                    "IntraForest": "False",
+                    "SIDFiltering": "Disabled",
+                    "SelectiveAuth": "False",
+                    "Findings": "SID filtering disabled",
+                }
+            ],
+            "dc_legacy_protocols": [
+                {
+                    "DC": "DC01.corp.example.com",
+                    "Setting": "LmCompatibilityLevel",
+                    "Value": "2",
+                    "Finding": "Yes",
+                    "Detail": "NTLMv1 is accepted",
+                    "ReadMethod": "Registry",
+                }
+            ],
+            "entra_connect_footprint": [
+                {
+                    "Domain": "corp.example.com",
+                    "Object": "MSOL_0123456789ab",
+                    "Type": "SyncAccount",
+                    "Detail": "Installed on AADC01",
+                    "PasswordLastSet": "2021-06-01",
+                    "DaysSincePwdSet": "1300",
+                    "Finding": "Yes",
+                }
+            ],
+            "esx_admins_group": [
+                {
+                    "Domain": "corp.example.com",
+                    "Group": "ESX Admins",
+                    "Exists": "True",
+                    "Member": "CORP\\jdoe",
+                    "MemberType": "User",
+                    "Finding": "Yes",
+                    "Detail": "Members hold full control of every joined ESXi host",
+                }
+            ],
+            "backup_account_risks": [
+                {
+                    "Domain": "corp.example.com",
+                    "Account": "svc-veeam",
+                    "Source": "Name",
+                    "Enabled": "True",
+                    "Flags": "PasswordNeverExpires; DomainAdmin",
+                    "DaysSincePwdSet": "900",
+                    "LastLogonDate": "2025-01-12",
+                    "SPN": "",
+                }
+            ],
+            "virt_backup_inventory": [
+                {
+                    "Domain": "corp.example.com",
+                    "Object": "VEEAM01",
+                    "ObjectType": "Computer",
+                    "Role": "Backup",
+                    "Signals": "Name; SPN",
+                    "Confidence": "High",
+                    "OperatingSystem": "Windows Server 2022",
+                    "Enabled": "True",
+                    "PasswordLastSet": "2025-01-02",
+                    "LastLogonDate": "2025-01-12",
                 }
             ],
         }

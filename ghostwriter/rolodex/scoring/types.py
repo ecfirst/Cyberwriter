@@ -133,6 +133,10 @@ class OptionDefinition:
     rule-scored option's version is its rule table's. ``risk_words`` is
     cleared for an option that writes its own risk words, so the rebuild
     does not write one per metric as well.
+
+    ``export_name`` names the option's supplemental workbook where that
+    differs from ``label``, which is what the card shows. A report's
+    appendix names the file, so the two are kept apart.
     """
 
     area: str
@@ -158,10 +162,17 @@ class OptionDefinition:
     default_mode: str = "prefill"
     version: str = "code-1"
     risk_words: bool = True
+    export_name: str = ""
 
     @property
     def option_id(self) -> str:
         return f"{self.area}.{self.option}"
+
+    @property
+    def export_label(self) -> str:
+        """The name of the option's supplemental workbook, without the client or the extension."""
+
+        return self.export_name or self.label
 
     @property
     def has_scorer(self) -> bool:

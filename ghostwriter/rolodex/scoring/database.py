@@ -15,6 +15,7 @@ When no row of a file gives an answer the count is ``None``, never 0.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
@@ -130,6 +131,12 @@ ENGINE_LABELS = {
 }
 
 ENGINE_MAX = 40
+VERSION_MAX = 80
+VERSIONS_MAX = 50
+# The list the report prints, and what the assessor typed in its place.
+UNSUPPORTED_VERSIONS_KEY = "unsupported_versions"
+UNSUPPORTED_VERSIONS_FIELD = "unsupported_versions_typed"
+_LINE_SPLIT_RE = re.compile(r"[\r\n;]+")
 
 _AD_NOT_SEEN = "notseenonthenetwork"
 _AD_MATCHED = "matchedalistener"
@@ -368,6 +375,42 @@ def _unsupported_typed(area: Any) -> bool:
     return isinstance(typed, Mapping) and typed.get("confirm") not in (None, "")
 
 
+def _unique(labels: Any) -> List[str]:
+    kept: List[str] = []
+    seen: List[str] = []
+    for label in labels:
+        text = " ".join(str(label or "").split())[: ENGINE_MAX + VERSION_MAX + 1]
+        if text and text.lower() not in seen:
+            seen.append(text.lower())
+            kept.append(text)
+    return kept[:VERSIONS_MAX]
+
+
+def unsupported_versions(area: Mapping[str, Any], artifacts: Any) -> List[str]:
+    """Return the database versions past their end of support, for the report's list.
+
+    What the assessor typed (one a line) is used as it is. With nothing
+    typed, each engine and version the listener inventory marks as past its
+    end of support is listed once.
+    """
+
+    typed = area.get(UNSUPPORTED_VERSIONS_FIELD) if isinstance(area, Mapping) else None
+    if isinstance(typed, str) and typed.strip():
+        return _unique(_LINE_SPLIT_RE.split(typed))
+    if not upload_present(artifacts, DB_INVENTORY):
+        return []
+    ended = _answer("EndOfSupport", "yes")
+    labels = []
+    for row in upload_rows(artifacts, DB_INVENTORY):
+        if not ended(row):
+            continue
+        engine = str(row.get("Engine") or "").strip()
+        engine = ENGINE_LABELS.get(norm(engine), engine[:ENGINE_MAX])
+        version = str(row.get("Version") or "").strip()[:VERSION_MAX]
+        labels.append(f"{engine} {version}".strip())
+    return _unique(labels)
+
+
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
     """Return the 7.5 counts, and fill the two existing fields the inventory answers.
 
@@ -375,6 +418,8 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     typed nothing there. ``weak_creds`` and ``total_open`` are never touched.
     "No unsupported databases" is filled only when every listener's row says
     so: with a version that is not known the question is left to the analyst.
+    ``unsupported_versions`` is the list of versions the report names. It is
+    kept apart from ``unsupported_dbs``, whose answer and count it never changes.
     """
 
     metrics, unread, warnings = read_files(artifacts)
@@ -394,6 +439,7 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
             labels = engine_labels(inventory)
             if labels:
                 values["db_types"] = labels
+    values[UNSUPPORTED_VERSIONS_KEY] = unsupported_versions(area, artifacts)
     return values
 
 
@@ -418,6 +464,26 @@ CARD: Dict[str, Any] = {
                 {"path": "unsupported", "label": "End-of-support versions"},
                 {"path": "internet_exposed", "label": "Reachable from the internet"},
             ],
+        },
+        {
+            "type": "fields",
+            "title": "Unsupported versions named in the report",
+            "fields": [
+                {
+                    "path": UNSUPPORTED_VERSIONS_FIELD,
+                    "label": "Unsupported database versions",
+                    "type": "textarea",
+                    "help": (
+                        'One a line, for example "MySQL 5.5". Left empty, the versions the listener '
+                        "inventory marks as past their end of support are listed."
+                    ),
+                },
+            ],
+        },
+        {
+            "type": "metrics",
+            "title": "Listed in the report",
+            "items": [{"path": UNSUPPORTED_VERSIONS_KEY, "label": "Unsupported versions"}],
         },
         {
             "type": "metrics",

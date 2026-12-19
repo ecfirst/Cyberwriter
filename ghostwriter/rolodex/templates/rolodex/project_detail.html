@@ -3911,7 +3911,8 @@
             ],
           },
           internal_sql: {
-            label: 'SQL',
+            // "Database" on a project of the Profile, Depth and Size model, as its scoping names it.
+            label: ((scopingConfig.internal || {}).options || {}).sql || 'SQL',
             workbookKey: 'sql',
             fields: [
               {key: 'total_open', label: 'Total number of open databases', type: 'number', color: 'blue'},
@@ -6294,11 +6295,21 @@
               addField(makeNumberGroup('Lockout Duration (minutes)', policy.lockout_duration, function(value) { policy.lockout_duration = value; }, {complianceKey: 'lockout_duration'}).group);
               addField(makeBoolSelect('Is Complexity Enabled?', policy.complexity_enabled, function(value) { policy.complexity_enabled = value; }));
 
+              // Hash cracking is a scope item of its own. Where the project does
+              // not include it, no hashes were extracted or tested, so the
+              // fields that record what cracking found are left out.
+              const crackingInScope = ((workbookState.password || {}).hashes_cracked) !== false;
+              const addCrackingField = function(group) {
+                if (crackingInScope) {
+                  addField(group);
+                }
+              };
+
               const passwordsCracked = makeNumberGroup('Total passwords cracked', policy.passwords_cracked, function(value) {
                 policy.passwords_cracked = value;
                 updateStrongPasswords();
               });
-              addField(passwordsCracked.group);
+              addCrackingField(passwordsCracked.group);
 
               const adminConfirmSelect = makeYesNoSelect('Were Admin accounts cracked?', policy.admin_cracked.confirm, function(value) {
                 policy.admin_cracked.confirm = value;
@@ -6307,20 +6318,20 @@
                 }
                 toggleAdminCount();
               });
-              addField(adminConfirmSelect.group);
+              addCrackingField(adminConfirmSelect.group);
 
               const adminCountGroup = makeNumberGroup('How many admin accounts were cracked?', policy.admin_cracked.count, function(value) {
                 policy.admin_cracked.count = value;
               });
-              addField(adminCountGroup.group);
+              addCrackingField(adminCountGroup.group);
 
               const strongPasswordsGroup = makeNumberGroup('\"Strong\" Passwords', policy.strong_passwords, function(value) {
                 policy.strong_passwords = value;
               });
-              addField(strongPasswordsGroup.group);
+              addCrackingField(strongPasswordsGroup.group);
 
-              addField(makeYesNoSelect('Were LANMAN hashes stored?', policy.lanman_stored, function(value) { policy.lanman_stored = value; }).group);
-              addField(makeNumberGroup('Of the passwords cracked, how many are enabled accounts?', policy.enabled_accounts, function(value) {
+              addCrackingField(makeYesNoSelect('Were LANMAN hashes stored?', policy.lanman_stored, function(value) { policy.lanman_stored = value; }).group);
+              addCrackingField(makeNumberGroup('Of the passwords cracked, how many are enabled accounts?', policy.enabled_accounts, function(value) {
                 policy.enabled_accounts = value;
               }).group);
 
@@ -6344,7 +6355,9 @@
               const duplicatesContainer = document.createElement('div');
               patternCol.appendChild(duplicatesContainer);
               patternRow.appendChild(patternCol);
-              wrapper.appendChild(patternRow);
+              if (crackingInScope) {
+                wrapper.appendChild(patternRow);
+              }
 
               const fgppHeader = document.createElement('div');
               fgppHeader.className = 'd-flex justify-content-between align-items-center mt-3 mb-2 flex-wrap';

@@ -953,9 +953,9 @@ def wireless_walkthru_inputs(
 def wireless_segmentation_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
-    # Tested at Comprehensive only.
-    if context.get("is_ca_model") and not _is_comprehensive(context):
-        return None
+    # Scored wherever the option is in scope. The test is sold at
+    # Comprehensive, and an adjustment can add it to an Express: the item
+    # bought decides, not the depth.
     reach = str(_mapping(area).get("segmentation_reach") or "").strip().lower()
     if reach not in {value for value, _label in SEGMENTATION_REACH_CHOICES}:
         return None
@@ -1334,7 +1334,8 @@ CAPTIVE_GUEST_SECTION: Dict[str, Any] = {
 HASHES_TESTED_SECTION: Dict[str, Any] = {
     "type": "fields",
     "title": "Password cracking",
-    "comprehensive_only": True,
+    # Shown where hash cracking is in scope, whatever the depth.
+    "flag": "hashes_cracked",
     "help": "Across all domains. Left blank, the enabled accounts of the domains tested are used.",
     "fields": [{"path": "hashes_tested", "label": "Password hashes tested", "type": "number"}],
 }
@@ -1354,7 +1355,6 @@ SEGMENTATION_CARD: Dict[str, Any] = {
         {
             "type": "fields",
             "title": "Guest network segmentation",
-            "comprehensive_only": True,
             "fields": [
                 {
                     "path": "segmentation_reach",

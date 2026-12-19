@@ -169,8 +169,12 @@ class SupplementalDocumentBuilder:
         self._append_attack_paths_reports(files)
         self._append_snmp_reports(files)
         self._append_processed_metrics(files)
-        self._append_cloud_management_upload(files)
-        self._append_iam_management_upload(files)
+        # The two older benchmark workbooks belong to options a project of the
+        # Profile, Depth and Size model does not have, and its report's
+        # appendix names one workbook per platform in their place.
+        if not getattr(self.project, "is_ca_model", False):
+            self._append_cloud_management_upload(files)
+            self._append_iam_management_upload(files)
         self._append_system_configuration_upload(files)
         self._append_wireless_upload(files)
         self._append_sql_upload(files)
@@ -189,6 +193,10 @@ class SupplementalDocumentBuilder:
         only (the inventory and the sampling summary); its findings, errors
         and cleanup rows are left out, since their full paths leave only
         through the full-path export. Every cell is written as text.
+
+        The workbook is named by the option's ``export_label``. Where an
+        older upload has already put a file of that name in ``files``, the
+        option's workbook takes its place: a project gets one file per name.
         """
 
         from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
@@ -232,7 +240,9 @@ class SupplementalDocumentBuilder:
                     name = spec.key[:31]
                 sheets.append({"name": name, "headers": headers, "rows": rows})
             if sheets:
-                files.append((f"{self.client_name} {definition.label}.xlsx", self._create_workbook(sheets)))
+                filename = f"{self.client_name} {definition.export_label}.xlsx"
+                files[:] = [entry for entry in files if entry[0].lower() != filename.lower()]
+                files.append((filename, self._create_workbook(sheets)))
 
     @staticmethod
     def _client_headers(spec) -> List[str]:
@@ -670,10 +680,23 @@ class SupplementalDocumentBuilder:
                     ).lower()
                 )
                 sorted_rows = sorted(domain_entries, key=sorter)
+                sheet_headers = headers
+                if key == "backup_account_risks":
+                    # How sure the inventory is that each account belongs to a
+                    # virtualization or backup system, where both files are held.
+                    confidence = self._inventory_confidence(entries.get("virt_backup_inventory"))
+                    if confidence:
+                        sheet_headers = headers + ["Confidence"]
+                        sorted_rows = [
+                            {**row, "Confidence": confidence.get(self._account_key(row.get("Account")), "")}
+                            if isinstance(row, dict)
+                            else row
+                            for row in sorted_rows
+                        ]
                 sheets.append(
                     {
                         "name": str(domain) if domain else label,
-                        "headers": headers,
+                        "headers": sheet_headers,
                         "rows": sorted_rows,
                     }
                 )
@@ -681,6 +704,27 @@ class SupplementalDocumentBuilder:
             if sheets:
                 workbook_bytes = self._create_workbook(sheets)
                 files.append((f"{self.client_name} AAP - {label}.xlsx", workbook_bytes))
+
+    @staticmethod
+    def _account_key(value: Any) -> str:
+        """Return an account or object name for matching: no domain prefix, any letter case."""
+
+        text = str(value or "").strip().lower()
+        return text.rsplit("\\", 1)[-1]
+
+    @classmethod
+    def _inventory_confidence(cls, inventory: Any) -> Dict[str, str]:
+        """Return each inventory object's confidence, keyed for matching to an account."""
+
+        confidence: Dict[str, str] = {}
+        for row in inventory if isinstance(inventory, list) else []:
+            if not isinstance(row, dict):
+                continue
+            name = cls._account_key(row.get("Object"))
+            level = str(row.get("Confidence") or "").strip()
+            if name and level:
+                confidence.setdefault(name, level)
+        return confidence
 
     def _append_snmp_reports(self, files: List[Tuple[str, bytes]]) -> None:
         snmp_entries = self.artifacts.get("snmp")

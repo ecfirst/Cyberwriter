@@ -684,8 +684,10 @@ class DeriveTests(SimpleTestCase):
                         "privileged_synced_accounts": None,
                         "high_priv_apps": None,
                         "not_mfa_capable": None,
-                        "checks": None,
-                        "check_status": None,
+                        "checks": [],
+                        "check_status": {},
+                        "hygiene": [],
+                        "password_policy": [],
                         "warnings": [],
                     },
                 )
@@ -705,7 +707,7 @@ class DeriveTests(SimpleTestCase):
         values = derive({}, artifacts, context_for())
         self.assertIsNone(values["privileged_synced_accounts"])
         self.assertIsNone(values["not_mfa_capable"])
-        self.assertIsNone(values["checks"])
+        self.assertEqual(values["checks"], [])
         self.assertEqual(len(values["warnings"]), 1)
         self.assertIn("baseline", values["warnings"][0])
         self.assertIsNone(score({}, artifacts, context_for()).aggregate)
@@ -950,7 +952,7 @@ class EntraIdentityViewTests(TestCase):
         self.project.refresh_from_db()
         area = self.project.workbook_data["entra_identity"]
         self.assertIsNone(area["baseline_not_compliant"])
-        self.assertIsNone(area["checks"])
+        self.assertEqual(area["checks"], [])
         grade = self.project.workbook_data["external_internal_grades"]["iam"]["entra_identity"]
         self.assertIsNone(grade["score"])
         self.assertNotIn("entra_identity", self.project.cap or {})

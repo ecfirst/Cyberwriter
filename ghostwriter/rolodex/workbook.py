@@ -638,6 +638,9 @@ def build_data_configuration(
     # Endpoint risk questions
     if has_workbook_section("endpoint"):
         endpoint_domains = _get_nested(data, ("endpoint", "domains"), []) or []
+        # Open wireless network history is not collected from cloud-managed
+        # devices, so in that mode there is nothing to rate.
+        endpoint_cloud_mode = _get_nested(data, ("endpoint", "endpoint_mode"), None) == "cloud"
         if isinstance(endpoint_domains, list):
             for entry in endpoint_domains:
                 domain = None
@@ -661,6 +664,8 @@ def build_data_configuration(
                     entry_slug=slug,
                     entry_field_key="av_gap",
                 )
+                if endpoint_cloud_mode:
+                    continue
                 add_question(
                     key=f"{slug}_open_wifi",
                     label=(

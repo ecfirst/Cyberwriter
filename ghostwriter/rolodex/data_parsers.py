@@ -209,11 +209,16 @@ DEFAULT_GENERAL_CAP_MAP: Dict[str, Tuple[str, int]] = {
         "users have not logged into the domain in a timely fashion.\r(Account Management policy & procedures)",
         5,
     ),
+    # The finding is the per-account flag, which takes an account out from
+    # under the password policy; the policy decides expiration (2026-12-18).
     "Accounts with Passwords that Never Expire": (
-        "Company policy should force users to change their passwords minimally every 90 days. All groups should follow this "
-        "policy (except service accounts which should typically force or remind administrators to change these account "
-        "passwords every six to twelve months). If service account password expiration dates are handled differently from "
-        "user accounts, company policy must dictate that in writing.\r(Account Management policy & procedures)",
+        "Remove the \u201cpassword never expires\u201d setting from these accounts so that their passwords are "
+        "governed by the applicable password policy (the domain password policy or a fine-grained password policy). "
+        "Where a group of accounts genuinely needs a different expiration rule, such as service accounts, apply a "
+        "fine-grained password policy to that group and document the rule and its reason in company policy, rather "
+        "than exempting accounts one at a time. Use group managed service accounts where the application supports "
+        "them, so that service account passwords are long, random and rotated automatically."
+        "\r(Account Management policy & procedures)",
         5,
     ),
     "Accounts with Expired Passwords": (
@@ -7398,6 +7403,9 @@ def build_workbook_ad_response(workbook_data: Optional[Dict[str, Any]]) -> Dict[
     from ghostwriter.rolodex.ad_thresholds import INACTIVE_DAYS_DEFAULT
 
     legacy_domains: List[str] = []
+    # The report names the 2016 level, whatever the scoring threshold is set to.
+    below_2016_domains: List[str] = []
+    FUNCTIONAL_LEVEL_FINDING_BELOW = 2016.0  # pylint: disable=invalid-name
     inactive_day_values: List[int] = []
     domain_metrics: List[Dict[str, Any]] = []
     disabled_counts: List[str] = []
@@ -7503,10 +7511,18 @@ def build_workbook_ad_response(workbook_data: Optional[Dict[str, Any]]) -> Dict[
         if is_legacy:
             if domain_text not in legacy_domains:
                 legacy_domains.append(domain_text)
+        # Below 2016 is the finding now. A level that cannot be read is not listed.
+        if functional_level is not None and functional_level < FUNCTIONAL_LEVEL_FINDING_BELOW:
+            if domain_text and domain_text not in below_2016_domains:
+                below_2016_domains.append(domain_text)
 
     response: Dict[str, Any] = {
         "old_domains_count": len(legacy_domains),
         "old_domains_str": None,
+        "functionality_level_below_2016_count": len(below_2016_domains),
+        "functionality_level_below_2016_string": (
+            _format_sample_string(below_2016_domains) if below_2016_domains else None
+        ),
         # The domains' common value, or 45 if they differ.
         "inactive_days": (
             inactive_day_values[0] if len(set(inactive_day_values)) == 1 else INACTIVE_DAYS_DEFAULT

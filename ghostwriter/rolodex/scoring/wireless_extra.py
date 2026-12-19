@@ -16,7 +16,7 @@ worked out from rows that could not be read.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import norm
@@ -99,6 +99,40 @@ PSK_CRACK = UploadSpec(
         "Seconds": CellRule("number"),
     },
 )
+
+# The capture step's own file. Only its ``Note`` is read here: it is where the
+# tool records that the client asked for no device on a network to be disconnected.
+PSK_CAPTURE = UploadSpec(
+    key="psk_capture",
+    label="Pre-shared key capture log",
+    artifact_key="wireless_psk_capture",
+    required_headers=("SSID", "Capture", "Method"),
+    optional_headers=("BSSID", "DisconnectsSent", "CapturedAt", "Note"),
+    file_hint="<client>_PSK-Capture.csv",
+    flag="psk_crack",
+    help_text=(
+        "Written by psk_capture.sh on the survey device. Optional: it says which networks the "
+        "client excluded from disconnection."
+    ),
+    cell_rules={
+        "Capture": CellRule("choice", PSK_CAPTURES),
+        "Method": CellRule("choice", PSK_METHODS),
+        "DisconnectsSent": CellRule("count"),
+    },
+    free_text_headers=("Note",),
+)
+# How the capture tool notes a network the client excluded from disconnection.
+PSK_CLIENT_EXCLUDED_NOTE = "client excluded"
+
+# Each tier of psk_crack.sh in the words a report uses: "recovered in ... using <tier>".
+PSK_TIER_LABELS: Dict[str, str] = {
+    "1": "a list of likely keys built from details of the organization",
+    "2": "a published list of common wireless keys",
+    "3": "dates and local phone numbers",
+    "4": "an extended list of phone numbers and common passwords",
+}
+_PSK_TIER_NAMES: Dict[str, str] = {"targeted": "1", "common": "2", "numbers": "3", "extended": "4"}
+_TIER_RE = re.compile(r"^(?:tier)?([1-4])(?:\.|:|-)?(?:targeted|common|numbers|extended)?$")
 
 _NOT_HEX_RE = re.compile(r"[^0-9A-Fa-f]")
 
@@ -312,6 +346,38 @@ def _rogue_values(
     return values
 
 
+def psk_tier_label(value: Any) -> Optional[str]:
+    """Return a cracking tier in a report's words, or ``None`` for a value that names no tier."""
+
+    text = norm(value)
+    if text in _PSK_TIER_NAMES:
+        return PSK_TIER_LABELS[_PSK_TIER_NAMES[text]]
+    match = _TIER_RE.match(text)
+    return PSK_TIER_LABELS[match.group(1)] if match else None
+
+
+def _network_key(value: Any) -> str:
+    return " ".join(str(value or "").split()).lower()
+
+
+def psk_excluded_networks(artifacts: Mapping[str, Any]) -> Optional[Set[str]]:
+    """Return the networks the client excluded from disconnection, or ``None`` with no capture log.
+
+    A network counts once any of its access points carries the note. With no
+    log uploaded nothing is known either way, which is not the same as "no
+    network was excluded".
+    """
+
+    if not upload_present(artifacts, PSK_CAPTURE):
+        return None
+    excluded: Set[str] = set()
+    for row in upload_rows(artifacts, PSK_CAPTURE):
+        note = " ".join(str(row.get("Note") or "").lower().split())
+        if PSK_CLIENT_EXCLUDED_NOTE in note:
+            excluded.add(_network_key(row.get("SSID")))
+    return excluded
+
+
 def _psk_values(
     artifacts: Mapping[str, Any], context: Mapping[str, Any], warnings: List[str]
 ) -> Dict[str, Any]:
@@ -321,12 +387,14 @@ def _psk_values(
         return {"psk_networks": [], "psk_recovered_count": None}
     networks: List[Dict[str, Any]] = []
     unknown = 0
+    excluded = psk_excluded_networks(artifacts)
     for row in upload_rows(artifacts, PSK_CRACK):
         captured = norm(row.get("Capture"))
         method = norm(row.get("Method"))
         cracked = _PSK_RESULTS.get(norm(row.get("Result")))
         if cracked is None:
             unknown += 1
+        tier = _text(row.get("Tier"), 40) or None
         networks.append(
             {
                 "ssid": _text(row.get("SSID")),
@@ -334,12 +402,17 @@ def _psk_values(
                 "psk_captured": captured if captured in PSK_CAPTURES else None,
                 "psk_method": method if method in PSK_METHODS else None,
                 "psk_cracked": cracked,
-                "psk_tier": _text(row.get("Tier"), 40) or None,
+                "psk_tier": tier,
+                "psk_tier_label": psk_tier_label(tier),
                 "psk_seconds": _optional_int(row.get("Seconds")),
                 "psk_candidates_tried": _optional_int(row.get("CandidatesTried")),
                 "psk_tiers_run": _text(row.get("TiersRun"), 120) or None,
                 "psk_tiers_skipped": _text(row.get("TiersSkipped"), 120) or None,
                 "psk_disconnected": method == "disconnect",
+                # Blank until the capture log is uploaded: without it nobody has said either way.
+                "psk_disconnect_excluded": (
+                    None if excluded is None else _network_key(row.get("SSID")) in excluded
+                ),
             }
         )
     if unknown:
@@ -466,7 +539,7 @@ CARD: Dict[str, Any] = {
         {
             "type": "uploads",
             "title": "Pre-shared key capture and cracking",
-            "keys": ["psk_crack"],
+            "keys": ["psk_crack", "psk_capture"],
             "flag": "psk_crack",
         },
         {
@@ -481,6 +554,7 @@ CARD: Dict[str, Any] = {
                 {"key": "psk_method", "label": "Method"},
                 {"key": "psk_cracked", "label": "Result"},
                 {"key": "psk_tier", "label": "Tier"},
+                {"key": "psk_disconnect_excluded", "label": "Excluded from disconnection"},
                 {"key": "psk_seconds", "label": "Seconds"},
                 {"key": "psk_candidates_tried", "label": "Candidates tried"},
             ],
@@ -494,7 +568,7 @@ WIRELESS_WALKTHRU = OptionDefinition(
     option="walkthru",
     workbook_key=WORKBOOK_KEY,
     label="Wireless walkthrough: validation and key capture",
-    uploads=(ROGUE_VALIDATION, PSK_CRACK),
+    uploads=(ROGUE_VALIDATION, PSK_CRACK, PSK_CAPTURE),
     card=CARD,
     derive=derive_wireless_extra,
 )

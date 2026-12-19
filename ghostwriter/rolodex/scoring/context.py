@@ -42,6 +42,14 @@ def build_scoring_context(project: Any, workbook: Any, artifacts: Any) -> Dict[s
         "facts": {},
         "firewall_evidence": firewall_evidence(project, artifacts),
     }
+    # Worked out from the scoping as it stands, so it holds for a project
+    # whose scope was resolved before the flag existed. Entra account
+    # hygiene and password policy are reported from the tenant only when no
+    # Active Directory audit reports them.
+    iam = _mapping(context["scoping"].get("iam"))
+    entra_flags = dict(_mapping(context["option_flags"].get("iam.entra_identity")))
+    entra_flags["account_hygiene"] = bool(is_ca_model and iam.get("entra_identity") and not iam.get("ad"))
+    context["option_flags"]["iam.entra_identity"] = entra_flags
     refresh_cross_option_facts(context, workbook, artifacts)
     return context
 
