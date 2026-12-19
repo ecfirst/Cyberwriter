@@ -140,9 +140,18 @@ def score_reference(entry: Any, definition: Optional[OptionDefinition], is_ca_mo
     return REFERENCE_CONFIRMED if via == TYPED_VIA_CONFIRMED else REFERENCE_TYPED
 
 
-def needs_confirming(entry: Any, definition: Optional[OptionDefinition] = None) -> bool:
-    """Whether a typed score on a CA-model project is one a person should confirm (or type again)."""
+def needs_confirming(entry: Any, definition: Optional[OptionDefinition]) -> bool:
+    """Whether a typed score on a CA-model project is one a person should confirm (or type again).
 
+    ``definition`` is the option's own registered definition, and it is
+    not optional: a score saved before sources were kept is typed or
+    computed according to it (:func:`stored_source`), and a confirmation
+    turns the score into a trusted reference. With no definition there is
+    nothing to judge that by, so the answer is no.
+    """
+
+    if definition is None:
+        return False
     return score_reference(entry, definition, True) in (REFERENCE_UNATTRIBUTED, REFERENCE_IMPORTED)
 
 

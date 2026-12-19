@@ -1233,6 +1233,8 @@ def _apply_computed_option_score(
     raises :class:`ConfirmationError` and nothing is changed.
     """
 
+    from ghostwriter.rolodex.scoring.provenance import stored_source  # pylint: disable=import-outside-toplevel
+
     entry = category_entry.get(option_key)
     entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
     confirm = False
@@ -1248,7 +1250,15 @@ def _apply_computed_option_score(
     was_override = entry.get("score_source") == "override"
     # Typed while the option's computed score was advisory (scoring/apply.py):
     # it stands as typed until it is changed, which is an override, or reset.
-    typed_before = entry.get("score_source") == "typed"
+    # A score saved before sources were kept is read by the one rule that
+    # reads them everywhere (``stored_source``), with the option's own
+    # definition: typed where the option had no scorer then, computed where
+    # it has always been scored in code.
+    definition = option_registry.get_definition(category, option_key) if category else None
+    if definition is not None:
+        typed_before = stored_source(entry, definition) == "typed"
+    else:
+        typed_before = entry.get("score_source") == "typed"
     previous = _as_decimal(entry.get("score")) if was_override else None
     previous_note = str(entry.get("score_override_note") or "").strip()
     now = timezone.now().isoformat(timespec="seconds")
@@ -1307,7 +1317,7 @@ def _apply_computed_option_score(
         score = _as_decimal(entry.get("score"))
     if confirm:
         # The typed score stands, and someone now says it is theirs.
-        _confirm_typed_score(entry, score, user)
+        _record_confirmation(entry, score, user, category=category, option_key=option_key)
     entry["score"] = None if score is None else float(score)
     entry["risk"] = _score_to_risk(score, risk_score_map)
     category_entry[option_key] = entry
@@ -1358,7 +1368,14 @@ def _check_confirmation(
     * it is the score stored for the option;
     * the same save does not also change that score (``changing``);
     * the stored score is still a typed score nobody is on record as
-      having decided (``scoring/provenance.py``), and someone is signed in.
+      having decided, and someone is signed in.
+
+    Whether a stored score is that is decided by the rule calibration and
+    the review list use (``scoring/provenance.py``), with the option's own
+    registered definition (:func:`_scored_definition`): a score a rebuild
+    computed is never confirmed into an analyst's, including one saved
+    before sources were kept on an option that has always been scored in
+    code.
 
     Anything else raises :class:`ConfirmationError`, which refuses the
     whole save: a score other than the one looked at is never marked as
@@ -1372,6 +1389,7 @@ def _check_confirmation(
 
     field = f"score_confirmations.{category}.{option_key}"
     label = f"the {option_key.replace('_', ' ')} score"
+    definition = _scored_definition(category, option_key)
     expected = _exact_score(confirmation)
     if expected is None:
         raise ConfirmationError(
@@ -1407,13 +1425,49 @@ def _check_confirmation(
     ):
         # Sent twice: it is already confirmed by this user at this score.
         return False
-    if not needs_confirming(entry):
+    if not needs_confirming(entry, definition):
         raise ConfirmationError(
             f"As it is stored now, {label} is not a typed score waiting to be confirmed. {RELOAD_TO_CONFIRM}",
             field,
             stale=True,
         )
     return True
+
+
+def _scored_definition(category: str, option_key: str) -> Any:
+    """Return the registered definition of an option whose score can be confirmed, or raise.
+
+    A confirmation changes what a stored score is taken to be, so it is
+    judged with the option's own definition and never without one: only an
+    option with a scorer keeps a record of who typed its score.
+    """
+
+    definition = option_registry.get_definition(category, option_key)
+    if definition is None or not definition.has_scorer:
+        raise ConfirmationError(
+            f"Who typed the {option_key.replace('_', ' ')} score is not recorded for this option, so there is "
+            "nothing to confirm. Nothing was saved.",
+            f"score_confirmations.{category}.{option_key}",
+        )
+    return definition
+
+
+def _record_confirmation(
+    entry: MutableMapping[str, Any], score: Optional[Decimal], user: Any, *, category: str, option_key: str
+) -> None:
+    """Record a confirmation that :func:`_check_confirmation` accepted, or refuse the save.
+
+    A confirmation that was accepted and then not recorded would be
+    reported as saved, so that raises instead.
+    """
+
+    if not _confirm_typed_score(entry, score, user, _scored_definition(category, option_key)):
+        raise ConfirmationError(
+            f"As it is stored now, the {option_key.replace('_', ' ')} score is not a typed score waiting to be "
+            f"confirmed. {RELOAD_TO_CONFIRM}",
+            f"score_confirmations.{category}.{option_key}",
+            stale=True,
+        )
 
 
 def _score_confirmations(payload: Any) -> Dict[Tuple[str, str], Any]:
@@ -1446,12 +1500,15 @@ def _score_confirmations(payload: Any) -> Dict[Tuple[str, str], Any]:
     return found
 
 
-def _confirm_typed_score(entry: MutableMapping[str, Any], score: Optional[Decimal], user: Any) -> bool:
+def _confirm_typed_score(
+    entry: MutableMapping[str, Any], score: Optional[Decimal], user: Any, definition: Any
+) -> bool:
     """Record that ``user`` confirms a typed score nobody is on record as having decided.
 
     For a score stored as typed with no typist, or one that came in with
-    an imported workbook (``scoring/provenance.py``). The score does not
-    change. Who confirmed it and when are stored as that, marked
+    an imported workbook, as ``scoring/provenance.py`` reads it with the
+    option's ``definition``. There is no reading without one: with none,
+    nothing is recorded. The score does not change. Who confirmed it and when are stored as that, marked
     ``confirmed`` and added to the option's history: it is not recorded as
     having been typed by them, and nothing is said about who typed it
     first. A score that is already someone's is left as it is.
@@ -1459,7 +1516,7 @@ def _confirm_typed_score(entry: MutableMapping[str, Any], score: Optional[Decima
 
     from ghostwriter.rolodex.scoring.provenance import TYPED_VIA_CONFIRMED, needs_confirming
 
-    if score is None or not needs_confirming(entry) or not user_label(user):
+    if definition is None or score is None or not needs_confirming(entry, definition) or not user_label(user):
         return False
     now = timezone.now().isoformat(timespec="seconds")
     entry["score_source"] = "typed"
@@ -1510,7 +1567,7 @@ def _apply_typed_option_score(
     if confirmation is not _NO_CONFIRMATION and _check_confirmation(
         entry, confirmation, user, category=category, option_key=option_key, changing=posted != stored
     ):
-        _confirm_typed_score(entry, stored, user)
+        _record_confirmation(entry, stored, user, category=category, option_key=option_key)
     if posted != stored:
         now = timezone.now().isoformat(timespec="seconds")
         if entry.get("score_source") == "override":
@@ -2040,7 +2097,9 @@ def build_workbook_entry_payload(
             entry = category_entry.get(option_key)
             entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
             if _check_confirmation(entry, confirmation, user, category=category, option_key=option_key):
-                _confirm_typed_score(entry, _as_decimal(entry.get("score")), user)
+                _record_confirmation(
+                    entry, _as_decimal(entry.get("score")), user, category=category, option_key=option_key
+                )
                 category_entry[option_key] = entry
                 confirmed_grades[category] = category_entry
         normalized_workbook["external_internal_grades"] = confirmed_grades
