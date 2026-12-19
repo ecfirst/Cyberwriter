@@ -5157,7 +5157,11 @@
               overAreaModal(function() {
                 window.caBenchmarkReview.openReview({
                   label: schema.label,
-                  urls: {checks: actions.benchmark_checks, reviews: actions.benchmark_reviews},
+                  urls: {
+                    checks: actions.benchmark_checks,
+                    reviews: actions.benchmark_reviews,
+                    files: actions.benchmark_files,
+                  },
                   csrf: getCsrfToken,
                   onClose: backToAreaModal,
                 });

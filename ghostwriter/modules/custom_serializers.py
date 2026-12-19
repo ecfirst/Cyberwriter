@@ -69,12 +69,26 @@ from ghostwriter.rolodex.models import (
     WhiteCard,
 )
 from ghostwriter.rolodex.password_scope import (
+    mark_cracking_scope,
     password_cracking_in_scope,
+    scope_password_artifacts,
     scope_password_cap,
     scope_password_summary,
     scope_password_workbook,
 )
 from ghostwriter.rolodex.report_card_grades import has_provenance, sync_grade_aliases
+from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMARY_KEY
+from ghostwriter.rolodex.scoring.benchmarks import (
+    platforms_of_project,
+    scope_benchmark_summary,
+    scope_cloud_config,
+)
+from ghostwriter.rolodex.scoring.endpoint_cloud import (
+    project_wifi_assessed,
+    scope_endpoint_artifacts,
+    scope_endpoint_cap,
+    scope_endpoint_workbook,
+)
 from ghostwriter.rolodex.workbook import AD_DOMAIN_METRICS
 from ghostwriter.shepherd.models import (
     AuxServerAddress,
@@ -781,6 +795,40 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             data["workbook_data"] = workbook_data
             if "cap" in data:
                 data["cap"] = scope_password_cap(data.get("cap"), False)
+            data["data_artifacts"] = scope_password_artifacts(data.get("data_artifacts"), False)
+        if getattr(instance, "is_ca_model", False):
+            marked = mark_cracking_scope(workbook_data, cracking_in_scope)
+            if marked is not workbook_data:
+                workbook_data = marked
+                data["workbook_data"] = workbook_data
+        # Open wireless history is read from domain-joined computers only.
+        # In cloud mode what an earlier mode left is not reported anywhere:
+        # not in the workbook values, the artifacts or the action plan.
+        wifi_assessed = project_wifi_assessed(instance, workbook_data)
+        if not wifi_assessed:
+            workbook_data = scope_endpoint_workbook(workbook_data, False)
+            data["workbook_data"] = workbook_data
+            data["data_artifacts"] = scope_endpoint_artifacts(data.get("data_artifacts"), False)
+            if "cap" in data:
+                data["cap"] = scope_endpoint_cap(data.get("cap"), False)
+        # Cloud benchmarks: only the platforms in scope now, whether or not
+        # the project was rebuilt since its scope changed, and never who
+        # uploaded which file.
+        if getattr(instance, "is_ca_model", False):
+            cloud_platforms = platforms_of_project(instance)
+            if isinstance(workbook_data, dict) and isinstance(workbook_data.get("cloud_config"), dict):
+                workbook_data = dict(workbook_data)
+                workbook_data["cloud_config"] = scope_cloud_config(workbook_data["cloud_config"], cloud_platforms)
+                data["workbook_data"] = workbook_data
+            artifacts = data.get("data_artifacts")
+            if isinstance(artifacts, dict) and BENCHMARK_SUMMARY_KEY in artifacts:
+                artifacts = dict(artifacts)
+                held = scope_benchmark_summary(artifacts[BENCHMARK_SUMMARY_KEY], cloud_platforms)
+                if held:
+                    artifacts[BENCHMARK_SUMMARY_KEY] = held
+                else:
+                    artifacts.pop(BENCHMARK_SUMMARY_KEY)
+                data["data_artifacts"] = artifacts
         data["data_responses"] = self._format_data_responses(raw_responses, workbook_data)
         if not cracking_in_scope and isinstance(data["data_responses"], dict):
             password_section = data["data_responses"].get("password")

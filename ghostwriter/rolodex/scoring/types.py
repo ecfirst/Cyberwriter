@@ -64,7 +64,10 @@ class UploadSpec:
     must meet. ``free_text_headers`` names the columns that hold prose
     (details, notes, error text): an over-long cell there is cut to the cell
     limit, where in any other column it is refused. Free text is never shown
-    to a client as it stands.
+    to a client as it stands. ``exact_headers`` names the columns that hold
+    an identity two files are joined on (a wireless network's name): their
+    cells are stored as written, so two names that differ only by a space
+    stay two names.
 
     ``artifact_key`` is the ``Project.data_artifacts`` key the rows are kept
     under; with ``artifact_subkey`` the rows sit one level down. ``scope``
@@ -89,6 +92,9 @@ class UploadSpec:
     # Left out of the hash so a spec can still be a dictionary key.
     cell_rules: Mapping[str, CellRule] = field(default_factory=dict, hash=False)
     free_text_headers: Tuple[str, ...] = ()
+    # Columns whose cell is an identity and is kept exactly as written,
+    # spaces at either end included. Every other cell is trimmed.
+    exact_headers: Tuple[str, ...] = ()
 
 
 # (workbook_area, artifacts, context) -> values to merge into the workbook area

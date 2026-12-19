@@ -8,10 +8,13 @@ project's data does. Files are read and checked before the lock is taken.
 """
 
 # Standard Libraries
+import io
 import json
 import logging
+import zipfile
 
 # Django Imports
+from django.db.models.functions import Length, Substr
 from django.http import HttpResponse, JsonResponse
 from django.utils.http import content_disposition_header
 from django.views.generic import View
@@ -51,6 +54,7 @@ MAX_PAGE_SIZE = 200
 SHOWN_DETAIL_CHARS = 20000
 PREVIEW_ROWS_PER_AREA = 1000
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+ZIP_CONTENT_TYPE = "application/zip"
 
 
 def platform_definition(project, platform_key):
@@ -72,14 +76,29 @@ def _shown(text):
     return text[:SHOWN_DETAIL_CHARS], True
 
 
+def checks_for_list(checks):
+    """Checks for the review list, read without their long text.
+
+    Only the start of each check's Details and of its long-details file is
+    read from the database: a page shows that much and no more.
+    """
+
+    return checks.defer("details", "external_details").annotate(
+        details_part=Substr("details", 1, SHOWN_DETAIL_CHARS + 1),
+        external_part=Substr("external_details", 1, SHOWN_DETAIL_CHARS + 1),
+        external_chars=Length("external_details"),
+    )
+
+
 def check_payload(check, platform):
-    """One check as the review list shows it."""
+    """One check as the review list shows it. ``check`` comes from :func:`checks_for_list`."""
 
     stored = check.result_file
     benchmark = platform.benchmark(stored.benchmark)
     area = benchmark.area(stored.area) if benchmark else None
-    details, details_cut = _shown(check.details)
-    external, external_cut = _shown(check.external_details)
+    details, details_cut = _shown(check.details_part)
+    external, external_cut = _shown(check.external_part)
+    wants_file = details == results.EXTERNAL_MARKER
     return {
         "id": check.pk,
         "run": stored.run,
@@ -91,9 +110,15 @@ def check_payload(check, platform):
         "script_status": check.script_status,
         "final_status": check.final_status,
         "reviewable": check.reviewable,
+        # The row could not be read with certainty: its status is held as
+        # Unknown, and this is what the row itself said.
+        "boundary_doubt": check.boundary_doubt,
+        "status_as_read": check.status_as_read,
         "details": details,
         "details_cut": details_cut,
-        "external_file_name": check.external_file_name,
+        "wants_details_file": wants_file,
+        "has_details_file": bool(check.external_chars),
+        "external_file_name": check.external_file_name if check.external_chars else "",
         "external_details": external,
         "external_cut": external_cut,
         "cis_controls": results.controls_for_display(check.cis_controls),
@@ -101,6 +126,12 @@ def check_payload(check, platform):
         "review_note": check.review_note,
         "reviewed_by": check.reviewed_by,
         "reviewed_at": check.reviewed_at.isoformat() if check.reviewed_at else None,
+        # A decision made on this check before its file was replaced with
+        # one that says something else about it. Offered, never applied.
+        "prior_status": check.prior_status,
+        "prior_note": check.prior_note,
+        "prior_by": check.prior_by,
+        "prior_at": check.prior_at.isoformat() if check.prior_at else None,
     }
 
 
@@ -184,6 +215,15 @@ class BenchmarkFilesUpload(BenchmarkView):
                 {"error": f"Upload at most {results.MAX_FILES_PER_UPLOAD} files at a time."}, status=413
             )
         run = results.clean_run(request.POST.get("run"))
+        # A long-details file sent for one check: the analyst says which.
+        check_id = None
+        if request.POST.get("check") not in (None, ""):
+            try:
+                check_id = int(request.POST.get("check"))
+            except (TypeError, ValueError):
+                check_id = 0
+            if not 0 < check_id < 2**62 or len(uploads) != 1:
+                return JsonResponse({"error": "Send one long-details file for the check."}, status=400)
         # Every file is read before the project is locked, so what one request may carry is bounded first.
         if sum(int(getattr(upload, "size", 0) or 0) for upload in uploads) > MAX_REQUEST_BYTES:
             megabytes = MAX_REQUEST_BYTES // (1024 * 1024)
@@ -206,8 +246,15 @@ class BenchmarkFilesUpload(BenchmarkView):
                     continue
                 _stem, extension = catalog.split_extension(name)
                 if extension == catalog.EXTERNAL_EXTENSION:
-                    external_files.append((name, results.decode_result_bytes(raw)))
+                    text = results.clean_external_text(results.decode_result_bytes(raw))
+                    if not text.strip():
+                        raise results.ResultFileError(
+                            "The file is empty. A long-details file has to hold the details the script wrote."
+                        )
+                    external_files.append((name, text))
                     continue
+                if check_id is not None:
+                    raise results.ResultFileError("A check's long details are a .txt file.")
                 match = catalog.match_file(platform, name)
                 parsed = results.parse_result_file(raw)
                 held_checks += len(parsed.checks)
@@ -231,24 +278,41 @@ class BenchmarkFilesUpload(BenchmarkView):
         accepted = []
         for name, match, parsed, digest in parsed_files:
             try:
-                results.store_result_file(
+                stored = results.store_result_file(
                     project, match, parsed, file_name=name, sha256=digest, user=request.user
                 )
             except results.ResultFileError as exc:
                 refused.append({"file": name, "reason": str(exc)})
                 continue
-            accepted.append({"file": name, "run": match.run, "checks": len(parsed.checks), "notes": parsed.warnings})
+            accepted.append(
+                {
+                    "file": name,
+                    "run": match.run,
+                    "checks": len(parsed.checks),
+                    # What the reader was unsure of is kept with the file as
+                    # well: the card and the review show it after this answer is gone.
+                    "notes": parsed.warnings + results.carry_notes(getattr(stored, "carry", {})),
+                }
+            )
         # A long-details file sent with the results of one tenant or account is that one's.
         sent_runs = {match.run for _name, match, _parsed, _digest in parsed_files}
         if run is None and len(sent_runs) == 1:
             run = next(iter(sent_runs))
         for name, text in external_files:
             try:
-                results.attach_external_details(project, platform.key, name, text, run=run)
+                kept = results.attach_external_details(
+                    project, platform.key, name, text, run=run, check_id=check_id, user=request.user
+                )
             except results.ResultFileError as exc:
                 refused.append({"file": name, "reason": str(exc)})
                 continue
-            accepted.append({"file": name, "run": run, "checks": 0, "notes": []})
+            notes = []
+            if getattr(kept, "external_cut", False):
+                notes.append(
+                    f"The file is longer than the {results.MAX_EXTERNAL_CHARS} characters kept for one check. "
+                    "It was cut, and what is delivered says so at the cut."
+                )
+            accepted.append({"file": name, "run": kept.result_file.run, "checks": 0, "notes": notes})
         if not accepted:
             return JsonResponse(
                 {"error": "None of the files could be used.", "refused": refused, "skipped": skipped}, status=400
@@ -338,7 +402,17 @@ class BenchmarkChecks(BenchmarkView):
         # A list gets shorter as checks are decided: the last page is the furthest one can be on.
         page = min(page, pages)
         checks = checks.order_by("result_file__run", "result_file_id", "position")
-        rows = [check_payload(check, platform) for check in checks[(page - 1) * size : page * size]]
+        rows = [
+            check_payload(check, platform) for check in checks_for_list(checks)[(page - 1) * size : page * size]
+        ]
+        # What the reader was unsure of, file by file, for the tenant or account shown.
+        files = results.BenchmarkResultFile.objects.filter(project=project, platform=platform.key)
+        if run:
+            files = files.filter(run=run)
+        reading_notes = {}
+        for notes in files.values_list("parse_notes", flat=True):
+            for key, value in results.clean_parse_notes(notes).items():
+                reading_notes[key] = reading_notes.get(key, 0) + value
         return JsonResponse(
             {
                 "checks": rows,
@@ -349,6 +423,7 @@ class BenchmarkChecks(BenchmarkView):
                 "pages": pages,
                 "counts": counts,
                 "runs": results.runs_of(project, platform.key),
+                "reading_notes": results.parse_note_lines(reading_notes),
                 "final_statuses": list(FINAL_STATUSES),
                 "can_edit": project.user_can_edit(request.user),
             }
@@ -388,7 +463,7 @@ def _preview_model(model):
         areas = []
         for entry in block["areas"]:
             rows = []
-            for row in entry["rows"][:PREVIEW_ROWS_PER_AREA]:
+            for row in entry["rows"]:
                 details, cut = _shown(row["details"])
                 rows.append(
                     {
@@ -406,7 +481,7 @@ def _preview_model(model):
                     "label": entry["area"].label,
                     "counts": entry["counts"],
                     "rows": rows,
-                    "rows_total": len(entry["rows"]),
+                    "rows_total": entry["rows_total"],
                 }
             )
         benchmarks.append(
@@ -416,6 +491,7 @@ def _preview_model(model):
                 "short": benchmark.short,
                 "counts": block["counts"],
                 "areas": areas,
+                "missing_areas": list(block["missing_areas"]),
             }
         )
     return {
@@ -425,10 +501,33 @@ def _preview_model(model):
         "run_label": platform.run_label,
         "run": model["run"],
         "counts": model["counts"],
+        "total": model["total"],
+        "decided": model["decided"],
         "unresolved": model["unresolved"],
+        "complete": model["complete"],
+        # The same lines the workbook's summary carries.
+        "coverage": list(model["coverage"]),
+        "reading_notes": results.parse_note_lines(model["parse_notes"]),
         "benchmarks": benchmarks,
-        "external_files": sorted({name for name, _text in model["external"]}),
+        "external_files": [entry["name"] for entry in model["external"]],
     }
+
+
+def _run_names(project, platform, definition, runs, run):
+    """The workbook name of ``run`` as the bundle will give it, and the names taken before it.
+
+    A platform's workbooks are named in the order of its runs, so a name
+    that had to be numbered in the bundle is numbered the same way here.
+    """
+
+    from ghostwriter.reporting.benchmark_workbook import unique_name, workbook_stem
+
+    taken = set()
+    for other in runs:
+        if other == run:
+            break
+        unique_name(f"{workbook_stem(project, definition, other, len(runs) > 1)}.xlsx", taken)
+    return taken
 
 
 class BenchmarkPreview(BenchmarkView):
@@ -437,6 +536,8 @@ class BenchmarkPreview(BenchmarkView):
     changes_data = False
 
     def get(self, request, *args, **kwargs):
+        from ghostwriter.reporting.benchmark_workbook import unique_name, workbook_stem
+
         project = self.get_object()
         platform, definition, error = self.platform_or_error(project)
         if error:
@@ -445,24 +546,40 @@ class BenchmarkPreview(BenchmarkView):
         if not runs:
             return JsonResponse({"error": "No result file is uploaded for this benchmark."}, status=404)
         run = results.clean_run(request.GET.get("run")) or runs[0]
-        model = results.report_model(project, platform.key, run)
+        if run not in runs:
+            return JsonResponse({"error": "No result file is held for that tenant or account."}, status=404)
+        taken = _run_names(project, platform, definition, runs, run)
+        file_name = unique_name(f"{workbook_stem(project, definition, run, len(runs) > 1)}.xlsx", taken)
+        # Only as much of each check as the page shows is read.
+        model = results.report_model(
+            project,
+            platform.key,
+            run,
+            stem=file_name[: -len(".xlsx")],
+            taken=taken,
+            preview_chars=SHOWN_DETAIL_CHARS,
+            max_rows=PREVIEW_ROWS_PER_AREA,
+        )
         if model is None or not model["benchmarks"]:
             return JsonResponse({"error": "No result file is held for that tenant or account."}, status=404)
-        from ghostwriter.reporting.benchmark_workbook import workbook_file_name
-
         preview = _preview_model(model)
         preview["runs"] = runs
-        preview["file_name"] = workbook_file_name(project, definition, run, several=len(runs) > 1)
+        preview["file_name"] = file_name
         return JsonResponse(preview)
 
 
 class BenchmarkWorkbook(BenchmarkView):
-    """Download one run's benchmark workbook, as the supplemental documents will hold it."""
+    """Download one run's benchmark workbook, as the supplemental documents will hold it.
+
+    A workbook whose cells name files delivered beside it comes with those
+    files, in one archive: it is never handed over saying "delivered with
+    this workbook" on its own.
+    """
 
     changes_data = False
 
     def get(self, request, *args, **kwargs):
-        from ghostwriter.reporting.benchmark_workbook import build_benchmark_workbook, workbook_file_name
+        from ghostwriter.reporting.benchmark_workbook import build_run_bundle
 
         project = self.get_object()
         platform, definition, error = self.platform_or_error(project)
@@ -470,12 +587,39 @@ class BenchmarkWorkbook(BenchmarkView):
             return error
         runs = results.runs_of(project, platform.key)
         run = results.clean_run(request.GET.get("run")) or (runs[0] if runs else "")
-        model = results.report_model(project, platform.key, run)
-        if model is None or not model["benchmarks"]:
+        if run not in runs:
             return JsonResponse({"error": "No result file is uploaded for this benchmark."}, status=404)
-        content = build_benchmark_workbook(project, model)
-        file_name = workbook_file_name(project, definition, run, several=len(runs) > 1)
-        response = HttpResponse(content, content_type=XLSX_CONTENT_TYPE)
+        try:
+            built = build_run_bundle(
+                project,
+                definition,
+                platform.key,
+                run,
+                several=len(runs) > 1,
+                taken=_run_names(project, platform, definition, runs, run),
+            )
+        except Exception:  # pylint: disable=broad-except
+            # The error's own text can quote a check: it goes to the log only.
+            logger.exception("Could not build the %s benchmark workbook for project %s", platform.key, project.pk)
+            return JsonResponse(
+                {"error": "The workbook could not be built. Nothing was downloaded. Tell an administrator."},
+                status=500,
+            )
+        if built is None:
+            return JsonResponse({"error": "No result file is uploaded for this benchmark."}, status=404)
+        file_name, content, companions, _model = built
+        if companions:
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(file_name, content)
+                for name, data in companions:
+                    archive.writestr(name, data)
+            content = buffer.getvalue()
+            file_name = f"{file_name[: -len('.xlsx')]}.zip"
+            content_type = ZIP_CONTENT_TYPE
+        else:
+            content_type = XLSX_CONTENT_TYPE
+        response = HttpResponse(content, content_type=content_type)
         # Written so that a name outside ASCII (a client's, a tenant's) reaches the browser whole.
         response["Content-Disposition"] = content_disposition_header(True, results.clean_name(file_name))
         response["X-Content-Type-Options"] = "nosniff"

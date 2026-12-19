@@ -60,6 +60,45 @@
     return {reviews: reviews, errors: errors};
   }
 
+  /**
+   * What to say about a check whose row could not be read with certainty,
+   * or '' for any other check.
+   */
+  var LEAVE_QUESTION = 'The decisions on this page are not saved. Leave them?';
+
+  function doubtLine(check) {
+    if (!check || !check.boundary_doubt) { return ''; }
+    return 'This row of the result file could not be read with certainty' +
+      (check.status_as_read ? ' (the status read from it was ' + check.status_as_read + ')' : '') +
+      '. It is held as Unknown. Compare it with the script\u2019s file before deciding it.';
+  }
+
+  /**
+   * An earlier decision that was not carried over to this check, as a
+   * sentence, or '' when there is none. It is an offer, not the status.
+   */
+  function priorLine(check) {
+    if (!check || !check.prior_status) { return ''; }
+    return 'Decided as ' + check.prior_status +
+      (check.prior_by ? ' by ' + check.prior_by : '') +
+      (check.prior_at ? ' on ' + String(check.prior_at).slice(0, 10) : '') +
+      ', before the result file was replaced. The script\u2019s details for this check have changed since, ' +
+      'so the decision was not carried over' +
+      (check.prior_note ? '. The note was: ' + check.prior_note : '.');
+  }
+
+  /** What the long-details line of a check says, and whether a file is still owed. */
+  function detailsFileState(check) {
+    if (!check || !check.wants_details_file) { return {owed: false, text: ''}; }
+    if (check.has_details_file) {
+      return {owed: false, text: 'From ' + (check.external_file_name || 'the long-details file') + ':'};
+    }
+    return {
+      owed: true,
+      text: 'The script wrote this check\u2019s details to a file of their own, and it has not been uploaded.',
+    };
+  }
+
   function queryString(params) {
     var parts = [];
     Object.keys(params || {}).forEach(function (key) {
@@ -75,6 +114,9 @@
     reviewPayload: reviewPayload,
     queryString: queryString,
     statusBadge: statusBadge,
+    doubtLine: doubtLine,
+    priorLine: priorLine,
+    detailsFileState: detailsFileState,
     NOTE_MAX: NOTE_MAX
   };
   if (typeof module !== 'undefined' && module.exports) { module.exports = logic; }
@@ -182,7 +224,7 @@
   /* ---- review ---- */
 
   /*
-   * options: {label, urls: {checks, reviews}, csrf(): string, onClose(data)}.
+   * options: {label, urls: {checks, reviews, files}, csrf(): string, onClose(data)}.
    * onClose gets the last saved answer of the server, or null when nothing
    * was saved, so the page can draw the card again.
    */
@@ -196,6 +238,7 @@
     runSelect.style.maxWidth = '24rem';
     runSelect.setAttribute('aria-label', 'Tenant or account');
     var message = el('div', 'small mb-2');
+    var reading = el('div');
     var list = el('div');
     var pager = el('div', 'd-flex align-items-center justify-content-between mt-2');
     toolbar.appendChild(tabs);
@@ -206,6 +249,7 @@
       'A check the script decided cannot be changed.'));
     parts.body.appendChild(toolbar);
     parts.body.appendChild(message);
+    parts.body.appendChild(reading);
     parts.body.appendChild(list);
     parts.body.appendChild(pager);
 
@@ -277,10 +321,31 @@
       card.appendChild(head);
       card.appendChild(el('div', 'small text-muted mb-1',
         [check.run, check.benchmark, check.area].filter(Boolean).join(' \u2014 ')));
+      var doubt = doubtLine(check);
+      if (doubt) { card.appendChild(el('div', 'alert alert-warning py-1 px-2 small mb-1', doubt)); }
       card.appendChild(preBlock(check.details, check.details_cut));
-      if (check.external_file_name) {
-        card.appendChild(el('div', 'small text-muted', 'From ' + check.external_file_name + ':'));
+      var file = detailsFileState(check);
+      if (file.text) {
+        card.appendChild(el('div', 'small ' + (file.owed ? 'text-danger' : 'text-muted'), file.text));
+      }
+      if (check.has_details_file) {
         card.appendChild(preBlock(check.external_details, check.external_cut));
+      }
+      if (check.wants_details_file && data.can_edit && options.urls.files) {
+        // The analyst says which check a file is for: no name has to match.
+        var picker = el('input');
+        picker.type = 'file';
+        picker.accept = '.txt';
+        picker.className = 'd-none';
+        picker.addEventListener('change', function () {
+          var chosen = picker.files && picker.files[0];
+          picker.value = '';
+          if (chosen) { attach(check, chosen); }
+        });
+        card.appendChild(picker);
+        card.appendChild(button('btn btn-sm btn-outline-secondary mb-1',
+          check.has_details_file ? 'Replace its long-details file' : 'Attach its long-details file',
+          function () { if (!dirty() || root.confirm(LEAVE_QUESTION)) { picker.click(); } }));
       }
       if (check.cis_controls) {
         var controls = el('div', 'small text-muted mb-1', check.cis_controls);
@@ -322,6 +387,21 @@
         select.disabled = true;
         note.disabled = true;
       }
+      var prior = priorLine(check);
+      if (prior) {
+        var offer = el('div', 'alert alert-info py-1 px-2 small mt-2 mb-0');
+        var words = el('span', null, prior + ' ');
+        words.style.whiteSpace = 'pre-wrap';
+        offer.appendChild(words);
+        if (data.can_edit) {
+          // Filled in for the analyst to read against the new details; nothing is saved until they save.
+          offer.appendChild(button('btn btn-sm btn-link p-0 align-baseline', 'Fill it in', function () {
+            select.value = check.prior_status;
+            note.value = check.prior_note || '';
+          }));
+        }
+        card.appendChild(offer);
+      }
       form.appendChild(statusCol);
       form.appendChild(noteCol);
       card.appendChild(form);
@@ -347,11 +427,44 @@
       if (data.pages > 1) { pager.appendChild(buttons); }
     }
 
+    function drawReading(lines) {
+      clear(reading);
+      if (!(lines || []).length) { return; }
+      var box = el('div', 'alert alert-warning py-2 small');
+      box.appendChild(el('div', 'font-weight-bold', 'How the result files were read'));
+      lines.forEach(function (line) { box.appendChild(el('div', null, line)); });
+      reading.appendChild(box);
+    }
+
+    function attach(check, chosen) {
+      var formData = new FormData();
+      formData.append('files', chosen);
+      formData.append('check', String(check.id));
+      say('Uploading\u2026');
+      root.fetch(options.urls.files, {
+        method: 'POST',
+        headers: {'X-CSRFToken': options.csrf() || ''},
+        body: formData,
+      }).then(function (response) {
+        return readJson(response, 'Unable to upload the file.');
+      }).then(function (data) {
+        if (!data.workbook_data) {
+          var refused = (data.refused || [])[0];
+          throw new Error((refused && refused.reason) || data.error || 'Unable to upload the file.');
+        }
+        state.saved = data;
+        return load().then(function () { say('The file was kept against the check.', 'success'); });
+      }).catch(function (error) {
+        say(error.message || 'Unable to upload the file.', 'danger');
+      });
+    }
+
     function draw(data) {
       state.data = data;
       state.rows = [];
       drawTabs(data.counts);
       drawRuns(data.runs);
+      drawReading(data.reading_notes);
       clear(list);
       if (!data.checks.length) {
         list.appendChild(el('p', 'text-muted mb-0',
@@ -379,7 +492,7 @@
      * Returns whether it went.
      */
     function move(change) {
-      if (dirty() && !root.confirm('The decisions on this page are not saved. Leave them?')) {
+      if (dirty() && !root.confirm(LEAVE_QUESTION)) {
         return false;
       }
       change();
@@ -565,9 +678,22 @@
       }
       holder.appendChild(el('h6', 'font-weight-bold', data.file_name));
       holder.appendChild(el('div', 'small text-muted mb-2', data.run_label + ': ' + data.run));
-      if (data.unresolved) {
-        holder.appendChild(el('div', 'alert alert-warning py-2',
-          data.unresolved + ' check(s) are still Unknown or Manual and are written as the script left them.'));
+      // The same lines the workbook's own summary carries.
+      if ((data.coverage || []).length) {
+        var gaps = el('div', 'alert alert-warning py-2');
+        data.coverage.forEach(function (line) { gaps.appendChild(el('div', null, line)); });
+        holder.appendChild(gaps);
+      } else {
+        holder.appendChild(el('div', 'alert alert-success py-2',
+          'All ' + data.total + ' checks have a final status, and every area of this workbook has its result file.'));
+      }
+      holder.appendChild(el('div', 'small text-muted mb-2',
+        data.decided + ' of ' + data.total + ' checks have a final status. The three counts below and the ' +
+        'workbook\u2019s charts cover those only.'));
+      if ((data.reading_notes || []).length) {
+        var read = el('div', 'small text-muted mb-2');
+        data.reading_notes.forEach(function (line) { read.appendChild(el('div', null, line)); });
+        holder.appendChild(read);
       }
       holder.appendChild(drawSummary(data));
       if ((data.external_files || []).length) {
@@ -603,6 +729,9 @@
     openPreview: openPreview,
     reviewEntry: reviewEntry,
     reviewPayload: reviewPayload,
-    queryString: queryString
+    queryString: queryString,
+    doubtLine: doubtLine,
+    priorLine: priorLine,
+    detailsFileState: detailsFileState
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -431,11 +431,15 @@ class _RowChecker:
         self.free_text = (
             {header.lower().strip() for header in spec.free_text_headers} if spec is not None else set()
         )
+        self.exact = (
+            {header.lower().strip() for header in getattr(spec, "exact_headers", ())} if spec is not None else set()
+        )
         self.problems: List[str] = []
         self.chars = 0
 
     def cell(self, label: str, value: str, line: int, *, apply_rules: bool = True) -> str:
-        value = value.strip()
+        if label.lower().strip() not in self.exact:
+            value = value.strip()
         if len(value) > MAX_CELL_CHARS:
             if label.lower().strip() in self.free_text:
                 value = value[:MAX_CELL_CHARS]

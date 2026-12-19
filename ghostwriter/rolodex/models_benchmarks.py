@@ -28,7 +28,20 @@ EVENT_CHANGED = "changed"
 EVENT_RESET = "reset"
 EVENT_CARRIED = "carried over"
 EVENT_DROPPED = "dropped"
-EVENT_ACTIONS = (EVENT_SET, EVENT_CHANGED, EVENT_RESET, EVENT_CARRIED, EVENT_DROPPED)
+# A decision that could not be given to a check of the new file: the check's
+# evidence changed, or the file holds more than one check it could belong to.
+EVENT_HELD = "not carried"
+# A long-details file was kept against a check, or replaced.
+EVENT_DETAILS = "details file"
+EVENT_ACTIONS = (
+    EVENT_SET,
+    EVENT_CHANGED,
+    EVENT_RESET,
+    EVENT_CARRIED,
+    EVENT_DROPPED,
+    EVENT_HELD,
+    EVENT_DETAILS,
+)
 
 
 class BenchmarkResultFile(models.Model):
@@ -45,6 +58,10 @@ class BenchmarkResultFile(models.Model):
     row_count = models.PositiveIntegerField(default=0)
     # Rows whose status was not one a script writes. They are held as Unknown.
     unread_statuses = models.PositiveIntegerField(default=0)
+    # What the reader could not be sure of in this file: counts only, never
+    # the file's text. Kept with the file so the card, the review, the
+    # preview and the workbook can all say so, not only the upload's answer.
+    parse_notes = models.JSONField(default=dict, blank=True)
     uploaded_by = models.CharField(max_length=150, blank=True)
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
@@ -69,6 +86,11 @@ class BenchmarkCheck(models.Model):
     item_number = models.CharField(max_length=64, blank=True)
     level = models.CharField(max_length=4, blank=True)
     script_status = models.CharField(max_length=16)
+    # Where this check starts or ends in the file could not be told for
+    # certain. Its status is then held as Unknown, whatever the row said,
+    # and ``status_as_read`` keeps what was read for the analyst to see.
+    boundary_doubt = models.BooleanField(default=False)
+    status_as_read = models.CharField(max_length=16, blank=True)
     details = models.TextField(blank=True)
     cis_controls = models.TextField(blank=True)
     # A check whose details the script wrote to a file of its own.
@@ -78,6 +100,13 @@ class BenchmarkCheck(models.Model):
     review_note = models.TextField(blank=True)
     reviewed_by = models.CharField(max_length=150, blank=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    # A decision made on this check in the file this one replaced, where the
+    # script's evidence has changed since. It is shown to the analyst and is
+    # not the check's status: only saving a decision again makes it one.
+    prior_status = models.CharField(max_length=16, blank=True)
+    prior_note = models.TextField(blank=True)
+    prior_by = models.CharField(max_length=150, blank=True)
+    prior_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["result_file_id", "position"]
@@ -125,6 +154,14 @@ class BenchmarkCheckEvent(models.Model):
     note = models.TextField(blank=True)
     by = models.CharField(max_length=150, blank=True)
     at = models.DateTimeField(auto_now_add=True)
+    # Which row of which file the event is about, and for a decision moved
+    # from one file to the next, which row of which file it came from. The
+    # digest and the row number say so after the file itself is gone. Empty
+    # on events written before these were kept.
+    file_sha256 = models.CharField(max_length=64, blank=True)
+    position = models.PositiveIntegerField(null=True, blank=True)
+    from_file_sha256 = models.CharField(max_length=64, blank=True)
+    from_position = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         ordering = ["id"]

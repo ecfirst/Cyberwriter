@@ -1601,17 +1601,23 @@ class Section7ViewTests(TestCase):
             area = response.json()["workbook_data"]["endpoint"]
             self.assertEqual(area["endpoint_mode"], "cloud")
             self.assertEqual(area["cloud"], EXPECTED_CLOUD)
+            # Open wireless history is not collected in cloud mode, so the
+            # figure typed in AD mode is no total there. The row keeps it.
             self.assertEqual(
                 area["endpoint_totals"],
-                {"total_computers": 10, "audited_computers": 8, "systems_ood": 2, "open_wifi": 1},
+                {"total_computers": 10, "audited_computers": 8, "systems_ood": 2, "open_wifi": None},
             )
             self.assertEqual(area["domains"][0]["domain"], "hq.test")
+            self.assertEqual(area["domains"][0]["open_wifi"], 1)
 
             response = self.post_json(project, {"areas": {"endpoint": {"domains": [domain], "endpoint_mode": "ad"}}})
             area = response.json()["workbook_data"]["endpoint"]
             self.assertEqual(area["endpoint_mode"], "ad")
             self.assertEqual(area["cloud"], EMPTY_CLOUD)
-            self.assertEqual(area["endpoint_totals"]["total_computers"], 10)
+            self.assertEqual(
+                area["endpoint_totals"],
+                {"total_computers": 10, "audited_computers": 8, "systems_ood": 2, "open_wifi": 1},
+            )
 
     def test_a_cloud_native_scope_fills_the_cloud_mode(self):
         project = ca_project(preset="Cloud-Native")

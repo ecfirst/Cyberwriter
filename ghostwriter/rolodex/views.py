@@ -217,7 +217,12 @@ from ghostwriter.rolodex.scoring.apply import (
     ensure_report_card_provenance,
 )
 from ghostwriter.rolodex.scoring.context import build_scoring_context
-from ghostwriter.rolodex.scoring.endpoint_cloud import endpoint_wifi_assessed
+from ghostwriter.rolodex.scoring.benchmarks import platforms_of_project, scope_cloud_config
+from ghostwriter.rolodex.scoring.endpoint_cloud import (
+    endpoint_wifi_assessed,
+    project_wifi_assessed,
+    scope_endpoint_metrics,
+)
 from ghostwriter.rolodex.password_scope import (
     CRACKING_AREA_KEYS,
     CRACKING_POLICY_KEYS,
@@ -556,7 +561,19 @@ def _build_ai_review_prompt(
                 for domain_key, entry in metrics.items()
                 if domain_key not in ENDPOINT_PROMPT_EXCLUDED_KEYS
             }
-        payload: Any = metrics if isinstance(metrics, Mapping) and metrics else {"note": "No endpoint metrics provided."}
+        # Open wireless history is read from domain-joined computers only.
+        # In cloud mode a count kept from an earlier mode is not sent, and
+        # the request says so, so no conclusion is drawn about it.
+        wifi_assessed = project_wifi_assessed(project, workbook)
+        if not wifi_assessed:
+            metrics = scope_endpoint_metrics(metrics, False)
+        payload: Any = (
+            dict(metrics) if isinstance(metrics, Mapping) and metrics else {"note": "No endpoint metrics provided."}
+        )
+        if not wifi_assessed:
+            payload["open_wifi_note"] = (
+                "Open wireless network history was not collected for this assessment. Say nothing about it."
+            )
         details = json.dumps(_attach_risk(payload), indent=2, default=str)
     elif normalized_key == "snmp":
         snmp_data = workbook.get("snmp") if isinstance(workbook, Mapping) else {}
@@ -667,6 +684,10 @@ def _build_ai_review_prompt(
             cloud_provider = general_section.get("cloud_provider")
 
         cloud_config = workbook.get("cloud_config") if isinstance(workbook, Mapping) else {}
+        if getattr(project, "is_ca_model", False) and isinstance(cloud_config, Mapping):
+            # Counts of the platforms in scope only: no platform that was
+            # taken out of scope, no tenant's or file's name, no analyst's.
+            cloud_config = scope_cloud_config(cloud_config, platforms_of_project(project), counts_only=True)
         grades = workbook.get("external_internal_grades") if isinstance(workbook, Mapping) else {}
         cloud_section = grades.get("cloud") if isinstance(grades, Mapping) else {}
         cloud_grade = cloud_section.get("cloud_management") if isinstance(cloud_section, Mapping) else {}

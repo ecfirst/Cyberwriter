@@ -12,7 +12,12 @@ What differs from those workbooks, on purpose:
 * the counts are written as numbers, not as formulas over the tabs;
 * the columns that told an analyst which file to paste where are left out;
 * a tab is written only for an area a result file was uploaded for;
-* the pie is flat (the library has no three-dimensional pie).
+* the pie is flat (the library has no three-dimensional pie);
+* the summary has a completeness block the hand-filled workbooks had no need
+  of: how many checks the files hold, how many have a final status, and what
+  the workbook does not cover (areas with no result file, checks nobody has
+  decided, long details not supplied). The three counted statuses and both
+  charts leave undecided checks out, so the block and the chart titles say so.
 
 Every text cell is written as a string, with formulas and links switched
 off: nothing a script copied from a tenant can turn into a formula.
@@ -22,7 +27,7 @@ from __future__ import annotations
 
 # Standard Libraries
 import io
-import re
+import math
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 # Django Imports
@@ -35,6 +40,8 @@ from xlsxwriter.workbook import Workbook
 
 # Ghostwriter Libraries
 from ghostwriter.rolodex import benchmark_catalog as catalog
+from ghostwriter.rolodex import benchmark_results as results
+from ghostwriter.rolodex.benchmark_results import clean_file_part, unique_name
 from ghostwriter.rolodex.models_benchmarks import (
     STATUS_COMPLIANT,
     STATUS_MANUAL,
@@ -77,13 +84,18 @@ MAX_CELL_CHARS = 32000
 CELL_CUT_MARKER = "\n[The text is longer than a cell holds and is cut here.]"
 FOOTER = '&C&"-,Bold"&16© All Rights Reserved | Confidential | ecfirst | {year} | www.ecfirst.com'
 _NOT_XML = (0xFFFE, 0xFFFF)
-_FILE_NAME_UNSAFE_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+# How many characters of the summary's notes fit on a line across the table's columns.
+NOTE_LINE_CHARS = 68
+NOTE_LINE_HEIGHT = 15
 
-
-def clean_file_part(text: Any) -> str:
-    """A run's name as part of a file name."""
-
-    return " ".join(_FILE_NAME_UNSAFE_RE.sub(" ", str(text or "")).split())[:120]
+__all__ = [
+    "build_benchmark_workbook",
+    "build_run_bundle",
+    "clean_file_part",
+    "unique_name",
+    "workbook_file_name",
+    "workbook_stem",
+]
 
 
 def client_name(project: Any) -> str:
@@ -151,6 +163,10 @@ class _Formats:
         self.value = workbook.add_format(dict(base, align="left", border=1))
         self.header = workbook.add_format(dict(base, bold=True, font_color="#FFFFFF", bg_color=BRAND_BLUE))
         self.cell = workbook.add_format(dict(base, text_wrap=True, valign="top"))
+        self.note = workbook.add_format(dict(base, text_wrap=True, valign="top", border=1))
+        self.warning = workbook.add_format(
+            dict(base, text_wrap=True, valign="top", border=1, bold=True, bg_color="#FFEB9C", font_color="#9C5700")
+        )
         self.status = {
             status: workbook.add_format(dict(base, bg_color=fill, font_color=font))
             for status, (fill, font) in STATUS_COLORS.items()
@@ -259,6 +275,40 @@ def _summary_benchmarks_layout(sheet: Any, formats: _Formats, model: Mapping[str
     }
 
 
+def _write_completeness(sheet: Any, formats: _Formats, model: Mapping[str, Any], row: int, last_column: int) -> int:
+    """Write what the counts above cover and what they leave out. Returns the last row used.
+
+    The three statuses of the table and the charts count decided checks
+    only. This block gives the whole: every check of the result files, how
+    many have a final status, how many are still Unknown or Manual, and
+    what the workbook does not hold. Figures are numbers, never formulas.
+    """
+
+    counts = model.get("counts") or {}
+    total = int(model.get("total") or 0)
+    sheet.merge_range(row, 8, row, last_column, "Completeness", formats.table_header)
+    figures = (
+        ("Checks in the result files", total),
+        ("Checks with a final status", int(model.get("decided") or 0)),
+        ("Unknown, no final status", int(counts.get("unknown") or 0)),
+        ("Manual, no final status", int(counts.get("manual") or 0)),
+    )
+    for label, value in figures:
+        row += 1
+        sheet.merge_range(row, 8, row, last_column - 1, label, formats.table_text)
+        sheet.write_number(row, last_column, value, formats.table_number)
+    lines = list(model.get("coverage") or [])
+    if not lines:
+        lines = [f"All {total} checks have a final status, and every area of this workbook has its result file."]
+    for line in lines:
+        row += 1
+        text = _cell_text(line)
+        fmt = formats.warning if model.get("coverage") else formats.note
+        sheet.merge_range(row, 8, row, last_column, text, fmt)
+        sheet.set_row(row, NOTE_LINE_HEIGHT * max(1, math.ceil(len(text) / NOTE_LINE_CHARS)))
+    return row
+
+
 def _write_summary(workbook: Workbook, formats: _Formats, project: Any, model: Mapping[str, Any]) -> None:
     sheet = workbook.add_worksheet(SUMMARY_SHEET)
     platform: catalog.BenchmarkPlatform = model["platform"]
@@ -294,6 +344,11 @@ def _write_summary(workbook: Workbook, formats: _Formats, project: Any, model: M
     else:
         table = _summary_areas_layout(sheet, formats, model)
 
+    table["end"] = _write_completeness(sheet, formats, model, table["end"] + 2, table["last_column"])
+    # Both charts count decided checks only. With any undecided, their titles say what they are a share of.
+    undecided = int(model.get("unresolved") or 0)
+    decided_of = f" ({int(model.get('decided') or 0)} of {int(model.get('total') or 0)} checks decided)"
+
     pie = workbook.add_chart({"type": "pie"})
     pie.add_series(
         {
@@ -304,7 +359,7 @@ def _write_summary(workbook: Workbook, formats: _Formats, project: Any, model: M
             "data_labels": {"value": True},
         }
     )
-    pie.set_title({"name": "Compliance Status"})
+    pie.set_title({"name": "Compliance Status" + (decided_of if undecided else "")})
     pie.set_legend({"position": "bottom"})
     pie.set_size({"width": 470, "height": 285})
     sheet.insert_chart(2, 0, pie, {"x_offset": 1, "y_offset": 1, "object_position": 2})
@@ -322,7 +377,7 @@ def _write_summary(workbook: Workbook, formats: _Formats, project: Any, model: M
                 "gap": 150,
             }
         )
-    bars.set_title({"name": table["title"]})
+    bars.set_title({"name": table["title"] + (" (decided checks only)" if undecided else "")})
     bars.set_legend({"position": "bottom"})
     # On a bar chart the categories run up the side: listed from the top, as the table is.
     bars.set_x_axis({"reverse": True})
@@ -359,43 +414,32 @@ def build_benchmark_workbook(project: Any, model: Mapping[str, Any]) -> bytes:
     return output.getvalue()
 
 
-def unique_name(name: str, taken: set) -> str:
-    """``name``, or ``name`` with a number before its extension when the bundle holds it already.
+def build_run_bundle(
+    project: Any,
+    definition: Any,
+    platform_key: str,
+    run: str,
+    *,
+    several: bool,
+    taken: Optional[set] = None,
+) -> Optional[Tuple[str, bytes, List[Tuple[str, bytes]], Dict[str, Any]]]:
+    """Build one run's workbook and the files delivered beside it.
 
-    Names are compared without regard to case, as the file systems a bundle
-    is unpacked on compare them. ``taken`` is added to.
-    """
-
-    stem, dot, extension = name.rpartition(".")
-    if not dot:
-        stem, extension = name, ""
-    candidate = name
-    number = 1
-    while candidate.lower() in taken:
-        number += 1
-        candidate = f"{stem} ({number}){dot}{extension}"
-    taken.add(candidate.lower())
-    return candidate
-
-
-def external_file_names(stem: str, model: Mapping[str, Any], taken: Optional[set] = None) -> List[Tuple[str, bytes]]:
-    """The long-details files of a run, named to sit beside its workbook.
-
-    A file held for several checks is written once. Two files whose names
-    come to the same thing are both kept, the second with a number.
+    Returns the workbook's name, its bytes, the companion files (name and
+    bytes) and the model it was written from, or ``None`` when the run holds
+    nothing. The names are settled first, against ``taken`` (the names the
+    bundle already holds, added to): the workbook's own, then each companion
+    file's, and only then is a cell written, so what a cell quotes is the
+    name of the file that sits beside the workbook.
     """
 
     taken = taken if taken is not None else set()
-    files: List[Tuple[str, bytes]] = []
-    written: Dict[str, bytes] = {}
-    for name, text in model.get("external") or []:
-        base, dot, extension = str(name or "").rpartition(".")
-        if not dot or len(extension) > 8:
-            base, extension = str(name or ""), "txt"
-        clean = f"{clean_file_part(base) or 'details'}.{clean_file_part(extension) or 'txt'}"
-        content = str(text).encode("utf-8")
-        if written.get(clean.lower()) == content:
-            continue
-        written.setdefault(clean.lower(), content)
-        files.append((unique_name(f"{stem} - {clean}", taken), content))
-    return files
+    names = set(taken)
+    file_name = unique_name(f"{workbook_stem(project, definition, run, several)}.xlsx", names)
+    model = results.report_model(project, platform_key, run, stem=file_name[: -len(".xlsx")], taken=names)
+    if model is None or not model["benchmarks"]:
+        return None
+    content = build_benchmark_workbook(project, model)
+    companions = results.companion_files(model)
+    taken.update(names)
+    return file_name, content, companions, model

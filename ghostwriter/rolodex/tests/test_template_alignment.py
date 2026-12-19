@@ -218,11 +218,14 @@ class PskReportValueTests(SimpleTestCase):
 
     def test_a_network_the_client_excluded_is_marked_and_the_others_are_not(self):
         capture = [
-            {"SSID": " Clinic-Staff ", "Capture": "none", "Method": "listen", "Note": "Client  Excluded; no device seen"},
+            {"SSID": "Clinic-Staff", "Capture": "none", "Method": "listen", "Note": "Client  Excluded; no device seen"},
             {"SSID": "Clinic-Lab", "Capture": "handshake", "Method": "disconnect", "Note": "protected management frames"},
         ]
         networks = self.networks(capture)
         self.assertIs(networks["Clinic-Staff"]["psk_disconnect_excluded"], True)
+        # A space at either end is part of a network's name: " Clinic-Staff " is another network.
+        capture[0]["SSID"] = " Clinic-Staff "
+        self.assertIsNone(self.networks(capture)["Clinic-Staff"]["psk_disconnect_excluded"])
         self.assertIs(networks["Clinic-Lab"]["psk_disconnect_excluded"], False)
 
     def test_the_capture_log_keeps_no_column_that_could_hold_a_key(self):

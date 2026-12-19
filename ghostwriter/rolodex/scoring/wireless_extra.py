@@ -90,6 +90,7 @@ PSK_CRACK = UploadSpec(
     ),
     file_hint="<client>_PSK-Crack.csv",
     flag="psk_crack",
+    exact_headers=("SSID",),
     help_text="Written by psk_crack.sh on the survey device. The file never holds a key.",
     cell_rules={
         "Capture": CellRule("choice", PSK_CAPTURES),
@@ -120,6 +121,7 @@ PSK_CAPTURE = UploadSpec(
         "DisconnectsSent": CellRule("count"),
     },
     free_text_headers=("Note",),
+    exact_headers=("SSID",),
 )
 # How the capture tool notes a network the client excluded from disconnection.
 PSK_CLIENT_EXCLUDED_NOTE = "client excluded"
@@ -357,9 +359,19 @@ def psk_tier_label(value: Any) -> Optional[str]:
 
 
 def _network_name(value: Any) -> str:
-    """A network's name as both files write it. Names are case-sensitive."""
+    """A network's name exactly as both files write it.
 
-    return str(value or "").strip()
+    The tools key a network on the bytes of its name (``psk_helper.py``,
+    ``ssid_key``) and write it to both files untouched, so nothing is
+    trimmed or folded here: case and a space at either end are part of the
+    name. Only an empty cell is no name.
+    """
+
+    return value if isinstance(value, str) else ("" if value is None else str(value))
+
+
+def _spaced_name(name: str) -> bool:
+    return bool(name) and name != name.strip()
 
 
 def psk_capture_exclusions(artifacts: Mapping[str, Any]) -> Optional[Dict[str, bool]]:
@@ -396,11 +408,15 @@ def _psk_values(
     unknown = 0
     exclusions = psk_capture_exclusions(artifacts)
     unmatched = 0
+    spaced = 0
     for row in upload_rows(artifacts, PSK_CRACK):
         # Blank unless the capture log has a row for this very network.
-        excluded = None if exclusions is None else exclusions.get(_network_name(row.get("SSID")))
+        name = _network_name(row.get("SSID"))
+        excluded = None if exclusions is None or not name else exclusions.get(name)
         if exclusions is not None and excluded is None:
             unmatched += 1
+        if _spaced_name(name):
+            spaced += 1
         captured = norm(row.get("Capture"))
         method = norm(row.get("Method"))
         cracked = _PSK_RESULTS.get(norm(row.get("Result")))
@@ -409,7 +425,8 @@ def _psk_values(
         tier = _text(row.get("Tier"), 40) or None
         networks.append(
             {
-                "ssid": _text(row.get("SSID")),
+                # As written: the name is the network's identity.
+                "ssid": name[:255],
                 "crypt": _text(row.get("Crypt"), 64),
                 "psk_captured": captured if captured in PSK_CAPTURES else None,
                 "psk_method": method if method in PSK_METHODS else None,
@@ -434,6 +451,11 @@ def _psk_values(
         warnings.append(
             f"{unmatched} network(s) in the cracking results have no row in the capture log, so whether the "
             "client excluded them from disconnection is not known. Names are matched exactly as written."
+        )
+    if spaced:
+        warnings.append(
+            f"{spaced} network name(s) in the cracking results begin or end with a space. The space is part of "
+            "the name: such a network is matched only to a capture log row written the same way."
         )
     recovered: Optional[int] = sum(1 for network in networks if network["psk_cracked"] == PSK_RECOVERED)
     if networks and unknown == len(networks):

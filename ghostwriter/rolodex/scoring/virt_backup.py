@@ -29,6 +29,7 @@ raises no CAP entry, whatever overrides are stored.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -685,12 +686,43 @@ def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _mgmt_exposure(address: str, exposed: Optional[Set[str]], complete: bool) -> Optional[str]:
+def canonical_address(value: Any) -> Optional[str]:
+    """Return an IP address in the one form every way of writing it shares, or ``None``.
+
+    ``2001:db8:0:0:0:0:0:1``, ``2001:DB8::1`` and ``2001:db8::1`` are one
+    address, and so are ``::ffff:10.0.0.5`` and ``10.0.0.5`` (the same host
+    reached over either protocol). A zone (``fe80::1%eth0``) stays part of
+    the address: the same link-local address on two links is two systems.
+    Text that is not an address (a host name, a range, a typing slip) has
+    no form here. Host names are never matched.
+    """
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return str(address).lower()
+
+
+def _address_key(value: Any) -> str:
+    """What one system is counted under: its address in canonical form, else the text as written."""
+
+    return canonical_address(value) or _text(value).lower()
+
+
+def _mgmt_exposure(address: Optional[str], exposed: Optional[Set[str]], complete: bool) -> Optional[str]:
     """Return Yes, No or nothing for one system against the exposure file.
 
-    The two files are joined on the address alone. "No" is said only where a
-    match could have been found: the system has an address and every row of
-    the exposure file has one. Anything else is not known, not "not exposed".
+    The two files are joined on the address alone, in its canonical form.
+    "No" is said only where a match could have been found: the system has a
+    valid address and every row of the exposure file has one too. Anything
+    else is not known, not "not exposed".
     """
 
     if exposed is None or not address:
@@ -775,7 +807,8 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
             inventory_unrecognised += 1
         else:
             values["system"] = _text(row.get("Hostname")) or _text(row.get("IP"))
-            values["address"] = _text(row.get("IP")).lower()
+            # ``None`` for a blank cell and for text that is not an address.
+            values["address"] = canonical_address(row.get("IP"))
             read.append(values)
     unrecognised = inventory_unrecognised
     confident = [values for values in read if values["confident"]]
@@ -832,7 +865,7 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
                 continue
             if kev == "yes" and use == "known":
                 # A row with no address still shows one system: it is not dropped.
-                ransomware.add(_text(row.get("IP")).lower())
+                ransomware.add(_address_key(row.get("IP")))
         out["kev_ransomware_assets"] = len(ransomware)
 
     out["exposure_checked"] = _yes_no(exposure_present)
@@ -844,7 +877,7 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
             if row_score is not None:
                 row_scores.append(row_score)
         out["exposure_rows"] = len(exposure_rows)
-        out["exposed_assets"] = len({_text(row.get("IP")) for row in exposure_rows if _text(row.get("IP"))})
+        out["exposed_assets"] = len({_address_key(row.get("IP")) for row in exposure_rows if _text(row.get("IP"))})
         out["exposure_max_score"] = max(row_scores) if row_scores else None
         out["exposure_unrecognised_rows"] = len(exposure_rows) - len(row_scores)
         unrecognised += len(exposure_rows) - len(row_scores)
@@ -854,7 +887,10 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
         exposed: Optional[Set[str]] = None
         complete = True
         if exposure_present:
-            addresses = [_text(row.get("IP")).lower() for row in upload_rows(artifacts, EXPOSURE)]
+            # A row whose address is blank or cannot be read names a system
+            # nobody can match, so the file no longer shows which systems
+            # are *not* exposed.
+            addresses = [canonical_address(row.get("IP")) for row in upload_rows(artifacts, EXPOSURE)]
             exposed = {address for address in addresses if address}
             complete = all(addresses)
         out[MGMT_ROWS_FIELD] = _mgmt_report_rows(confident, exposed, complete)
@@ -865,13 +901,14 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
             if unmatched:
                 warnings.append(
                     f"{_plural(unmatched, 'management system')} in the inventory "
-                    f"{'has' if unmatched == 1 else 'have'} no IP address, so the exposure file cannot say whether "
+                    f"{'has' if unmatched == 1 else 'have'} no IP address, or one that cannot be read as an "
+                    "address, so the exposure file cannot say whether "
                     f"{'it is' if unmatched == 1 else 'they are'} exposed. The report leaves that blank."
                 )
             if not complete:
                 warnings.append(
-                    "The exposure file has rows with no IP address. A system it does not name is left blank "
-                    'in the report, not shown as "No".'
+                    "The exposure file has rows with no IP address, or one that cannot be read as an address. "
+                    'A system it does not name is left blank in the report, not shown as "No".'
                 )
         if out[MGMT_ROWS_OMITTED_FIELD]:
             warnings.append(

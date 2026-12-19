@@ -82,3 +82,44 @@ test('counts name what is left to decide only when something is', () => {
   );
   assert.equal(cards.benchmarkCounts(undefined), '0 compliant, 0 not compliant, 0 N/A');
 });
+
+test('a row not read with certainty says so, with the status that was read', () => {
+  assert.equal(review.doubtLine({boundary_doubt: false, status_as_read: 'Compliant'}), '');
+  assert.equal(review.doubtLine(null), '');
+  const line = review.doubtLine({boundary_doubt: true, status_as_read: 'Compliant'});
+  assert.match(line, /could not be read with certainty/);
+  assert.match(line, /status read from it was Compliant/);
+  assert.match(line, /held as Unknown/);
+  assert.doesNotMatch(review.doubtLine({boundary_doubt: true, status_as_read: ''}), /status read/);
+});
+
+test('an earlier decision is offered in words and is never the status', () => {
+  assert.equal(review.priorLine({prior_status: ''}), '');
+  const line = review.priorLine({
+    prior_status: 'Compliant',
+    prior_by: 'A. Analyst',
+    prior_at: '2026-12-01T10:00:00+00:00',
+    prior_note: 'Reviewed the list',
+  });
+  assert.match(line, /^Decided as Compliant by A\. Analyst on 2026-12-01, before the result file was replaced/);
+  assert.match(line, /was not carried over\. The note was: Reviewed the list$/);
+  assert.match(review.priorLine({prior_status: 'N/A'}), /not carried over\.$/);
+  // Offering it sends nothing: the row is as untouched as any other.
+  const check = {
+    id: 9, review_status: '', review_note: '', prior_status: 'Compliant', prior_note: 'Reviewed the list',
+  };
+  assert.deepEqual(review.reviewEntry(check, '', '', FINAL), {skip: true});
+});
+
+test('a check whose details are in a file says whether the file is held', () => {
+  assert.deepEqual(review.detailsFileState({wants_details_file: false}), {owed: false, text: ''});
+  const owed = review.detailsFileState({
+    wants_details_file: true, has_details_file: false, external_file_name: 'x.txt',
+  });
+  assert.equal(owed.owed, true);
+  assert.match(owed.text, /has not been uploaded/);
+  assert.deepEqual(
+    review.detailsFileState({wants_details_file: true, has_details_file: true, external_file_name: 'EC2.txt'}),
+    {owed: false, text: 'From EC2.txt:'}
+  );
+});

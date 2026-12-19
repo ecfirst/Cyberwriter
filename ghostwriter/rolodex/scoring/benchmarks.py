@@ -10,7 +10,7 @@ and the database benchmark add-on keeps one row per instance in
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ghostwriter.rolodex.benchmark_catalog import MAX_FILES_PER_UPLOAD, default_benchmark_title, platform_summary
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number
@@ -122,9 +122,11 @@ def parse_cis_refs(value: Any) -> List[str]:
     else:
         parts = []
     refs: List[str] = []
+    seen: Set[str] = set()
     for part in parts:
         ref = part.strip()
-        if ref and ref not in refs:
+        if ref and ref not in seen:
+            seen.add(ref)
             refs.append(ref)
     return refs
 
@@ -241,14 +243,46 @@ def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> Lis
                     f"{run.get('run')}: no result file for {', '.join(str(label) for label in missing)} "
                     f"({benchmark.get('name')}). Those areas are left out of the workbook."
                 )
+        without = [str(name) for name in run.get("benchmarks_without_files") or []]
+        if without and run.get("benchmarks"):
+            warnings.append(
+                f"{run.get('run')}: no result file at all for {', '.join(without)}. If those benchmarks were "
+                "assessed, upload their files; the workbook says it holds no results for them."
+            )
     external = int(results.get("external_missing") or 0)
     if external:
         warnings.append(
             f'{external} check(s) say "See external results" and their .txt file is not uploaded.'
         )
-    unread = int(results.get("unread_statuses") or 0)
-    if unread:
-        warnings.append(f"{unread} check(s) carried a status the scripts do not write and are held as Unknown.")
+    # What the files' reader was unsure of. It is kept with each file, so it
+    # is said here every time the card is drawn, not only when the file arrives.
+    notes = results.get("parse_notes")
+    doubtful = int(results.get("doubtful_checks") or 0)
+    if doubtful:
+        warnings.append(
+            f"{doubtful} check(s) could not be read with certainty from their result file and are held as "
+            "Unknown. Compare them with the script's file in Review checks and decide them."
+        )
+    if isinstance(notes, Mapping):
+        if int(notes.get("embedded_lines") or 0) or int(notes.get("stray_lines") or 0):
+            warnings.append(
+                "Some lines of the result files look like checks and were kept inside the details of another "
+                "check. Compare the number of checks with the script's files."
+            )
+        if int(notes.get("unread_statuses") or 0):
+            warnings.append(
+                f"{int(notes['unread_statuses'])} check(s) carried a status the scripts do not write and are "
+                "held as Unknown."
+            )
+        if int(notes.get("odd_rows") or 0):
+            warnings.append(f"{int(notes['odd_rows'])} check(s) are not laid out as the scripts write them.")
+        if int(notes.get("cut_rows") or 0):
+            warnings.append(f"{int(notes['cut_rows'])} check(s) were longer than Cyberwriter keeps and were cut.")
+    elif int(results.get("unread_statuses") or 0):
+        warnings.append(
+            f"{int(results['unread_statuses'])} check(s) carried a status the scripts do not write and are "
+            "held as Unknown."
+        )
     if int(results.get("level2_rows") or 0) and entry.get("cis_level") == "1":
         warnings.append(
             "The results hold Level 2 checks and the level assessed is Level 1. Check the level, or upload a "
@@ -332,6 +366,106 @@ def derive_cloud_benchmarks(
     same_platforms = covered["pass"] == covered["fail"]
     updates["checked"] = checked_total(totals["pass"], totals["fail"]) if same_platforms else None
     return updates
+
+
+# What a run's entry says about who uploaded a file and which row of the
+# database holds it. It is for the card, and is in no report or AI input.
+_ANALYST_KEYS = frozenset({"uploaded_by", "uploaded_at", "file_id"})
+
+
+def platforms_of_project(project: Any) -> List[str]:
+    """Return the cloud platforms in a project's scope as it stands now, in the fixed order."""
+
+    from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+
+    in_scope = {definition.option_id for definition in definitions_in_scope(project)}
+    return [platform for platform in PLATFORMS if f"cloud.{platform}" in in_scope]
+
+
+def _without_analyst_keys(value: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return value
+    if isinstance(value, Mapping):
+        return {
+            key: _without_analyst_keys(item, depth + 1) for key, item in value.items() if key not in _ANALYST_KEYS
+        }
+    if isinstance(value, list):
+        return [_without_analyst_keys(item, depth + 1) for item in value]
+    return value
+
+
+def scope_benchmark_summary(summary: Any, in_scope: Any) -> Any:
+    """Return the result files' summary for the platforms in scope, without who uploaded what.
+
+    Results held for a platform taken out of scope are not a result of this
+    assessment: nothing of them is in the copy, not a tenant's name, not a
+    file's name and not a count.
+    """
+
+    if not isinstance(summary, Mapping):
+        return summary
+    wanted = set(in_scope or ())
+    return {key: _without_analyst_keys(value) for key, value in summary.items() if key in wanted}
+
+
+def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False) -> Any:
+    """Return the cloud benchmark area as a report may read it, on a copy.
+
+    Only the platforms in scope are in it. The list of benchmarks and the
+    sums over the platforms are worked out again from those, so a platform
+    taken out of scope is in neither, and with no platform left in scope
+    there is no list and no sum. This does not depend on a rebuild having
+    run since the scope changed, and it changes nothing that is stored.
+
+    ``counts_only`` also leaves out each platform's tenants and accounts,
+    their files and the notes for the analyst: what an AI request is given.
+    """
+
+    if not isinstance(area, Mapping):
+        return area
+    wanted = [platform for platform in PLATFORMS if platform in set(in_scope or ())]
+    scoped: Dict[str, Any] = dict(area)
+    stored = area.get("platforms")
+    platforms: Dict[str, Any] = {}
+    if isinstance(stored, Mapping):
+        for platform in wanted:
+            entry = stored.get(platform)
+            if not isinstance(entry, Mapping):
+                continue
+            entry = _without_analyst_keys(entry)
+            if counts_only:
+                entry = {key: value for key, value in entry.items() if key not in ("runs", "result_warnings")}
+            platforms[platform] = entry
+        scoped["platforms"] = platforms
+    listed = area.get("benchmarks")
+    benchmarks = [
+        dict(entry)
+        for entry in (listed if isinstance(listed, list) else [])
+        if isinstance(entry, Mapping) and entry.get("platform") in wanted
+    ]
+    if isinstance(listed, list):
+        scoped["benchmarks"] = benchmarks
+    removed = isinstance(stored, Mapping) and any(platform not in wanted for platform in stored)
+    removed = removed or (isinstance(listed, list) and len(benchmarks) != len(listed))
+    if removed:
+        # The sums the area holds were added up over platforms that are no
+        # longer all in scope.
+        covered = {
+            key: [entry.get("platform") for entry in benchmarks if entry.get(key) is not None]
+            for key in ("pass", "fail")
+        }
+        for key in ("pass", "fail"):
+            counts = [entry[key] for entry in benchmarks if entry.get(key) is not None]
+            scoped[key] = sum(counts) if counts else None
+        any_count = bool(covered["pass"] or covered["fail"])
+        scoped["incomplete_platforms"] = [
+            PLATFORM_LABELS[entry["platform"]]
+            for entry in benchmarks
+            if any_count and (entry.get("pass") is None or entry.get("fail") is None)
+        ]
+        same = covered["pass"] == covered["fail"]
+        scoped["checked"] = checked_total(scoped["pass"], scoped["fail"]) if same else None
+    return scoped
 
 
 def derive_system_configuration(

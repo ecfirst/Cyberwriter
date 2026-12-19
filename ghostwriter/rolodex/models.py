@@ -2091,7 +2091,12 @@ class Project(models.Model):
         if self.is_ca_model and self.pk:
             from ghostwriter.rolodex import benchmark_results
 
-            benchmark_summary = benchmark_results.summary(self)
+            # Only for the platforms in scope now. What is held for a
+            # platform taken out of scope stays in its tables, for a return
+            # to that scope, and is in no summary, card, score or report.
+            from ghostwriter.rolodex.scoring.benchmarks import platforms_of_project
+
+            benchmark_summary = benchmark_results.summary(self, platforms=platforms_of_project(self))
             if benchmark_summary:
                 artifacts[benchmark_results.SUMMARY_KEY] = benchmark_summary
 

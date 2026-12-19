@@ -395,6 +395,10 @@ class BenchmarkCheckEventAdmin(admin.ModelAdmin):
         "from_status",
         "to_status",
         "note",
+        "file_sha256",
+        "position",
+        "from_file_sha256",
+        "from_position",
         "by",
         "at",
     )

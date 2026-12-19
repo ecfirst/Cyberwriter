@@ -308,6 +308,11 @@ def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> L
         areas = int(results.get("missing_areas") or 0)
         if areas:
             missing.append(f"{platform.label} benchmark: {areas} area(s) with no result file")
+        doubtful = int(results.get("doubtful_checks") or 0)
+        if doubtful:
+            missing.append(
+                f"{platform.label} benchmark: {doubtful} check(s) not read with certainty from the result file"
+            )
     if "internal.db_benchmark" in in_scope:
         missing.append(DB_BENCHMARK_EVIDENCE_LINE)
     return missing

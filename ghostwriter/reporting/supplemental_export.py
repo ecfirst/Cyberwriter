@@ -16,6 +16,8 @@ from django.utils.text import get_valid_filename
 from xlsxwriter.workbook import Workbook
 
 from ghostwriter.rolodex.data_parsers import NEXPOSE_UPLOAD_REQUIREMENTS_BY_SLUG
+from ghostwriter.rolodex.password_scope import password_cracking_in_scope
+from ghostwriter.rolodex.scoring.endpoint_cloud import project_wifi_assessed
 from ghostwriter.rolodex.workbook import (
     CLOUD_MANAGEMENT_REQUIREMENT_SLUG,
     IAM_MANAGEMENT_REQUIREMENT_SLUG,
@@ -136,6 +138,18 @@ def build_share_findings_export(project) -> Tuple[str, bytes, int]:
     return file_name, output.getvalue(), row_count
 
 
+class SupplementalBuildError(Exception):
+    """A document the bundle owes could not be built, so no bundle is returned.
+
+    ``documents`` names what failed, in words a user can be shown: the
+    platform and the tenant or account, never the error's own text.
+    """
+
+    def __init__(self, documents: Sequence[str]):
+        self.documents = [str(name) for name in documents]
+        super().__init__("Could not build: " + "; ".join(self.documents))
+
+
 class SupplementalDocumentBuilder:
     """Create supplemental XLSX documents based on ``project.data_artifacts``."""
 
@@ -146,6 +160,9 @@ class SupplementalDocumentBuilder:
 
     def __init__(self, project):
         self.project = project
+        # Documents that are owed and could not be built, by name. ``build``
+        # raises once it has tried them all.
+        self.failures: List[str] = []
         self.artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
         self.client_name = getattr(getattr(project, "client", None), "name", "Client")
         data_files = getattr(project, "data_files", None)
@@ -188,6 +205,9 @@ class SupplementalDocumentBuilder:
         if is_ca_model:
             self._append_benchmark_workbooks(files)
 
+        if self.failures:
+            # Never a bundle that looks whole with a document missing.
+            raise SupplementalBuildError(self.failures)
         return files
 
     def _options_in_scope(self) -> set:
@@ -210,12 +230,7 @@ class SupplementalDocumentBuilder:
         has no detailed results to deliver, so it gets no workbook.
         """
 
-        from ghostwriter.reporting.benchmark_workbook import (
-            build_benchmark_workbook,
-            external_file_names,
-            unique_name,
-            workbook_stem,
-        )
+        from ghostwriter.reporting.benchmark_workbook import build_run_bundle
         from ghostwriter.rolodex import benchmark_catalog, benchmark_results
         from ghostwriter.rolodex.scoring import registry
 
@@ -225,29 +240,34 @@ class SupplementalDocumentBuilder:
         # Two tenants whose names differ only by case, or by a character a
         # file name cannot hold, still get a workbook each.
         taken = {name.lower() for name, _content in files}
-        for platform_key in benchmark_catalog.PLATFORMS:
+        for platform_key, platform in benchmark_catalog.PLATFORMS.items():
             option_id = f"cloud.{platform_key}"
             definition = registry.definition_by_id(option_id)
             if definition is None or option_id not in in_scope:
                 continue
             runs = benchmark_results.runs_of(self.project, platform_key)
             for run in runs:
-                model = benchmark_results.report_model(self.project, platform_key, run)
-                if model is None or not model["benchmarks"]:
-                    continue
-                stem = workbook_stem(self.project, definition, run, several=len(runs) > 1)
                 try:
-                    content = build_benchmark_workbook(self.project, model)
+                    built = build_run_bundle(
+                        self.project, definition, platform_key, run, several=len(runs) > 1, taken=taken
+                    )
                 except Exception:
+                    # A workbook that could not be written is a document the
+                    # bundle owes the client. It is named, so the bundle is
+                    # not handed over as if it were whole. The error's own
+                    # text stays in the log: it can quote a check.
                     logger.exception(
                         "Could not build the %s benchmark workbook for project %s",
                         platform_key,
                         getattr(self.project, "id", None),
                     )
+                    self.failures.append(f"{platform.label} benchmark workbook ({run})")
                     continue
-                filename = unique_name(f"{stem}.xlsx", taken)
+                if built is None:
+                    continue
+                filename, content, companions, _model = built
                 files.append((filename, content))
-                files.extend(external_file_names(filename[: -len(".xlsx")], model, taken))
+                files.extend(companions)
 
     def _append_option_uploads(self, files: List[Tuple[str, bytes]]) -> None:
         """Add one workbook per scoping option holding the files uploaded on its card.
@@ -855,8 +875,12 @@ class SupplementalDocumentBuilder:
             f"{self.client_name} Detailed Firewall Vulnerability Findings.xlsx",
         )
 
+        # The workbook made from an Active Directory endpoint file lists the
+        # open wireless networks each computer joined. In cloud mode that is
+        # not evidence of this assessment, so the file kept from an earlier
+        # mode is not delivered. It stays stored for a return to that mode.
         endpoint_artifacts = self.artifacts.get("endpoint")
-        if isinstance(endpoint_artifacts, dict):
+        if isinstance(endpoint_artifacts, dict) and project_wifi_assessed(self.project):
             metrics_map = (
                 endpoint_artifacts.get("metrics")
                 if isinstance(endpoint_artifacts.get("metrics"), dict)
@@ -931,6 +955,10 @@ class SupplementalDocumentBuilder:
         return bytes(content)
 
     def _append_password_metrics(self, files: List[Tuple[str, bytes]]):
+        # Hashes and recovered passwords: delivered only when hash cracking
+        # is part of this assessment's scope (always on a tier project).
+        if not password_cracking_in_scope(self.project):
+            return
         password_payload = self.artifacts.get("password")
         if not isinstance(password_payload, dict):
             return

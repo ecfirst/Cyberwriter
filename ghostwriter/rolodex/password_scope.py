@@ -113,6 +113,21 @@ def scope_password_workbook(workbook_data: Any, in_scope: bool) -> Any:
     return scoped_workbook
 
 
+def mark_cracking_scope(workbook_data: Any, in_scope: bool) -> Any:
+    """Return the workbook with its scope marker set from the scope, on a copy when it differs.
+
+    The marker a report reads is the scope's answer, never one a page
+    posted or an earlier rebuild left.
+    """
+
+    area = workbook_data.get("password") if isinstance(workbook_data, Mapping) else None
+    if not isinstance(area, Mapping) or area.get(FLAG) is in_scope:
+        return workbook_data
+    marked = dict(workbook_data)
+    marked["password"] = dict(area, **{FLAG: in_scope})
+    return marked
+
+
 def blank_cracking_summary(section: Dict[str, Any]) -> None:
     """Blank the cracking strings and totals of a section being rebuilt, in place."""
 
@@ -192,6 +207,24 @@ def _without_cracking_issues(value: Any, depth: int = 0) -> Any:
             continue
         kept[key] = cleaned
     return kept
+
+
+# What the extracted hashes were read into: every row of the cracking file
+# (hashes and recovered passwords among its columns), the lists made from it
+# for each domain, and the counts of those lists.
+ARTIFACT_KEY = "password"
+
+
+def scope_password_artifacts(artifacts: Any, in_scope: bool) -> Any:
+    """Return the artifacts without the cracking file's contents when out of scope, on a copy.
+
+    Nothing of it is left for a report template to read: not the rows, not
+    the per-domain lists and not their counts. What is stored stays stored.
+    """
+
+    if in_scope or not isinstance(artifacts, Mapping) or ARTIFACT_KEY not in artifacts:
+        return artifacts
+    return {key: value for key, value in artifacts.items() if key != ARTIFACT_KEY}
 
 
 def scoped_response(

@@ -96,6 +96,137 @@ def scope_endpoint_summary(summary: Any, workbook_data: Any) -> Any:
     return scoped
 
 
+# Where else an open wireless figure is held, beside the summary above.
+WIFI_FIGURE = "open_wifi"
+WIFI_METRIC_KEYS = ("wifi_count",)
+WIFI_CAP_ISSUES = ("Systems connecting to Open WiFi networks",)
+# The workbook made from an Active Directory endpoint file. It has a sheet of
+# the open networks each computer joined, so it goes where the figures go.
+AD_WORKBOOK_KEYS = ("xlsx", "xlsx_base64", "xlsx_filename")
+
+
+def project_wifi_assessed(project: Any, workbook_data: Any = None) -> bool:
+    """Whether open wireless history is a result of this project's assessment, as it stands now.
+
+    The mode held with the workbook decides. Where none is held yet (a
+    project that was never rebuilt in the new model), the mode the scope
+    gives does, so a cloud-only scope is not read as Active Directory.
+    """
+
+    if workbook_data is None:
+        workbook_data = getattr(project, "workbook_data", None)
+    area = workbook_data.get("endpoint") if isinstance(workbook_data, Mapping) else None
+    mode = str((area.get("endpoint_mode") if isinstance(area, Mapping) else None) or "").strip().lower()
+    if mode in MODES:
+        return mode != MODE_CLOUD
+    if not getattr(project, "is_ca_model", False):
+        return True
+    try:
+        flags = project._ca_resolved().get("option_flags")  # pylint: disable=protected-access
+    except Exception:  # pragma: no cover - a scope that cannot be read gives no mode
+        return True
+    scoped = flags.get(OPTION_ID) if isinstance(flags, Mapping) else None
+    return (scoped.get("endpoint_mode") if isinstance(scoped, Mapping) else None) != MODE_CLOUD
+
+
+def scope_endpoint_workbook(workbook_data: Any, assessed: bool) -> Any:
+    """Return the workbook data with no open wireless figure where none was collected, on a copy.
+
+    Each domain's figure and the total are ``None``: never 0, which would
+    say that computers were looked at and none had joined an open network.
+    """
+
+    area = workbook_data.get("endpoint") if isinstance(workbook_data, Mapping) else None
+    if assessed or not isinstance(area, Mapping):
+        return workbook_data
+    scoped_area = dict(area)
+    # The mode as it stands now, for whatever reads the copy after this.
+    scoped_area["endpoint_mode"] = MODE_CLOUD
+    domains = area.get("domains")
+    if isinstance(domains, list):
+        scoped_area["domains"] = [
+            {key: (None if key in WIFI_ENTRY_KEYS else value) for key, value in entry.items()}
+            if isinstance(entry, Mapping)
+            else entry
+            for entry in domains
+        ]
+    totals = area.get("endpoint_totals")
+    if isinstance(totals, Mapping):
+        scoped_area["endpoint_totals"] = dict(totals, **{WIFI_FIGURE: None})
+    scoped = dict(workbook_data)
+    scoped["endpoint"] = scoped_area
+    return scoped
+
+
+def scope_endpoint_metrics(metrics: Any, assessed: bool) -> Any:
+    """Return the figures read from each domain's endpoint file, without the open wireless ones.
+
+    The workbook made from the file is left out with them: it lists the
+    networks. The security software figures stay.
+    """
+
+    if assessed or not isinstance(metrics, Mapping):
+        return metrics
+    scoped: Dict[str, Any] = {}
+    for domain, entry in metrics.items():
+        if domain in AD_WORKBOOK_KEYS:
+            # An older, flat payload keeps the workbook beside the figures.
+            continue
+        if not isinstance(entry, Mapping):
+            scoped[domain] = entry
+            continue
+        kept = {key: value for key, value in entry.items() if key not in AD_WORKBOOK_KEYS + WIFI_METRIC_KEYS}
+        summary = kept.get("summary")
+        if isinstance(summary, Mapping):
+            kept["summary"] = {key: value for key, value in summary.items() if key not in WIFI_METRIC_KEYS}
+        scoped[domain] = kept
+    return scoped
+
+
+def scope_endpoint_artifacts(artifacts: Any, assessed: bool) -> Any:
+    """Return the artifacts with the endpoint file's open wireless evidence left out, on a copy."""
+
+    held = artifacts.get("endpoint") if isinstance(artifacts, Mapping) else None
+    if assessed or not isinstance(held, Mapping):
+        return artifacts
+    scoped_held = dict(held)
+    if "metrics" in held:
+        scoped_held["metrics"] = scope_endpoint_metrics(held.get("metrics"), False)
+    scoped = dict(artifacts)
+    scoped["endpoint"] = scoped_held
+    return scoped
+
+
+def _without_wifi_issues(value: Any, depth: int = 0) -> Any:
+    if not isinstance(value, Mapping) or depth > 3:
+        return value
+    kept: Dict[str, Any] = {}
+    for key, item in value.items():
+        if key in WIFI_CAP_ISSUES:
+            continue
+        cleaned = _without_wifi_issues(item, depth + 1)
+        if isinstance(item, Mapping) and item and not cleaned:
+            # A domain left with no finding is not listed.
+            continue
+        kept[key] = cleaned
+    return kept
+
+
+def scope_endpoint_cap(cap: Any, assessed: bool) -> Any:
+    """Return the corrective action plan without the open wireless finding where none was collected."""
+
+    section = cap.get("endpoint") if isinstance(cap, Mapping) else None
+    if assessed or not isinstance(section, Mapping):
+        return cap
+    scoped = dict(cap)
+    cleaned = _without_wifi_issues(section)
+    if cleaned:
+        scoped["endpoint"] = cleaned
+    else:
+        scoped.pop("endpoint", None)
+    return scoped
+
+
 def endpoint_mode(area: Any, context: Mapping[str, Any]) -> Optional[str]:
     """Return the mode typed on the card, or the scope's mode while nothing is typed."""
 
@@ -177,10 +308,14 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     """Return ``endpoint_mode``, the ``cloud`` block and ``endpoint_totals``."""
 
     mode = endpoint_mode(area, context)
+    totals = build_totals(area)
+    if mode == MODE_CLOUD:
+        # Not collected in this mode: a figure kept from an earlier one is not a total.
+        totals[WIFI_FIGURE] = None
     return {
         "endpoint_mode": mode,
         "cloud": build_cloud(artifacts, mode),
-        "endpoint_totals": build_totals(area),
+        "endpoint_totals": totals,
     }
 
 

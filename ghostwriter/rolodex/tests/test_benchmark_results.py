@@ -265,16 +265,25 @@ class ParserTests(SimpleTestCase):
         parsed = self.parse(text)
         self.assertEqual([check["item"] for check in parsed.checks], ["1.1 A", "1.3 C"])
         self.assertIn("Ensure B", parsed.checks[0]["cis_controls"] + parsed.checks[0]["details"])
-        self.assertTrue(any("1 line(s) after the end of a check" in warning for warning in parsed.warnings))
+        self.assertTrue(any("1 line(s) between two checks" in warning for warning in parsed.warnings))
+        # The rows on either side of it are not taken at their word: an analyst decides them.
+        self.assertEqual(
+            [(check["script_status"], check["status_as_read"], check["boundary_doubt"]) for check in parsed.checks],
+            [("Unknown", "Compliant", True), ("Unknown", "N/A", True)],
+        )
+        self.assertEqual((parsed.notes["stray_lines"], parsed.notes["doubtful_checks"]), (1, 2))
 
-    def test_a_file_whose_checks_are_not_closed_with_a_quote_is_read_by_item_number(self):
+    def test_a_file_written_without_quotes_is_read_a_line_at_a_time(self):
         text = HEADER + "\n1.1 A\tCompliant\tok\tc1\n1.2 B\tNot-Compliant\tbad\tc2\n1.3 C\tUnknown\t\tc3\n"
         parsed = self.parse(text)
         self.assertEqual(
             [(check["item"], check["script_status"], check["details"]) for check in parsed.checks],
             [("1.1 A", "Compliant", "ok"), ("1.2 B", "Not-Compliant", "bad"), ("1.3 C", "Unknown", "")],
         )
-        self.assertTrue(any("do not end with the quote" in warning for warning in parsed.warnings))
+        # Each row is one line, so none is in doubt; the layout is still not the scripts'.
+        self.assertFalse(any(check["boundary_doubt"] for check in parsed.checks))
+        self.assertEqual(parsed.notes, {"odd_rows": 3})
+        self.assertTrue(any("not laid out as the scripts write them" in warning for warning in parsed.warnings))
 
     def test_a_file_with_a_null_character_is_refused_whatever_its_encoding(self):
         text = result_text(row("1.1 A", "Compliant", "o\x00k"))
@@ -426,8 +435,9 @@ class StoredResultTests(TestCase):
         self.assertEqual(
             [(check.review_status, check.review_note) for check in kept], [("Compliant", "for the first")]
         )
-        dropped = BenchmarkCheckEvent.objects.filter(action="dropped")
-        self.assertEqual([(event.from_status, event.note) for event in dropped], [("Not-Compliant", "for the second")])
+        dropped = BenchmarkCheckEvent.objects.get(action="dropped")
+        self.assertEqual(dropped.from_status, "Not-Compliant")
+        self.assertTrue(dropped.note.startswith("for the second\n[Not carried over: the new file does not hold"))
 
     def test_a_decision_cannot_be_posted_in_a_shape_the_page_does_not_send(self):
         keep(self.project, "m365", m365_name("1AdminCenter"), result_text(*ADMIN_ROWS))
@@ -485,7 +495,7 @@ class StoredResultTests(TestCase):
         self.assertIn("More than one tenant", str(raised.exception))
         results.attach_external_details(self.project, "m365", name, "for the other", run="other.test")
         self.assertEqual(self.check("5.1.5.1", result_file__run="other.test").external_details, "for the other")
-        # A replaced result file keeps the text while the check still points to it.
+        # The same result file again keeps the text: it is the same run.
         keep(self.project, "m365", m365_name("5Entra"), result_text(*ENTRA_ROWS))
         self.assertEqual(self.check("5.1.5.1", result_file__run=TENANT).external_details, "app one\napp two\n")
 
@@ -990,7 +1000,8 @@ class BenchmarkWorkbookTests(TestCase):
         self.assertIn(first, bundle)
         self.assertIn(second, bundle)
         self.assertNotIn(f"{stem}.xlsx", bundle)
-        self.assertEqual(bundle[f"{stem} - {TENANT} - {name}"], b"app one\n")
+        beside = f"{stem} - {TENANT} - Entra row 3 {name}"
+        self.assertEqual(bundle[beside], b"app one\n")
         admin = load_workbook(io.BytesIO(bundle[first]))["AdminCenter"]
         self.assertEqual(admin["B4"].value, "N/A")
         self.assertEqual(admin["C4"].value, "Evidence needed\n\nAssessor note: =HYPERLINK(1) not used here")
@@ -998,7 +1009,10 @@ class BenchmarkWorkbookTests(TestCase):
             self.assertEqual(admin[cell].data_type, "s", cell)
         self.assertIn("=SUM(1,2)", admin["C3"].value)
         self.assertIn("]\n6.8", admin["D3"].value)
-        self.assertEqual(self.sheet_rows(bundle[first], "Entra")[2][2], "See external results")
+        self.assertEqual(
+            self.sheet_rows(bundle[first], "Entra")[2][2],
+            f'See external results\n[The details are in "{beside}", delivered with this workbook.]',
+        )
         other = load_workbook(io.BytesIO(bundle[second]))
         self.assertEqual(other.sheetnames, ["ExecSummary", "Entra"])
         self.assertEqual(self.sheet_rows(bundle[second], "Entra")[1][0], "5.9 only in the other tenant")
@@ -1016,8 +1030,8 @@ class BenchmarkWorkbookTests(TestCase):
         cell = load_workbook(io.BytesIO(bundle[f"{stem}.xlsx"]))["AdminCenter"]["C2"].value
         self.assertLess(len(cell), 32767)
         self.assertTrue(cell.endswith("\n\nAssessor note: Read all of it"))
-        beside = f"{stem} - 1.1 (L1) Ensure a long thing (details).txt"
-        self.assertIn(f'"{beside[len(stem) + 3:]}"', cell)
+        beside = f"{stem} - AdminCenter row 2 1.1 (L1) Ensure a long thing (details).txt"
+        self.assertIn(f'The whole text is in "{beside}"', cell)
         self.assertEqual(bundle[beside].decode("utf-8"), long_text.strip("\n"))
 
     def test_names_that_come_to_the_same_thing_do_not_replace_each_other(self):

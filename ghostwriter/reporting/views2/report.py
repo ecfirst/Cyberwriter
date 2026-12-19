@@ -40,7 +40,7 @@ from ghostwriter.reporting.archive import archive_report
 from ghostwriter.reporting.filters import ReportFilter, ReportTemplateFilter
 from ghostwriter.reporting.forms import ReportForm, ReportTemplateForm, SelectReportTemplateForm
 from ghostwriter.reporting.models import Archive, Finding, Report, ReportTemplate
-from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
+from ghostwriter.reporting.supplemental_export import SupplementalBuildError, SupplementalDocumentBuilder
 from ghostwriter.rolodex.models import FirewallArtifactsError, Project, normalize_project_scoping
 from ghostwriter.rolodex.data_parsers import (
     has_open_nexpose_matrix_gaps,
@@ -1141,6 +1141,22 @@ class GenerateSupplementalDocuments(GenerateReportBase):
             response = HttpResponse(zip_buffer.getvalue(), content_type="application/x-zip-compressed")
             add_content_disposition_header(response, "supplemental_docs.zip")
             return response
+        except SupplementalBuildError as error:
+            # A bundle with a document missing is not handed over as if it
+            # were whole: nothing is downloaded, and the page says what failed.
+            logger.error(
+                "Supplemental documents for %s %s were not generated: %s document(s) could not be built",
+                obj.__class__.__name__,
+                obj.id,
+                len(error.documents),
+            )
+            messages.error(
+                self.request,
+                "The supplemental documents were not generated, because these could not be built: "
+                + "; ".join(error.documents)
+                + ". Nothing was downloaded. Try again, and tell an administrator if it happens again.",
+                extra_tags="alert-danger",
+            )
         except Exception:
             logger.exception(
                 "Supplemental document generation failed unexpectedly for %s %s and user %s",
