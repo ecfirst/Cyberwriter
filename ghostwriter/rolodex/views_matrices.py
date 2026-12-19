@@ -10,7 +10,7 @@ from typing import Sequence, Tuple
 from django.contrib import messages
 from django.contrib.messages.views import SuccessMessageMixin
 from django.core.exceptions import ImproperlyConfigured
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import HttpResponse
 from django.shortcuts import redirect
@@ -42,9 +42,11 @@ from ghostwriter.rolodex.scoring import registry as option_registry
 from ghostwriter.rolodex.scoring.rules import (
     load_scoring_modes,
     load_scoring_rules,
+    lock_option_rules,
     option_mode,
     option_version,
     record_rules_change,
+    rules_out_of_step,
     validate_rule,
 )
 
@@ -458,6 +460,12 @@ def scoring_rule_options():
     return options
 
 
+RULES_CHANGED_MESSAGE = (
+    "Another change to this option's rules was saved at the same moment, so this one was not. "
+    "Look at the rules as they are now and make the change again."
+)
+
+
 class ScoringRuleMixin:
     matrix_slug = "scoring-rules"
     matrix_title = "Scoring rules"
@@ -501,6 +509,19 @@ class ScoringRuleListView(ScoringRuleMixin, BaseMatrixListView):
         context["delete_url_name"] = "rolodex:scoring_rule_delete"
         return context
 
+    def get(self, request, *args, **kwargs):
+        out_of_step = rules_out_of_step()
+        if out_of_step:
+            # Rows changed outside these screens are not what scores are worked out from.
+            messages.warning(
+                request,
+                "The rules listed for "
+                + ", ".join(out_of_step)
+                + " were changed outside these screens and are not in effect. "
+                "Open one of them and save it to put them into effect as the next version.",
+            )
+        return super().get(request, *args, **kwargs)
+
 
 class ScoringRuleFormMixin(ScoringRuleMixin):
     """Save a rule, then give its option's rules their next version."""
@@ -513,9 +534,20 @@ class ScoringRuleFormMixin(ScoringRuleMixin):
         return context
 
     def form_valid(self, form):
-        with transaction.atomic():
-            response = super().form_valid(form)
-            record_rules_change(self.object.area, self.object.option, self.request.user)
+        # The form set the rule's option when it was checked (it cannot be
+        # changed on an edit). Changes to one option's rules happen one at a
+        # time: the lock is taken before the rule is saved, and the new
+        # version and its copy are written in the same transaction.
+        key = (form.instance.area, form.instance.option)
+        try:
+            with transaction.atomic():
+                lock_option_rules([key])
+                response = super().form_valid(form)
+                record_rules_change(key[0], key[1], self.request.user)
+        except IntegrityError:
+            # Another change took the position between the check and the save. Nothing was saved.
+            form.add_error(None, RULES_CHANGED_MESSAGE)
+            return self.form_invalid(form)
         return response
 
 
@@ -557,14 +589,20 @@ class ScoringRuleDeleteView(ScoringRuleMixin, MatrixContextMixin, View):
     """Remove one rule. The option's rules get their next version, so the removal is on record."""
 
     def post(self, request, *args, **kwargs):
-        rule = ScoringRule.objects.filter(pk=kwargs.get("pk")).first()
-        if rule is None:
+        key = ScoringRule.objects.filter(pk=kwargs.get("pk")).values_list("area", "option").first()
+        removed = False
+        if key is not None:
+            with transaction.atomic():
+                lock_option_rules([key])
+                # Read again under the lock: another change may have removed it first.
+                rule = ScoringRule.objects.filter(pk=kwargs.get("pk")).first()
+                if rule is not None:
+                    rule.delete()
+                    record_rules_change(key[0], key[1], request.user)
+                    removed = True
+        if not removed:
             messages.error(request, "That scoring rule no longer exists.")
             return redirect(self.get_success_url())
-        with transaction.atomic():
-            area, option = rule.area, rule.option
-            rule.delete()
-            record_rules_change(area, option, request.user)
         messages.success(request, "Scoring rule removed.")
         return redirect(self.get_success_url())
 
@@ -651,7 +689,10 @@ class ScoringRuleImportView(ScoringRuleMixin, MatrixImportView):
         for row in dataset.dict:
             by_option.setdefault((row["area"], row["option"]), []).append(row)
         with transaction.atomic():
-            for (area, option), rows in by_option.items():
+            # Every option the file names, locked in a fixed order before any
+            # rule is touched. One failure undoes the whole file.
+            lock_option_rules(by_option)
+            for (area, option), rows in sorted(by_option.items()):
                 ScoringRule.objects.filter(area=area, option=option).delete()
                 ScoringRule.objects.bulk_create(
                     [

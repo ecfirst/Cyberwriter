@@ -19,6 +19,7 @@ from ghostwriter.rolodex.ip_artifacts import (
 )
 from ghostwriter.rolodex.models import ProjectDataFile
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
+from ghostwriter.rolodex.workbook_numbers import invalid_workbook_numbers
 
 
 class MultipleTextInput(forms.Widget):
@@ -111,15 +112,38 @@ class ProjectWorkbookForm(forms.Form):
         except UnicodeDecodeError as exc:
             workbook_file.seek(0)
             raise forms.ValidationError(_("Unable to decode the uploaded file as UTF-8.")) from exc
+        def _not_a_number(name):
+            # NaN, Infinity and -Infinity are not JSON and are not numbers a workbook can hold.
+            raise ValueError(name)
+
         try:
-            parsed = json.loads(raw_data)
+            parsed = json.loads(raw_data, parse_constant=_not_a_number)
         except json.JSONDecodeError as exc:
             workbook_file.seek(0)
             raise forms.ValidationError(_("The uploaded workbook is not valid JSON.")) from exc
+        except (ValueError, RecursionError) as exc:
+            workbook_file.seek(0)
+            raise forms.ValidationError(
+                _("The workbook holds a value that is not a number (NaN or Infinity). Nothing was changed.")
+            ) from exc
 
         if not isinstance(parsed, dict):
             workbook_file.seek(0)
             raise forms.ValidationError(_("The workbook JSON must contain an object at the top level."))
+        # Checked before the project's workbook is replaced: a count that is
+        # not a whole number from 0 up is a mistake in the file, and the
+        # person uploading it is told where.
+        problems = invalid_workbook_numbers(parsed)
+        if problems:
+            workbook_file.seek(0)
+            listed = "; ".join(f"{where} ({problem})" for where, problem in problems)
+            raise forms.ValidationError(
+                _(
+                    "The workbook holds numbers that cannot be used. Nothing was changed. "
+                    "Correct them and upload it again: %(listed)s."
+                )
+                % {"listed": listed}
+            )
         workbook_file.seek(0)
         self.cleaned_data["parsed_workbook"] = normalize_workbook_payload(parsed)
         return workbook_file

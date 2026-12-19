@@ -53,6 +53,7 @@ from datetime import date
 from django.utils import timezone
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping
 
+from ghostwriter.rolodex.numbers import MAX_COUNT
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex.scoring.apply import definitions_in_scope
 from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
@@ -302,7 +303,11 @@ def coerce_field(field: Mapping[str, Any], value: Any) -> Any:
             return None
         if maximum is not None and number > maximum:
             return None
-        return int(number) if field_type == "number" else number
+        if field_type == "number":
+            # A whole number. A fraction is not cut down to one, and a
+            # figure too large to be a count is not taken.
+            return int(number) if number == int(number) and abs(number) <= MAX_COUNT else None
+        return number
     if field_type == "select":
         text = str(value).strip()
         return text if text in _choice_values(field.get("choices")) else None

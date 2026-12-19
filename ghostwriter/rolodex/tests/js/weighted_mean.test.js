@@ -1,0 +1,119 @@
+/*
+ * The Scoring card's own area total (review finding CW-01).
+ *
+ * The page works a total out as the scores are typed, with its own copy of
+ * weighted_power_mean (rolodex/workbook_entry.py). This takes that function
+ * out of templates/rolodex/project_detail.html as it is written there and
+ * runs it on the cases the server is tested with
+ * (rolodex/tests/test_ca_part_c_review.py, ZeroWeightTests), so the two
+ * cannot give different totals. Also the AD threshold check the page uses
+ * to mark a field (finding CW-C06).
+ *
+ * Run with `node --test ghostwriter/rolodex/tests/js/`.
+ */
+'use strict';
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const TEMPLATE = path.join(__dirname, '..', '..', 'templates', 'rolodex', 'project_detail.html');
+const SOURCE = fs.readFileSync(TEMPLATE, 'utf8');
+
+function take(name, endMarker) {
+  const start = SOURCE.indexOf('const ' + name + ' = function(');
+  assert.ok(start > 0, name + ' is in the page');
+  const end = SOURCE.indexOf(endMarker, start);
+  assert.ok(end > start, 'the end of ' + name + ' was found');
+  return SOURCE.slice(start, end);
+}
+
+const sandbox = {};
+vm.createContext(sandbox);
+vm.runInContext(
+  'const toPositiveNumber = function(value, fallback) {'
+  + '  const parsed = parseFloat(value); return Number.isNaN(parsed) ? fallback : parsed; };\n'
+  + take('weightedPowerMean', '// Per-area weights for the overall grade.')
+  + '\nthis.weightedPowerMean = weightedPowerMean;',
+  sandbox
+);
+
+// As the page builds them: one entry per score box that holds a number,
+// and whether any option in scope carries a weight.
+function mean(scores, weights, exponent) {
+  const entries = [];
+  Object.keys(scores).forEach(function (option) {
+    if (scores[option] === null) { return; }
+    const weight = weights[option];
+    entries.push({value: scores[option], weight: typeof weight === 'number' ? weight : 0});
+  });
+  const anyWeighted = Object.keys(weights).some(function (option) { return weights[option] > 0; });
+  return sandbox.weightedPowerMean(entries, exponent || 1, anyWeighted);
+}
+
+test('a zero-weight score alone is not a total while a weighted option waits', function () {
+  [1, 6, 3.5].forEach(function (score) {
+    assert.strictEqual(mean({os: null, configuration: score}, {os: 1, configuration: 0}), null);
+  });
+});
+
+test('a zero-weight score does not move a weighted one', function () {
+  [1, 6].forEach(function (other) {
+    assert.strictEqual(mean({os: 4, configuration: other}, {os: 1, configuration: 0}), 4);
+    assert.strictEqual(mean({os: 4, configuration: other}, {os: 1, configuration: 0}, 3), 4);
+  });
+});
+
+test('weighted scores are renormalised over those assessed', function () {
+  const weights = {a: 0.5, b: 0.3, c: 0.2, z: 0};
+  assert.strictEqual(mean({a: 2, b: 4, c: null, z: 6}, weights), 2.8);
+  assert.strictEqual(mean({a: null, b: 4, c: 2, z: 1}, weights), 3.2);
+  assert.strictEqual(mean({a: 2, b: 4, c: 6, z: null}, weights), 3.4);
+});
+
+test('all weights zero is equal shares', function () {
+  assert.strictEqual(mean({a: 2, b: 4}, {a: 0, b: 0}), 3);
+  assert.strictEqual(mean({a: 2, b: null}, {a: 0, b: 0}), 2);
+});
+
+test('nothing scored is nothing', function () {
+  assert.strictEqual(mean({a: null}, {a: 1}), null);
+  assert.strictEqual(mean({}, {a: 1}), null);
+});
+
+/* ---- the AD threshold marker ---- */
+
+const flagSandbox = {};
+vm.createContext(flagSandbox);
+vm.runInContext(
+  'const normalizeNumber = function(value) {'
+  + '  if (value === null || typeof value === "undefined" || value === "") { return null; }'
+  + '  const number = Number(value); return Number.isFinite(number) ? number : null; };\n'
+  + 'const adFieldThresholdMap = {generic_accounts: "generic_accounts_pct", total_accounts: "min_enabled_ratio"};\n'
+  + 'const thresholds = {generic_accounts_pct: {value: 0.05, type: "percent_of_enabled"},'
+  + '  min_enabled_ratio: {value: 0.75, type: "min_ratio"}};\n'
+  + 'const resolveAdThreshold = function(key) { return thresholds[key]; };\n'
+  + take('shouldFlagAdField', 'const normalizeComplianceValue')
+  + '\nthis.shouldFlagAdField = shouldFlagAdField;',
+  flagSandbox
+);
+const flag = flagSandbox.shouldFlagAdField;
+
+test('a count with no enabled accounts to set it against is not marked', function () {
+  assert.strictEqual(flag({generic_accounts: 2}, 'generic_accounts'), false);
+  assert.strictEqual(flag({generic_accounts: 2, enabled_accounts: 0}, 'generic_accounts'), false);
+  assert.strictEqual(flag({generic_accounts: 60, enabled_accounts: 1000}, 'generic_accounts'), true);
+  assert.strictEqual(flag({generic_accounts: 50, enabled_accounts: 1000}, 'generic_accounts'), false);
+  assert.strictEqual(
+    flag({generic_accounts: 60, enabled_accounts: 1000, total_accounts: 900}, 'generic_accounts'), false);
+});
+
+test('the enabled ratio needs both totals, and they must agree', function () {
+  assert.strictEqual(flag({total_accounts: 100}, 'total_accounts'), false);
+  assert.strictEqual(flag({total_accounts: 100, enabled_accounts: 120}, 'total_accounts'), false);
+  assert.strictEqual(flag({total_accounts: 100, enabled_accounts: 75}, 'total_accounts'), false);
+  assert.strictEqual(flag({total_accounts: 100, enabled_accounts: 74}, 'total_accounts'), true);
+  assert.strictEqual(flag({total_accounts: 100, enabled_accounts: 0}, 'total_accounts'), true);
+});

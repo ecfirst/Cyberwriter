@@ -28,6 +28,8 @@ from ghostwriter.rolodex.ad_hygiene_scoring import (
     score_ad_hygiene,
     score_ad_hygiene_domain,
     score_metric,
+    settings_snapshot,
+    settings_version,
     threshold_entry,
 )
 from ghostwriter.rolodex.ad_thresholds import (
@@ -679,7 +681,11 @@ class HygieneAdvisoryTests(HygieneViewBase):
         self.save_domains(domain(domain_admins=12), domain("b.example.test"))
         grade = self.grade()
         self.assertEqual((grade["score"], grade["score_source"], grade["score_mode"]), (2.0, "typed", "advisory"))
-        self.assertEqual((grade["computed_score"], grade["rule_version"]), (4.0, "code-1"))
+        self.assertEqual(grade["computed_score"], 4.0)
+        # The code and a digest of the thresholds in effect, with a copy of them.
+        self.assertEqual(grade["rule_version"], settings_version(None))
+        self.assertTrue(grade["rule_version"].startswith("code-2."))
+        self.assertEqual(grade["details"]["settings"], settings_snapshot(None))
         self.assertEqual(grade["metric_scores"]["domain_admins"], 5)
         self.assertIn("corp.example.test: 12, band 10 to 19, score 5", grade["explanations"]["domain_admins"])
         self.assertIn("b.example.test: 2, band up to 2, score 1", grade["explanations"]["domain_admins"])

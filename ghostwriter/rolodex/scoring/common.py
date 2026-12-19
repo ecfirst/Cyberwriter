@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from ghostwriter.rolodex.ad_attack_paths_scoring import compute_aggregate
+from ghostwriter.rolodex.numbers import safe_int
 from ghostwriter.rolodex.scoring.overrides import apply_overrides, score_override
 from ghostwriter.rolodex.scoring.types import OptionScore
 
@@ -12,14 +13,8 @@ from ghostwriter.rolodex.scoring.types import OptionScore
 def as_int(value: Any, default: int = 0) -> int:
     """Return ``value`` as a whole number; blanks, booleans and text that is not a number give ``default``."""
 
-    if isinstance(value, bool) or value in (None, ""):
-        return default
-    if isinstance(value, (int, float)):
-        return int(value)
-    try:
-        return int(float(str(value).strip()))
-    except (TypeError, ValueError):
-        return default
+    # Never raises: infinity and a figure too large to be a count give ``default``.
+    return safe_int(value, default)
 
 
 def norm(value: Any) -> str:

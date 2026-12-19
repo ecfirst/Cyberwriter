@@ -10,10 +10,23 @@ Per domain: score each metric; leave out a metric whose inputs are missing
 exponent 3; never more than one point below the higher of Enterprise Admins
 and Domain Admins; round to one decimal. The option's score is the highest
 domain's.
+
+What a metric measures is worked out in one place, :func:`metric_value`.
+The score reads it against the bands and the action plan reads it against
+the threshold (:func:`past_threshold`), so a metric that cannot be measured
+(no denominator, a count that is not a whole number, more enabled accounts
+than accounts) is neither scored nor reported as past its threshold.
+
+The thresholds, bands and weights can be changed by an administrator, so a
+score names both the code and the settings it was worked out with
+(:func:`settings_version`) and keeps a copy of those settings.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -25,8 +38,10 @@ from ghostwriter.rolodex.ad_thresholds import (
     INACTIVE_DAYS_DEFAULT,
     check_bands,
 )
+from ghostwriter.rolodex.numbers import whole_number
 
-VERSION = "code-1"
+# The scoring code. A score's version is this and a digest of the settings.
+VERSION = "code-2"
 HYGIENE_EXPONENT = 3
 
 # metric (the workbook field, or the name used for it), threshold key, label
@@ -98,17 +113,13 @@ def functional_level_name(level: Optional[float]) -> str:
 
 
 def _count(value: Any) -> Optional[int]:
-    """Return a stored count, or ``None`` when nothing usable is stored."""
+    """Return a stored count, or ``None`` when nothing usable is stored.
 
-    if isinstance(value, bool) or value in (None, ""):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value) if value >= 0 else None
-    try:
-        number = int(float(str(value).strip()))
-    except (TypeError, ValueError):
-        return None
-    return number if number >= 0 else None
+    A whole number from 0 up. A fraction is not cut down to one (0.9 is not
+    0), and infinity, a negative figure or text is not a count.
+    """
+
+    return whole_number(value)
 
 
 def threshold_entry(threshold_map: Optional[Mapping[str, Any]], key: str) -> Dict[str, Any]:
@@ -159,20 +170,131 @@ def metric_value(metric: str, domain_entry: Mapping[str, Any], threshold_type: s
 
     enabled = _count(domain_entry.get("enabled_accounts"))
     total = _count(domain_entry.get("total_accounts"))
+    # More enabled accounts than accounts cannot be: one of the two is wrong,
+    # and nothing is measured against either.
+    contradiction = (
+        f"Enabled accounts ({enabled}) are more than total accounts ({total})."
+        if enabled is not None and total is not None and enabled > total
+        else ""
+    )
     if metric == "disabled_accounts":
         if enabled is None or not total:
             return None, "Total and enabled accounts are not both recorded."
-        disabled = max(total - enabled, 0)
+        if contradiction:
+            return None, contradiction
+        disabled = total - enabled
         return disabled / float(total), f"{disabled} of {total} accounts ({_percent(disabled / float(total))})"
 
     count = _count(domain_entry.get(metric))
     if count is None:
+        if domain_entry.get(metric) not in (None, ""):
+            return None, "The count recorded is not a whole number."
         return None, "No count is recorded."
     if threshold_type == "percent_of_enabled":
         if not enabled:
             return None, "Enabled accounts are not recorded."
+        if contradiction:
+            return None, contradiction
         return count / float(enabled), f"{count} of {enabled} enabled accounts ({_percent(count / float(enabled))})"
     return float(count), str(count)
+
+
+def past_threshold(
+    metric: str, domain_entry: Mapping[str, Any], threshold: Mapping[str, Any]
+) -> Tuple[Optional[bool], str]:
+    """Say whether a domain's metric is past its threshold: ``True``, ``False`` or ``None`` (not known).
+
+    The corrective action plan raises an entry only for ``True``. The
+    measurement is :func:`metric_value`, the one the score reads, so a
+    metric the score cannot assess is never reported as past its
+    threshold: a count with no enabled accounts to set it against is not
+    "more than 5% of enabled accounts".
+
+    * ``absolute``: the count is more than the threshold.
+    * ``percent_of_enabled``: the count is more than that share of the
+      enabled accounts.
+    * ``min_ratio``: fewer than that share of all accounts are enabled
+      (read as: the disabled share is more than one minus the threshold).
+    * ``level``: the functional level is below the threshold.
+
+    Exactly at the threshold is not past it. The second value says what was
+    measured, or why nothing could be.
+    """
+
+    threshold_type = str(threshold.get("threshold_type") or "absolute")
+    try:
+        limit = float(threshold.get("value"))
+    except (TypeError, ValueError):
+        return None, "No threshold is set."
+    if not math.isfinite(limit):
+        return None, "No threshold is set."
+    value, shown = metric_value(metric, domain_entry, threshold_type)
+    if value is None:
+        return None, shown
+    if threshold_type == "level":
+        return value < limit - 1e-9, shown
+    if threshold_type == "min_ratio":
+        return value > (1.0 - limit) + 1e-9, shown
+    return value > limit + 1e-9, shown
+
+
+def settings_snapshot(threshold_map: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Return the settings a domain is scored with: each metric's type, threshold, weight and bands."""
+
+    snapshot: Dict[str, Any] = {"exponent": HYGIENE_EXPONENT, "metrics": {}}
+    for metric, key, _label in AD_HYGIENE_METRICS:
+        entry = threshold_entry(threshold_map, key)
+        snapshot["metrics"][metric] = {
+            "threshold": key,
+            "threshold_type": str(entry.get("threshold_type") or "absolute"),
+            "value": _plain_number(entry.get("value")),
+            "weight": _plain_number(entry.get("weight")) or 0.0,
+            "bands": [
+                [_plain_number(pair[0]), int(pair[1])] for pair in entry.get("bands") or [] if len(pair) == 2
+            ],
+        }
+    return snapshot
+
+
+def _plain_number(value: Any) -> Optional[float]:
+    """Return a setting as a plain float, so 2, 2.0 and Decimal("2") are one setting."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def settings_version(threshold_map: Optional[Mapping[str, Any]] = None) -> str:
+    """Return the version a score is stored with: the code, and a digest of the settings in effect.
+
+    ``code-2.3f9a1c2b4d5e``. Two scores with one version were worked out by
+    the same code from the same thresholds, bands and weights; a change to
+    any of them gives another version.
+    """
+
+    text = json.dumps(settings_snapshot(threshold_map), sort_keys=True, separators=(",", ":"), default=str)
+    return f"{VERSION}.{hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}"
+
+
+def threshold_map_from_snapshot(snapshot: Any) -> Dict[str, Any]:
+    """Return a threshold map that scores exactly as ``snapshot`` records, to work a stored score out again."""
+
+    metrics = snapshot.get("metrics") if isinstance(snapshot, Mapping) else None
+    restored: Dict[str, Any] = {}
+    for metric, entry in (metrics or {}).items():
+        if not isinstance(entry, Mapping) or not entry.get("threshold"):
+            continue
+        restored[str(entry["threshold"])] = {
+            "threshold_type": entry.get("threshold_type"),
+            "value": entry.get("value"),
+            "weight": entry.get("weight"),
+            "bands": entry.get("bands"),
+        }
+    return restored
 
 
 def _percent(share: float) -> str:
@@ -315,12 +437,15 @@ def score_ad_hygiene_domain(
     scored = {metric: Decimal(score) for metric, score in metric_scores.items() if score is not None}
     aggregate: Optional[float] = None
     floor: Optional[float] = None
+    unweighted_only = False
     if scored:
-        # Every scored metric carries a weight: one whose weight is 0 or
-        # missing would be left out of the mean without a word.
-        mean_weights = {metric: weights.get(metric) or 0 for metric in scored}
-        mean = weighted_power_mean(scored, mean_weights, HYGIENE_EXPONENT)
+        # The mean is given every metric's weight, scored or not. A metric
+        # an administrator gave a weight of 0 does not move the domain's
+        # score, so when only such metrics could be scored there is no
+        # score yet, not one made of the metrics that were set aside.
+        mean = weighted_power_mean(scored, weights, HYGIENE_EXPONENT)
         aggregate = float(mean) if mean is not None else None
+        unweighted_only = mean is None
         privilege = [metric_scores[metric] for metric in PRIVILEGE_METRICS if metric_scores.get(metric) is not None]
         if privilege and aggregate is not None:
             lowest = float(max(privilege)) - 1.0
@@ -337,6 +462,8 @@ def score_ad_hygiene_domain(
         "unrecognised_level": unrecognised_level,
         "floor": floor,
         "aggregate": aggregate,
+        # True when the only metrics that could be scored carry a weight of 0.
+        "unweighted_only": unweighted_only,
     }
 
 

@@ -18,11 +18,25 @@ Names are the values the option's ``inputs`` function returns. A value that
 is not known is ``None``; a comparison with it is neither true nor false,
 and a rule whose condition is not known to be true does not fire. A missing
 value is therefore never read as a 0 or as a pass.
+
+Three things follow from that, and all three are kept here and not left to
+whoever writes a rule:
+
+* ``in`` and ``not in`` are neither true nor false when the value cannot be
+  compared with the list (a number against quoted text, say).
+* A check that is not part of the project's scope is not an unknown: there
+  is nothing to find. Its value is :data:`NOT_IN_SCOPE`, which compares as
+  a count of none (and as a no), and is shown as "not in scope".
+* A rule that holds while a rule above it could not be decided gives a
+  *floor*: the score is at least that. A floor of 1 says nothing, so the
+  metric is then not assessed; a higher floor is given as the score and
+  the explanation says what was not recorded.
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from collections import OrderedDict
 from decimal import Decimal
@@ -42,6 +56,31 @@ MAX_EXPLANATION_LENGTH = 500
 DEFAULT_RULES_VERSION = "rules-default"
 NOTHING_TO_ASSESS = "Nothing has been entered or uploaded for this option yet."
 NO_RULE_MATCHED = "No rule matched what was entered, so no score was worked out."
+
+# Appended to an explanation; the sentences the page and the report show.
+NOT_RECORDED = "Not recorded: {names}."
+COULD_BE_HIGHER = "The score could be higher."
+NOTHING_FOUND_SO_FAR = "Nothing was found in what is recorded, but that is not all of it, so no score was worked out."
+# A key an ``inputs`` function may add: sentences about the evidence
+# itself (out of date, could not be read). Not a name a rule can use.
+NOTES_KEY = "_notes"
+LOWEST_SCORE = 1
+
+
+class _NotInScope:
+    """The value of a check that the project's scope does not include."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NOT_IN_SCOPE"
+
+    def __bool__(self) -> bool:
+        return False
+
+
+NOT_IN_SCOPE = _NotInScope()
+NOT_IN_SCOPE_TEXT = "not in scope"
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
@@ -88,6 +127,9 @@ def _check(node: ast.AST) -> None:
         _check_constant(node)
         return
     if isinstance(node, ast.Compare):
+        if len(node.ops) > 1 and any(isinstance(operator, (ast.In, ast.NotIn)) for operator in node.ops):
+            # ``a in (1, 2) < 3`` would compare a list. Each "in" stands on its own.
+            raise RuleError('"in" cannot be chained with another comparison. Join the two with "and".')
         for operator, right in zip(node.ops, node.comparators):
             if not isinstance(operator, _COMPARISONS):
                 raise RuleError("Only ==, !=, <, <=, >, >=, in and not in may be used to compare.")
@@ -165,7 +207,27 @@ def _value(node: ast.AST, values: Mapping[str, Any]) -> Any:
     return _truth(node, values)
 
 
+def _in_scope_pair(left: Any, right: Any) -> Tuple[Any, Any]:
+    """Stand a check that is not in scope beside what it is compared with: none found, or a no."""
+
+    def stand_in(other: Any) -> Any:
+        if other is NOT_IN_SCOPE:
+            return 0
+        if isinstance(other, bool):
+            return False
+        return 0 if _is_number(other) else None
+
+    if left is NOT_IN_SCOPE:
+        return stand_in(right), (0 if right is NOT_IN_SCOPE else right)
+    if right is NOT_IN_SCOPE:
+        return left, stand_in(left)
+    return left, right
+
+
 def _same(left: Any, right: Any) -> Optional[bool]:
+    left, right = _in_scope_pair(left, right)
+    if left is None or right is None:
+        return None
     if isinstance(left, bool) or isinstance(right, bool):
         return left is right if isinstance(left, bool) and isinstance(right, bool) else None
     if _is_number(left) and _is_number(right):
@@ -183,6 +245,7 @@ def _compare(operator: ast.AST, left: Any, right: Any) -> Optional[bool]:
     if isinstance(operator, ast.NotEq):
         same = _same(left, right)
         return None if same is None else not same
+    left, right = _in_scope_pair(left, right)
     if not (_is_number(left) and _is_number(right)):
         return None
     left, right = float(left), float(right)
@@ -219,8 +282,21 @@ def _truth(node: ast.AST, values: Mapping[str, Any]) -> Optional[bool]:
                     result: Optional[bool] = None
                 else:
                     options = [_value(element, values) for element in right_node.elts]  # type: ignore[attr-defined]
-                    found = any(_same(left, option) is True for option in options)
-                    result = found if isinstance(operator, ast.In) else not found
+                    matches = [_same(left, option) for option in options]
+                    # In the list if it equals one of them. Not in it only
+                    # if it is known to differ from every one: a value that
+                    # cannot be compared with an entry may or may not be it.
+                    found: Optional[bool]
+                    if any(match is True for match in matches):
+                        found = True
+                    elif any(match is None for match in matches):
+                        found = None
+                    else:
+                        found = False
+                    if found is None:
+                        result = None
+                    else:
+                        result = found if isinstance(operator, ast.In) else not found
                 right = None
             else:
                 right = _value(right_node, values)
@@ -234,6 +310,8 @@ def _truth(node: ast.AST, values: Mapping[str, Any]) -> Optional[bool]:
     value = _value(node, values)
     if value is None:
         return None
+    if value is NOT_IN_SCOPE:
+        return False
     if isinstance(value, bool):
         return value
     if _is_number(value):
@@ -263,6 +341,8 @@ def explanation_names(explanation: Any) -> List[str]:
 def _shown(value: Any) -> str:
     if value is None:
         return "unknown"
+    if value is NOT_IN_SCOPE:
+        return NOT_IN_SCOPE_TEXT
     if isinstance(value, bool):
         return "yes" if value else "no"
     if _is_number(value):
@@ -370,36 +450,88 @@ def version_label(version: Any) -> str:
     return f"rules-{int(version)}"
 
 
+def _snapshot_rules(snapshot: Any) -> List[Dict[str, Any]]:
+    """Return the rules a revision holds, in the order they are read."""
+
+    rows = [dict(row) for row in snapshot if isinstance(row, Mapping)] if isinstance(snapshot, list) else []
+    return sorted(rows, key=lambda row: (str(row.get("metric") or DEFAULT_METRIC), int(row.get("position") or 0)))
+
+
 def load_scoring_rules() -> Dict[str, Any]:
     """Return every option's rules and their version, read once.
 
     ``{"rules": {(area, option): [rule, ...]}, "versions": {(area, option): label}}``.
-    An option with no rule in the table and no recorded change takes the
-    rules that ship with the code, so a table that was never filled, or one
-    a new option was not yet seeded into, still scores. An option whose
-    rules an administrator has removed has a recorded change and gets none.
+
+    **A version and its rules are read as one thing.** Each change to an
+    option's rules writes a ``ScoringRuleRevision``: the version number and
+    a copy of the rules as they then stood, in one row that is never
+    edited. The rules an option is scored by are the copy in its latest
+    revision, so the version stored with a score always names the rules
+    that produced it, whatever is being changed at the same moment. (The
+    rows of ``ScoringRule`` are what the screens edit; reading them and the
+    version in two steps could pair one version's rules with the next
+    version's number.)
+
+    * An option whose latest revision holds no rules (an administrator
+      removed them all) has none, and is not given the shipped ones back.
+    * An option with rows in the table and no revision at all (rows put
+      there by hand) is scored by those rows as version 0. They are read
+      together with their revision number in one statement, so the two
+      cannot belong to different changes either.
+    * An option with neither takes the rules that ship with the code.
+
+    The shipped rules stand in only where there is nothing configured. They
+    are not a fallback for a database that cannot be read: that error is
+    raised, not hidden behind a set of rules nobody chose. A table that
+    does not exist yet (before its migration) is the one exception.
     """
 
-    from django.db.utils import OperationalError, ProgrammingError
+    from django.db import connection, transaction
+    from django.db.models import OuterRef, Subquery
+    from django.db.utils import ProgrammingError
 
     from ghostwriter.rolodex.models import ScoringRule, ScoringRuleRevision
 
     rules: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     versions: Dict[Tuple[str, str], str] = {}
-    changed: Dict[Tuple[str, str], int] = {}
     try:
-        for row in ScoringRule.objects.order_by("area", "option", "metric", "position", "pk").values(
-            "area", "option", "metric", "position", "condition", "score", "explanation", "active"
-        ):
-            rules.setdefault((row["area"], row["option"]), []).append(dict(row))
-        for area, option, version in ScoringRuleRevision.objects.values_list("area", "option", "version"):
-            changed[(area, option)] = max(changed.get((area, option), 0), int(version))
-    except (ProgrammingError, OperationalError):  # pragma: no cover - table not ready
-        rules, changed = {}, {}
+        # A savepoint, so a missing table does not end the caller's transaction.
+        with transaction.atomic():
+            revisions = ScoringRuleRevision.objects.order_by("area", "option", "-version")
+            if connection.vendor == "postgresql":
+                revisions = revisions.distinct("area", "option")
+            for area, option, version, snapshot in revisions.values_list("area", "option", "version", "rules"):
+                key = (area, option)
+                if key in rules:
+                    continue  # an older revision (only met where DISTINCT ON is not available)
+                rules[key] = _snapshot_rules(snapshot)
+                versions[key] = version_label(version)
+            latest = (
+                ScoringRuleRevision.objects.filter(area=OuterRef("area"), option=OuterRef("option"))
+                .order_by("-version")
+                .values("version")[:1]
+            )
+            unversioned: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            numbers_seen: Dict[Tuple[str, str], int] = {}
+            for row in (
+                ScoringRule.objects.annotate(revision=Subquery(latest))
+                .order_by("area", "option", "metric", "position", "pk")
+                .values(
+                    "area", "option", "metric", "position", "condition", "score", "explanation", "active",
+                    "revision",
+                )
+            ):
+                key = (row["area"], row["option"])
+                if key in rules:
+                    continue
+                numbers_seen[key] = int(row.pop("revision") or 0)
+                unversioned.setdefault(key, []).append(dict(row))
+            for key, rows in unversioned.items():
+                rules[key] = rows
+                versions[key] = version_label(numbers_seen.get(key, 0))
+    except ProgrammingError:  # pragma: no cover - the tables are not there yet
+        rules, versions = {}, {}
 
-    for key in set(rules) | set(changed):
-        rules.setdefault(key, [])
-        versions[key] = version_label(changed.get(key, 0))
     for key, defaults in default_rules().items():
         if key not in rules:
             rules[key] = defaults
@@ -408,19 +540,26 @@ def load_scoring_rules() -> Dict[str, Any]:
 
 
 def load_scoring_modes() -> Dict[Tuple[str, str], str]:
-    """Return the scoring mode an administrator set, by option. An option not named keeps its default."""
+    """Return the scoring mode an administrator set, by option. An option not named keeps its default.
 
-    from django.db.utils import OperationalError, ProgrammingError
+    A database that cannot be read raises: falling back to the defaults
+    would quietly turn an option an administrator moved to pre-fill back
+    to advisory, or the other way round.
+    """
+
+    from django.db import transaction
+    from django.db.utils import ProgrammingError
 
     from ghostwriter.rolodex.models import OptionScoringMode
 
     try:
-        return {
-            (area, option): mode
-            for area, option, mode in OptionScoringMode.objects.values_list("area", "option", "mode")
-            if mode in SCORING_MODES
-        }
-    except (ProgrammingError, OperationalError):  # pragma: no cover - table not ready
+        with transaction.atomic():
+            return {
+                (area, option): mode
+                for area, option, mode in OptionScoringMode.objects.values_list("area", "option", "mode")
+                if mode in SCORING_MODES
+            }
+    except ProgrammingError:  # pragma: no cover - the table is not there yet
         return {}
 
 
@@ -459,6 +598,8 @@ def option_version(definition: OptionDefinition, ruleset: Optional[Mapping[str, 
 
 
 def _plain(value: Any) -> Any:
+    if value is NOT_IN_SCOPE:
+        return NOT_IN_SCOPE_TEXT
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, float):
@@ -466,16 +607,43 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _unknown_names(condition: Any, inputs: Mapping[str, Any]) -> Set[str]:
+    """Return the names ``condition`` reads that ``inputs`` holds no value for."""
+
+    lowered = {str(key).lower(): value for key, value in inputs.items()}
+    try:
+        return {name for name in condition_names(condition) if lowered.get(name) is None}
+    except RuleError:
+        return set()
+
+
+def _named(names: Iterable[str], labels: Optional[Mapping[str, str]]) -> str:
+    labels = labels or {}
+    return ", ".join(str(labels.get(name) or name).rstrip(".") for name in sorted(names))
+
+
 def score_from_rules(
     inputs: Optional[Mapping[str, Any]],
     rules: Sequence[Mapping[str, Any]],
     version: str = DEFAULT_RULES_VERSION,
+    labels: Optional[Mapping[str, str]] = None,
 ) -> OptionScore:
     """Score an option from its rules: per metric, the first active rule that holds.
 
     ``inputs`` of ``None`` means there is nothing to assess: every metric is
     not assessed and the option has no score. A metric no rule holds for is
     not assessed either. Neither is ever a 1.
+
+    A rule above the one that holds may not have been decidable, because a
+    value it reads is not recorded. The score is then a floor: what is
+    recorded proves at least that much. The values that were missing are
+    listed in ``extra["incomplete"]`` and named in the explanation. A floor
+    of 1 proves nothing ("nothing found" in half the evidence is not
+    "nothing found"), so that metric is not assessed.
+
+    ``labels`` are the option's ``input_names``, used to name what is
+    missing. ``inputs`` may carry sentences about the evidence under
+    :data:`NOTES_KEY`; they are added to every explanation.
     """
 
     from ghostwriter.rolodex.scoring.common import finalize
@@ -498,10 +666,16 @@ def score_from_rules(
         # No workbook values are handed on: a rule-scored option has no metric overrides.
         return finalize(scores, {}, explanations, extra=extra)
 
+    raw_notes = inputs.get(NOTES_KEY)
+    notes = [str(note).strip() for note in raw_notes if str(note).strip()] if isinstance(raw_notes, list) else []
+    inputs = {key: value for key, value in inputs.items() if key != NOTES_KEY}
     extra["inputs"] = {str(key): _plain(value) for key, value in inputs.items()}
+    if notes:
+        extra["notes"] = notes
     for metric in metrics:
         scores[metric] = None
-        explanations[metric] = NO_RULE_MATCHED
+        missing: Set[str] = set()
+        matched: Optional[Mapping[str, Any]] = None
         for rule in active:
             if str(rule.get("metric") or DEFAULT_METRIC) != metric:
                 continue
@@ -514,10 +688,28 @@ def score_from_rules(
             if holds is True:
                 score = int(rule.get("score") or 0)
                 if 1 <= score <= 6:
-                    scores[metric] = score
-                    explanations[metric] = render_explanation(rule.get("explanation"), inputs)
-                    extra.setdefault("matched", {})[metric] = rule.get("position")
+                    matched = rule
                     break
+            elif holds is None:
+                missing |= _unknown_names(rule.get("condition"), inputs)
+        parts: List[str] = []
+        if matched is not None and (not missing or int(matched.get("score")) > LOWEST_SCORE):
+            scores[metric] = int(matched.get("score"))
+            parts.append(render_explanation(matched.get("explanation"), inputs))
+            extra.setdefault("matched", {})[metric] = matched.get("position")
+            if missing:
+                parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+                parts.append(COULD_BE_HIGHER)
+        elif matched is not None:
+            parts.append(NOTHING_FOUND_SO_FAR)
+            parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+        else:
+            parts.append(NO_RULE_MATCHED)
+            if missing:
+                parts.append(NOT_RECORDED.format(names=_named(missing, labels)))
+        if missing:
+            extra.setdefault("incomplete", {})[metric] = sorted(missing)
+        explanations[metric] = " ".join(part for part in parts + notes if part)
     return finalize(scores, {}, explanations, extra=extra)
 
 
@@ -540,8 +732,43 @@ def run_scorer(
         ruleset = load_scoring_rules()
     rules = (ruleset.get("rules") or {}).get((definition.area, definition.option), [])
     return score_from_rules(
-        definition.inputs(area_values, artifacts, context), rules, option_version(definition, ruleset)
+        definition.inputs(area_values, artifacts, context),
+        rules,
+        option_version(definition, ruleset),
+        definition.input_names,
     )
+
+
+def _lock_number(area: str, option: str) -> int:
+    """A stable 64-bit number for an option's rules, for an advisory lock."""
+
+    digest = hashlib.sha256(f"rolodex.scoring_rules:{area}.{option}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def lock_option_rules(keys: Iterable[Tuple[str, str]]) -> None:
+    """Make changes to these options' rules happen one at a time, until the transaction ends.
+
+    Call it inside ``transaction.atomic()``, before reading or changing
+    the option's rules. Two changes to one option then cannot both read
+    the same "latest version", and a change is whole before the next one
+    starts. The locks are taken in a fixed order, so an import that
+    touches several options cannot deadlock with another.
+
+    A PostgreSQL transaction-level advisory lock: it is held by the
+    database, not by a row that could be missing, and it is released when
+    the transaction commits or rolls back.
+    """
+
+    from django.db import connection, transaction
+
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("An option's rules are changed inside a transaction.")
+    if connection.vendor != "postgresql":  # pragma: no cover - the project runs on PostgreSQL
+        return
+    with connection.cursor() as cursor:
+        for area, option in sorted({(str(area), str(option)) for area, option in keys}):
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_lock_number(area, option)])
 
 
 def record_rules_change(area: str, option: str, user: Any = None) -> int:
@@ -549,13 +776,19 @@ def record_rules_change(area: str, option: str, user: Any = None) -> int:
 
     Called after any change to the option's rules (a rule added, edited,
     removed or a file imported), inside the change's transaction. The copy
-    is what explains a score stored with that version later on.
+    is what the option is scored by from then on, and what explains a
+    score stored with that version later (see ``load_scoring_rules``).
+
+    The option's lock is taken here too (it is the caller's to take first,
+    before it changes a rule; taking it twice in one transaction is
+    harmless), so the next version number cannot be worked out twice.
     """
 
     from django.db.models import Max
 
     from ghostwriter.rolodex.models import ScoringRule, ScoringRuleRevision
 
+    lock_option_rules([(area, option)])
     latest = ScoringRuleRevision.objects.filter(area=area, option=option).aggregate(top=Max("version"))["top"]
     version = int(latest or 0) + 1
     rows = list(
@@ -572,3 +805,73 @@ def record_rules_change(area: str, option: str, user: Any = None) -> int:
         changed_by=user if getattr(user, "pk", None) else None,
     )
     return version
+
+
+def rules_out_of_step() -> List[str]:
+    """Name the options whose rows in the table differ from the rules they are scored by.
+
+    An option is scored by the copy in its latest revision, which every
+    change made on the screens writes. Rows changed some other way (by
+    hand in the database) are therefore not in effect until a rule of the
+    option is saved on its screen, which records them. This finds them so
+    the rule list can say so. An option with rows and no revision at all
+    is scored by its rows and is not out of step.
+    """
+
+    from ghostwriter.rolodex.models import ScoringRule, ScoringRuleRevision
+
+    latest: Dict[Tuple[str, str], Any] = {}
+    for area, option, snapshot in ScoringRuleRevision.objects.order_by("area", "option", "version").values_list(
+        "area", "option", "rules"
+    ):
+        latest[(area, option)] = snapshot
+
+    def plain(rows: Any) -> List[Tuple[Any, ...]]:
+        return sorted(
+            (
+                str(row.get("metric") or DEFAULT_METRIC),
+                int(row.get("position") or 0),
+                str(row.get("condition") or ""),
+                int(row.get("score") or 0),
+                str(row.get("explanation") or ""),
+                bool(row.get("active", True)),
+            )
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, Mapping)
+        )
+
+    table: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for row in ScoringRule.objects.values(
+        "area", "option", "metric", "position", "condition", "score", "explanation", "active"
+    ):
+        table.setdefault((row["area"], row["option"]), []).append(row)
+    return sorted(
+        f"{area}.{option}"
+        for (area, option), snapshot in latest.items()
+        if plain(snapshot) != plain(table.get((area, option), []))
+    )
+
+
+def replay_rules(area: str, option: str, version: Any, inputs: Optional[Mapping[str, Any]]) -> Optional[OptionScore]:
+    """Score ``inputs`` by the rules as they stood at ``version``; ``None`` when that version is not kept.
+
+    ``version`` is a stored ``rule_version`` (``rules-3``) or its number.
+    The shipped rules answer for ``rules-default``.
+    """
+
+    from ghostwriter.rolodex.models import ScoringRuleRevision
+    from ghostwriter.rolodex.scoring import registry
+
+    definition = registry.get_definition(area, option)
+    labels = definition.input_names if definition is not None else None
+    label = str(version)
+    if label == DEFAULT_RULES_VERSION:
+        return score_from_rules(inputs, default_rules().get((area, option), []), label, labels)
+    try:
+        number = int(label.rsplit("-", 1)[-1])
+    except ValueError:
+        return None
+    revision = ScoringRuleRevision.objects.filter(area=area, option=option, version=number).first()
+    if revision is None:
+        return None
+    return score_from_rules(inputs, _snapshot_rules(revision.rules), version_label(number), labels)

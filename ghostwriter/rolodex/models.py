@@ -48,6 +48,7 @@ from ghostwriter.rolodex.ad_thresholds import (
     AD_THRESHOLD_KEY_CHOICES,
     AD_THRESHOLD_TYPE_CHOICES,
 )
+from ghostwriter.rolodex.numbers import safe_int as stored_int
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
 
 User = get_user_model()
@@ -1633,9 +1634,19 @@ class Project(models.Model):
         they would be read from is gone.
         """
 
+        return self.firewall_artifacts_stale_for(self.data_artifacts)
+
+    def firewall_artifacts_stale_for(self, artifacts: Any) -> bool:
+        """The same question as ``firewall_artifacts_stale``, asked of ``artifacts``.
+
+        A rebuild asks it of the results it has just read, before they are
+        stored, so that what is scored from them is checked against the
+        same facts that decide whether a firewall report must be read again.
+        """
+
         from ghostwriter.rolodex.data_parsers import data_file_matches_version
 
-        artifacts = self.data_artifacts if isinstance(self.data_artifacts, dict) else {}
+        artifacts = artifacts if isinstance(artifacts, dict) else {}
         recorded = artifacts.get(FIREWALL_AUDITS_KEY)
         source = artifacts.get(FIREWALL_SOURCE_KEY)
         files = {data_file.pk: data_file for data_file in self.firewall_data_files()}
@@ -2024,7 +2035,7 @@ class Project(models.Model):
         from ghostwriter.rolodex.ad_hygiene_scoring import (
             AD_HYGIENE_METRICS,
             inactive_days as ad_inactive_days,
-            parse_functional_level,
+            past_threshold as ad_past_threshold,
             prefill_risk_words as prefill_ad_risk_words,
             threshold_entry as ad_threshold_entry,
         )
@@ -2208,21 +2219,10 @@ class Project(models.Model):
             artifacts.pop("endpoint", None)
 
         def _safe_int(value: Any) -> int:
-            if value in (None, ""):
-                return 0
             if isinstance(value, bool):
                 return int(value)
-            if isinstance(value, (int, float)):
-                return int(value)
-            if isinstance(value, str):
-                text = value.strip()
-                if not text:
-                    return 0
-                try:
-                    return int(float(text))
-                except ValueError:
-                    return 0
-            return 0
+            # Never raises: infinity and a figure too large to be a count give 0.
+            return stored_int(value, 0)
 
         def _normalize_cap_value(value: Any) -> str:
             if value in (None, ""):
@@ -2618,29 +2618,18 @@ class Project(models.Model):
                         domain_issues = ad_cap_map.setdefault(domain, {})
                         domain_issues[issue] = entry
 
-                total_accounts = _safe_int(domain_entry.get("total_accounts"))
-                enabled_accounts = _safe_int(domain_entry.get("enabled_accounts"))
-                enabled_for_threshold = max(enabled_accounts, 0)
                 for metric_key, threshold_key, _metric_label in AD_HYGIENE_METRICS:
                     threshold = ad_threshold_entry(ad_threshold_map, threshold_key)
-                    threshold_type = threshold.get("threshold_type")
                     issue = str(threshold.get("issue") or "")
-                    try:
-                        limit = float(threshold.get("value"))
-                    except (TypeError, ValueError):
-                        continue
                     if not issue:
                         continue
-                    if threshold_type == "min_ratio":
-                        past = total_accounts > 0 and (enabled_accounts / float(total_accounts)) < limit
-                    elif threshold_type == "level":
-                        level = parse_functional_level(domain_entry.get("functionality_level"))
-                        past = level is not None and level < limit
-                    elif threshold_type == "percent_of_enabled":
-                        past = _safe_int(domain_entry.get(metric_key)) > enabled_for_threshold * limit
-                    else:
-                        past = _safe_int(domain_entry.get(metric_key)) > limit
-                    if past:
+                    # Only a metric that was measured and is past its
+                    # threshold. One that cannot be measured (no enabled
+                    # or total accounts to set it against, a count that is
+                    # not a whole number) raises nothing: a missing
+                    # denominator is not a failed ratio.
+                    past, _measured = ad_past_threshold(metric_key, domain_entry, threshold)
+                    if past is True:
                         _record_ad_issue(issue)
 
         if ad_cap_map:

@@ -15,6 +15,8 @@ from ghostwriter.rolodex.ad_hygiene_scoring import (
     AD_HYGIENE_METRIC_LABELS,
     VERSION,
     score_ad_hygiene,
+    settings_snapshot,
+    settings_version,
 )
 from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore
 
@@ -56,7 +58,14 @@ def score(area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mappin
         extra={
             "domains": domain_results,
             "unrecognised_levels": unrecognised,
-            "rule_version": VERSION,
+            # The code and a digest of the thresholds, bands and weights in
+            # effect, with a copy of them: enough to work this score out
+            # again after an administrator has changed a threshold.
+            "rule_version": settings_version(threshold_map),
+            "settings": settings_snapshot(threshold_map),
+            "unweighted_only": sorted(
+                name for name, domain_result in domain_results.items() if domain_result.get("unweighted_only")
+            ),
         },
     )
 

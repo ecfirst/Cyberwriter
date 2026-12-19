@@ -12,10 +12,11 @@ from django.apps import apps
 from django.utils import timezone
 
 from ghostwriter.reporting.models import RiskScoreRangeMapping
-from ghostwriter.rolodex import report_card_grades
+from ghostwriter.rolodex import numbers, report_card_grades
 from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_SCORE_OVERRIDE_FIELDS
 from ghostwriter.rolodex.models import normalize_project_scoping
 from ghostwriter.rolodex.option_cards import deep_merge, normalize_option_area_payload
+from ghostwriter.rolodex.scoring import registry as option_registry
 from ghostwriter.rolodex.scoring.overrides import (
     OVERRIDE_HISTORY_KEY,
     OverrideError,
@@ -24,7 +25,7 @@ from ghostwriter.rolodex.scoring.overrides import (
     history_entry,
     user_label,
 )
-from ghostwriter.rolodex.scoring.rules import prefill_options
+from ghostwriter.rolodex.scoring.rules import MODE_ADVISORY, load_scoring_modes, option_mode, prefill_options
 from ghostwriter.rolodex.workbook_defaults import normalize_workbook_payload
 
 
@@ -74,6 +75,9 @@ AREA_FIELDS = {
     "iam_cloud_config": {"pass", "fail"},
     "system_config": {"average_pass", "average_fail", "unique_pass", "unique_fail"},
 }
+
+# Typed numbers that are averages, not counts.
+MEASURE_FIELDS = {"average_pass", "average_fail"}
 
 AD_DOMAIN_COUNT_FIELDS = {
     "domain_admins",
@@ -165,25 +169,28 @@ def _score_to_risk(score: Optional[Decimal], score_map: Mapping[str, Any]) -> Op
 
 
 def _as_int(value: Any) -> Optional[int]:
-    if value in (None, ""):
-        return None
+    """Return a typed count, or ``None`` when what was typed is not one.
+
+    A fraction is not cut down to a whole number, and a value with no
+    whole form (infinity, a figure too large to be a count, a negative
+    number) is not a count. ``None`` leaves the field empty: it is then
+    not assessed, never a 0.
+    """
+
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, (int, Decimal)):
-        return int(value)
-    if isinstance(value, float):
-        if math.isnan(value):
-            return None
-        return int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            return int(float(text))
-        except ValueError:
-            return None
-    return None
+    return numbers.whole_number(value)
+
+
+def _as_measure(value: Any) -> Optional[Any]:
+    """Return a typed number that may carry a fraction (an average), whole when it is whole."""
+
+    if isinstance(value, bool):
+        return None
+    number = numbers.finite_number(value, minimum=0, maximum=numbers.MAX_COUNT)
+    if number is None:
+        return None
+    return int(number) if number == int(number) else round(number, 2)
 
 
 def _normalize_general_payload(payload: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -743,7 +750,9 @@ def _normalize_area_payload(area: str, payload: Optional[Mapping[str, Any]]) -> 
         return normalized
     for field in allowed_fields:
         if field in payload:
-            normalized[field] = _as_int(payload.get(field))
+            # An average across the systems reviewed may carry a fraction.
+            reader = _as_measure if field in MEASURE_FIELDS else _as_int
+            normalized[field] = reader(payload.get(field))
     return normalized
 
 
@@ -833,10 +842,19 @@ def weighted_power_mean(
 ) -> Optional[Decimal]:
     """Return ``(sum(w_i * s_i ** p)) ** (1 / p)`` over the provided scores, rounded to 0.1.
 
+    ``weights`` names everything that counts (every option in scope, or every
+    metric), scored yet or not.
+
     * Options whose score is ``None`` (not yet entered) are excluded and the remaining
       weights are renormalized, so a blank never counts as a 0.
-    * When ``weights`` is empty, or the kept weights sum to 0 (e.g. only an unweighted
-      option is in scope), every kept score gets an equal share.
+    * A weight of 0 means "does not move the total". So when something in
+      ``weights`` carries a weight and none of the weighted ones has a score
+      yet, there is no total: the result is ``None``, however many
+      zero-weight scores there are. A zero-weight score never stands in for
+      the weighted ones that are still to come.
+    * When ``weights`` is empty, or every weight in it is 0, there is nothing
+      to say one counts more than another: every kept score gets an equal
+      share.
     * ``p = 1`` is the plain weighted average. Larger ``p`` lets high scores dominate while
       keeping the result between the lowest and highest input score.
     """
@@ -846,15 +864,20 @@ def weighted_power_mean(
         return None
 
     entries: list[tuple[Decimal, Decimal]] = []
+    any_weighted = False
     if weights:
         for option, weight in weights.items():
-            if option not in provided:
-                continue
             try:
                 weight_value = Decimal(str(weight))
+                if not weight_value.is_finite():
+                    weight_value = Decimal("0")
             except Exception:
                 weight_value = Decimal("0")
-            entries.append((provided[option], max(weight_value, Decimal("0"))))
+            weight_value = max(weight_value, Decimal("0"))
+            if weight_value > 0:
+                any_weighted = True
+            if option in provided:
+                entries.append((provided[option], weight_value))
     else:
         entries = [(value, Decimal("1")) for value in provided.values()]
 
@@ -863,6 +886,9 @@ def weighted_power_mean(
 
     weight_sum = sum((weight for _, weight in entries), Decimal("0"))
     if weight_sum <= 0:
+        if any_weighted:
+            # Only zero-weight scores so far; the weighted ones are not scored yet.
+            return None
         entries = [(score, Decimal("1")) for score, _ in entries]
         weight_sum = Decimal(len(entries))
 
@@ -1217,6 +1243,8 @@ def _apply_computed_option_score(
         entry.pop("score_override_by", None)
         entry.pop("score_override_at", None)
         entry.pop("score_override_note", None)
+        entry.pop("score_typed_by", None)
+        entry.pop("score_typed_at", None)
         if was_override:
             entry[OVERRIDE_HISTORY_KEY] = extend_history(
                 entry.get(OVERRIDE_HISTORY_KEY),
@@ -1236,6 +1264,8 @@ def _apply_computed_option_score(
             reason = clean_reason(None if note is _NO_NOTE else note, field, label)
             score = posted
             entry["score_source"] = "override"
+            entry.pop("score_typed_by", None)
+            entry.pop("score_typed_at", None)
             entry["score_override_note"] = reason
             entry["score_override_by"] = user_label(user) or None
             entry["score_override_at"] = now
@@ -1259,6 +1289,54 @@ def _apply_computed_option_score(
     entry["risk"] = _score_to_risk(score, risk_score_map)
     category_entry[option_key] = entry
     return score
+
+
+def _apply_typed_option_score(
+    category_entry: MutableMapping[str, Any],
+    option_key: str,
+    posted: Optional[Decimal],
+    *,
+    risk_score_map: Mapping[str, Any],
+    user: Any = None,
+) -> Optional[Decimal]:
+    """Set the score of an option whose computed score is advisory, and return it.
+
+    The score of such an option is whatever an analyst types. This is the
+    one place a score becomes ``typed``: when the value posted differs
+    from the one stored, it is recorded as typed, with who typed it and
+    when. A value posted back unchanged changes nothing, so a page that
+    sends every score back does not make any of them "typed".
+
+    A stored override that is typed over stops being an override: its
+    reason no longer describes the score. The change is added to the
+    option's history, and the earlier entries stay.
+    """
+
+    entry = category_entry.get(option_key)
+    entry = dict(entry) if isinstance(entry, Mapping) else {"score": None, "risk": None}
+    stored = _as_decimal(entry.get("score"))
+    if posted != stored:
+        now = timezone.now().isoformat(timespec="seconds")
+        if entry.get("score_source") == "override":
+            entry[OVERRIDE_HISTORY_KEY] = extend_history(
+                entry.get(OVERRIDE_HISTORY_KEY),
+                [history_entry("option", "typed", _plain_score(stored), _plain_score(posted), None, user, now)],
+            )
+        for key in ("score_override_note", "score_override_by", "score_override_at"):
+            entry.pop(key, None)
+        entry["score_source"] = "typed"
+        entry.pop("score_typed_via", None)
+        if posted is None:
+            entry.pop("score_typed_by", None)
+            entry.pop("score_typed_at", None)
+        else:
+            entry["score_typed_by"] = user_label(user) or None
+            entry["score_typed_at"] = now
+        stored = posted
+    entry["score"] = None if stored is None else float(stored)
+    entry["risk"] = _score_to_risk(stored, risk_score_map)
+    category_entry[option_key] = entry
+    return stored
 
 
 def _strict_override_score(raw: Any, label: str, field: str) -> Optional[Decimal]:
@@ -1530,7 +1608,16 @@ def build_workbook_entry_payload(
     category_scores: Dict[str, Optional[Decimal]] = {}
     # The options whose computed score is their score. An advisory option's
     # score is typed, like that of an option with no scorer at all.
-    computed_options = prefill_options() if getattr(project, "is_ca_model", False) else set()
+    computed_options: set = set()
+    advisory_options: set = set()
+    if getattr(project, "is_ca_model", False):
+        scoring_modes = load_scoring_modes()
+        computed_options = prefill_options(scoring_modes)
+        advisory_options = {
+            (definition.area, definition.option)
+            for definition in option_registry.all_definitions()
+            if option_mode(definition, scoring_modes) == MODE_ADVISORY
+        }
     if isinstance(scores, Mapping):
         score_updates = deepcopy(normalized_workbook.get("external_internal_grades", {}))
         scoping_weights = getattr(project, "scoping_weights", {}) or {}
@@ -1561,6 +1648,14 @@ def build_workbook_entry_payload(
                     )
                     if not in_scope:
                         option_scores.pop(option_key, None)
+                    continue
+                if (category, option_key) in advisory_options:
+                    # Typed by the analyst, and recorded as that. An option
+                    # outside the project's scope has no score to set.
+                    if scoping_option_selected(scoping_state, category, option_key):
+                        option_scores[option_key] = _apply_typed_option_score(
+                            category_entry, option_key, score_value, risk_score_map=risk_score_map, user=user
+                        )
                     continue
                 option_scores[option_key] = score_value
                 if isinstance(category_entry.get(option_key), Mapping):

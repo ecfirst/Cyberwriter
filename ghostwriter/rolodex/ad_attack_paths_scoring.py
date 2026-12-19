@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from ghostwriter.rolodex.numbers import safe_int
 from ghostwriter.rolodex.scoring.types import CellRule
 
 _ESC_PATTERN = re.compile(r"ESC\s*(\d+)", re.IGNORECASE)
@@ -1271,7 +1272,8 @@ def _domain_privileged_count(ad_domain_entry: Optional[Mapping[str, Any]]) -> in
         if isinstance(value, bool):
             continue
         if isinstance(value, (int, float)):
-            total += int(value)
+            # Never raises: a number with no whole form adds nothing.
+            total += safe_int(value, 0)
     return total
 
 

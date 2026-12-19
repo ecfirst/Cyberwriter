@@ -3881,22 +3881,49 @@ class ProjectWorkbookUpload(RoleBasedAccessControlMixin, SingleObjectMixin, View
             parsed = form.cleaned_data.get("parsed_workbook", {})
             if hasattr(workbook_file, "seek"):
                 workbook_file.seek(0)
-            if project.workbook_file:
-                project.workbook_file.delete(save=False)
+            # The workbook this one replaces is kept until the import has
+            # been saved and the project rebuilt from it. If either fails,
+            # the request's transaction is undone and the project still has
+            # its earlier workbook, file included.
+            previous_storage = project.workbook_file.storage if project.workbook_file else None
+            previous_name = project.workbook_file.name if project.workbook_file else ""
             project.workbook_file = workbook_file
             project.workbook_data = parsed
             project.data_responses = ensure_data_responses_defaults({})
-            if project.is_ca_model:
-                # An imported workbook replaces the typed values. It cannot
-                # carry a score override, who made one or why: those are
-                # decided in the project, with a reason. The scores worked
-                # out from the uploaded evidence are worked out again here,
-                # so none is taken from the file.
-                project.workbook_data = drop_imported_overrides(project.workbook_data)
-                project.save()
-                project.rebuild_data_artifacts(changed_file_ids=set())
-            else:
-                project.save()
+            try:
+                if project.is_ca_model:
+                    # An imported workbook replaces the typed values. Of an
+                    # option that has a scorer it can carry one thing: a
+                    # score typed for an option whose computed score is
+                    # advisory, recorded as typed in by this import. It
+                    # cannot carry a computed score, an override, who made
+                    # one or why: those are the server's to write. The
+                    # scores worked out from the evidence are worked out
+                    # again here, so none is taken from the file.
+                    project.workbook_data = drop_imported_overrides(project.workbook_data, user=request.user)
+                    project.save()
+                    project.rebuild_data_artifacts(changed_file_ids=set())
+                else:
+                    project.save()
+            except Exception:
+                # Nothing is kept of the import, the file it stored included.
+                stored = project.workbook_file
+                if stored and getattr(stored, "_committed", False) and stored.name and stored.name != previous_name:
+                    try:
+                        stored.storage.delete(stored.name)
+                    except Exception:  # pylint: disable=broad-except
+                        logger.exception("Could not remove the workbook file of a failed import")
+                raise
+            new_name = project.workbook_file.name if project.workbook_file else ""
+            if previous_storage is not None and previous_name and previous_name != new_name:
+
+                def _remove_previous_workbook(storage=previous_storage, name=previous_name):
+                    try:
+                        storage.delete(name)
+                    except Exception:  # pylint: disable=broad-except
+                        logger.exception("Could not remove the workbook file that was replaced")
+
+                transaction.on_commit(_remove_previous_workbook)
             messages.success(request, "Workbook uploaded successfully.")
         else:
             error_message = form.errors.as_text()

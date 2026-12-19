@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import OptionDefinition
 
@@ -44,18 +45,14 @@ _REF_SPLIT_RE = re.compile(r"[,;\r\n]+")
 def typed_count(value: Any) -> Optional[int]:
     """Return a typed count as a whole number, or ``None`` when nothing usable was typed."""
 
-    if isinstance(value, bool) or value in (None, ""):
-        return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        try:
-            number = float(str(value).strip())
-        except (TypeError, ValueError):
-            return None
-    if number != number or number < 0 or number == float("inf"):
-        return None
-    return int(number)
+    # A fraction is not cut down to a whole number, and infinity is not a count.
+    return whole_number(value)
+
+
+def typed_average(value: Any) -> Optional[float]:
+    """Return a typed average, which may carry a fraction, or ``None``."""
+
+    return finite_number(value, minimum=0, maximum=MAX_COUNT)
 
 
 def checked_total(passed: Any, failed: Any) -> Optional[int]:
@@ -66,6 +63,16 @@ def checked_total(passed: Any, failed: Any) -> Optional[int]:
     if passed is None or failed is None:
         return None
     return passed + failed
+
+
+def _average_total(passed: Any, failed: Any) -> Optional[Any]:
+    """Return average pass plus average fail, whole when it is whole; ``None`` unless both are known."""
+
+    passed, failed = typed_average(passed), typed_average(failed)
+    if passed is None or failed is None:
+        return None
+    total = passed + failed
+    return int(total) if total == int(total) else round(total, 2)
 
 
 def clean_cis_level(value: Any) -> Optional[str]:
@@ -191,7 +198,7 @@ def derive_system_configuration(
         "cis_level_label": CIS_LEVEL_LABELS.get(level or ""),
         "manual": typed_count(area.get("manual")),
         "not_assessed": typed_count(area.get("not_assessed")),
-        "checked": checked_total(area.get(SYSTEM_PASS_KEY), area.get(SYSTEM_FAIL_KEY)),
+        "checked": _average_total(area.get(SYSTEM_PASS_KEY), area.get(SYSTEM_FAIL_KEY)),
     }
 
 

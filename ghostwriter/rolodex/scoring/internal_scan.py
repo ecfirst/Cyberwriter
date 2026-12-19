@@ -132,7 +132,7 @@ def _typed_number(value: Any) -> Optional[int]:
         return None
     try:
         number = int(float(str(value).strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if number >= 0 else None
 

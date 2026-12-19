@@ -16,8 +16,9 @@ from ghostwriter.rolodex.models import OptionScoringMode, Project, ScoringRule
 from ghostwriter.rolodex.option_cards import build_option_cards, build_option_scoring
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex.scoring.apply import (
+    OUT_OF_SCOPE_KEY,
     _grade_entry,
-    _retired_advisory_entry,
+    _retired_grade_entry,
     drop_imported_overrides,
 )
 from ghostwriter.rolodex.scoring.rules import record_rules_change
@@ -84,21 +85,74 @@ class GradeEntryTests(SimpleTestCase):
         entry = self.entry({"score": 2.0, "risk": "Medium"}, 5, "prefill", default_mode="prefill")
         self.assertEqual((entry["score"], entry["score_source"]), (5.0, "computed"))
 
-    def test_an_override_survives_in_prefill_and_becomes_typed_in_advisory(self):
+    def test_an_override_keeps_its_reason_in_either_mode(self):
         override = {"score": 3.0, "score_source": "override", "score_override_note": "Reason",
-                    "score_override_by": "amy"}
-        kept = self.entry(override, 5, "prefill")
-        self.assertEqual((kept["score"], kept["score_source"], kept["score_override_note"]),
-                         (3.0, "override", "Reason"))
-        advisory = self.entry(override, 5, "advisory")
-        self.assertEqual((advisory["score"], advisory["score_source"]), (3.0, "typed"))
+                    "score_override_by": "amy", "score_override_at": "2026-12-01T10:00:00+00:00",
+                    "score_override_history": [{"action": "set"}]}
+        for mode in ("prefill", "advisory", "prefill"):
+            with self.subTest(mode=mode):
+                override = self.entry(override, 5, mode)
+                self.assertEqual(
+                    (override["score"], override["score_source"], override["score_override_note"],
+                     override["score_override_by"], override["score_override_at"]),
+                    (3.0, "override", "Reason", "amy", "2026-12-01T10:00:00+00:00"),
+                )
+                self.assertEqual(override["score_override_history"], [{"action": "set"}])
 
-    def test_an_advisory_option_out_of_scope_keeps_the_typed_score_only(self):
-        entry = _retired_advisory_entry(self.entry({"score": 2.0}, 5, "advisory"))
-        self.assertEqual(entry["score"], 2.0)
-        self.assertIsNone(entry["computed_score"])
-        self.assertEqual((entry["metric_scores"], entry["explanations"], entry["details"]), ({}, {}, {}))
-        self.assertIsNone(_retired_advisory_entry(None))
+    def test_a_computed_score_never_becomes_a_typed_one_through_a_change_of_mode(self):
+        # Review finding CW-C01: pre-fill 1 -> advisory (nobody typed) -> pre-fill 6.
+        computed_one = self.entry(None, 1, "prefill", default_mode="prefill")
+        self.assertEqual((computed_one["score"], computed_one["score_source"]), (1.0, "computed"))
+        advisory = self.entry(computed_one, 1, "advisory", default_mode="prefill")
+        # Nobody typed it, so in advisory the option has no score. What was computed is beside it.
+        self.assertIsNone(advisory["score"])
+        self.assertIsNone(advisory["risk"])
+        self.assertEqual(advisory["computed_score"], 1.0)
+        back = self.entry(advisory, 6, "prefill", default_mode="prefill")
+        self.assertEqual((back["score"], back["score_source"], back["risk"]), (6.0, "computed", "High"))
+        # The same when the evidence has gone: nothing stale is left standing.
+        gone = _grade_entry(advisory, OptionScore(aggregate=None), RISK_MAP, mode="prefill",
+                            default_mode="prefill", version="rules-1")
+        self.assertEqual((gone["score"], gone["score_source"]), (None, "computed"))
+
+    def test_a_score_with_no_source_on_an_option_scored_in_code_is_not_taken_as_typed(self):
+        advisory = self.entry({"score": 1.0, "risk": "Low"}, 6, "advisory", default_mode="prefill")
+        self.assertIsNone(advisory["score"])
+        self.assertEqual(advisory["computed_score"], 6.0)
+
+    def test_who_typed_a_score_is_kept_while_it_stands_and_dropped_with_it(self):
+        typed = {"score": 2.0, "score_source": "typed", "score_typed_by": "amy",
+                 "score_typed_at": "2026-12-01T10:00:00+00:00"}
+        for mode in ("advisory", "prefill"):
+            entry = self.entry(typed, 5, mode, default_mode="advisory")
+            self.assertEqual((entry["score"], entry["score_source"], entry["score_typed_by"]), (2.0, "typed", "amy"))
+        stale = self.entry({"score": 5.0, "score_source": "computed", "score_typed_by": "amy"}, 5, "prefill")
+        self.assertNotIn("score_typed_by", stale)
+
+    def test_an_analysts_score_is_set_aside_out_of_scope_and_comes_back_as_what_it_was(self):
+        self.assertIsNone(_retired_grade_entry(None))
+        typed = self.entry({"score": 2.0, "score_source": "typed", "score_typed_by": "amy"}, 5, "prefill",
+                           default_mode="advisory")
+        override = self.entry({"score": 3.0, "score_source": "override", "score_override_note": "Reason",
+                               "score_override_by": "amy"}, 5, "prefill")
+        for entry, source in ((typed, "typed"), (override, "override")):
+            with self.subTest(source=source):
+                retired = _retired_grade_entry(entry, "advisory")
+                # Nothing current is left: no score, no risk, nothing computed.
+                self.assertEqual((retired["score"], retired["risk"], retired["computed_score"]), (None, None, None))
+                self.assertEqual((retired["metric_scores"], retired["explanations"], retired["details"]),
+                                 ({}, {}, {}))
+                self.assertEqual(retired["score_source"], "computed")
+                self.assertEqual(retired[OUT_OF_SCOPE_KEY]["score_source"], source)
+                for mode in ("prefill", "advisory"):
+                    back = self.entry(retired, 5, mode, default_mode="advisory")
+                    self.assertEqual((back["score"], back["score_source"]), (entry["score"], source))
+                    self.assertNotIn(OUT_OF_SCOPE_KEY, back)
+                    self.assertEqual(back.get("score_typed_by"), entry.get("score_typed_by"))
+                    self.assertEqual(back.get("score_override_note"), entry.get("score_override_note"))
+        # A computed score is not set aside: there is nothing of an analyst's in it.
+        computed_entry = self.entry(None, 5, "prefill")
+        self.assertNotIn(OUT_OF_SCOPE_KEY, _retired_grade_entry(computed_entry, "prefill"))
 
 
 class ModeViewBase(TestCase):
@@ -263,11 +317,20 @@ class AdvisoryAndPrefillTests(ModeViewBase):
                 }
             }
         }
+        # A claimed override is not an analyst's typed score, in either mode: nothing of it is kept.
         entry = drop_imported_overrides(json.loads(json.dumps(workbook)))["external_internal_grades"]["external"]
-        self.assertEqual(entry["osint"], {"score": 2.0, "score_source": "typed"})
+        self.assertEqual(entry["osint"], {})
+        # A typed score for an advisory option is the file's to carry, recorded as brought in by the import.
+        typed = {"external_internal_grades": {"external": {"osint": {"score": 2.0, "score_source": "typed"}}}}
+        entry = drop_imported_overrides(json.loads(json.dumps(typed)), user=self.user)
+        entry = entry["external_internal_grades"]["external"]["osint"]
+        self.assertEqual((entry["score"], entry["score_source"], entry["score_typed_via"], entry["score_typed_by"]),
+                         (2.0, "typed", "import", self.user.username))
+        self.assertTrue(entry["score_typed_at"])
         self.prefill()
-        entry = drop_imported_overrides(json.loads(json.dumps(workbook)))["external_internal_grades"]["external"]
-        self.assertEqual(entry["osint"], {"score": None, "risk": None, "score_source": "computed"})
+        for claim in (workbook, typed):
+            entry = drop_imported_overrides(json.loads(json.dumps(claim)))["external_internal_grades"]["external"]
+            self.assertEqual(entry["osint"], {})
 
 
 class CodeScorerInAdvisoryTests(ModeViewBase):

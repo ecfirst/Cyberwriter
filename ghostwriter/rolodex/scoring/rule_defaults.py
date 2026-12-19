@@ -8,16 +8,21 @@ those names in braces.
 
 These are starting values, reviewed on 2026-12-10 and 2026-12-11. They are
 used for an option until its rules are changed on the "Scoring rules"
-screens, and migration ``0110`` puts the same rules in the table. Every
-list ends with a rule that says what "nothing found" is: there is no
+screens; migrations ``0110`` and ``0111`` put the same rules in the table.
+Every list ends with a rule that says what "nothing found" is: there is no
 catch-all, so a value that is not known never ends in a score of 1.
+
+An explanation says only what its own rule's condition shows. A rule can
+hold while one above it could not be decided (the score is then a floor,
+and the scorer adds what was not recorded), so "12 Medium findings" is
+right where "12 Medium findings and no High" might not be.
 """
 
 SEVERITY_RULES_FIVE_MEDIUM = (
     ("unique_high > 0", 5, "{unique_high} unique High finding(s)."),
-    ("unique_medium >= 5", 4, "{unique_medium} unique Medium findings and no High."),
-    ("unique_medium >= 1", 3, "{unique_medium} unique Medium finding(s) and no High."),
-    ("unique_low > 0", 2, "Low findings only ({unique_low})."),
+    ("unique_medium >= 5", 4, "{unique_medium} unique Medium findings."),
+    ("unique_medium >= 1", 3, "{unique_medium} unique Medium finding(s)."),
+    ("unique_low > 0", 2, "{unique_low} unique Low finding(s)."),
     ("unique_high == 0 and unique_medium == 0 and unique_low == 0", 1, "No findings."),
 )
 
@@ -36,9 +41,9 @@ DEFAULT_SCORING_RULES = (
         (
             ("validated_exploitable > 0", 6, "{validated_exploitable} vulnerability(ies) confirmed exploitable."),
             ("unique_high > 0", 5, "{unique_high} unique High finding(s)."),
-            ("unique_medium >= 10", 4, "{unique_medium} unique Medium findings and no High."),
-            ("unique_medium >= 1", 3, "{unique_medium} unique Medium finding(s) and no High."),
-            ("unique_low > 0", 2, "Low findings only ({unique_low})."),
+            ("unique_medium >= 10", 4, "{unique_medium} unique Medium findings."),
+            ("unique_medium >= 1", 3, "{unique_medium} unique Medium finding(s)."),
+            ("unique_low > 0", 2, "{unique_low} unique Low finding(s)."),
             ("unique_high == 0 and unique_medium == 0 and unique_low == 0", 1, "No findings."),
         ),
     ),
@@ -50,7 +55,7 @@ DEFAULT_SCORING_RULES = (
             ("zone_transfer == true", 5, "A domain allows zone transfers."),
             ("dmarc_missing == true or spf_missing == true", 4, "A domain has no DMARC policy or no SPF record."),
             ("dmarc_none == true", 3, "A domain's DMARC policy is p=none."),
-            ("issue_count > 0", 2, "{issue_count} other DNS or email finding(s)."),
+            ("issue_count > 0", 2, "{issue_count} DNS or email finding(s)."),
             ("issue_count == 0 and zone_transfer == false", 1, "No findings on the {domains} domain(s) checked."),
         ),
     ),
@@ -64,8 +69,12 @@ DEFAULT_SCORING_RULES = (
                 4,
                 "{breach_with_password} breach account(s) with a password or hash.",
             ),
-            ("leaks > 0", 3, "{leaks} leak(s), none known to hold a password."),
-            ("exposure_count > 0", 2, "Exposure counts only ({exposure_count})."),
+            ("leaks > 0", 3, "{leaks} leak(s)."),
+            (
+                "exposure_count > 0",
+                2,
+                "{exposure_count} address(es), cloud asset(s), host name(s) and domain(s) exposed.",
+            ),
             ("open_buckets == 0 and leaks == 0 and exposure_count == 0", 1, "Nothing found."),
         ),
     ),
@@ -108,8 +117,8 @@ DEFAULT_SCORING_RULES = (
         "iot_iomt",
         (
             ("unique_high > 0", 5, "{unique_high} unique High finding(s) on the devices scanned."),
-            ("unique_medium > 0", 3, "{unique_medium} unique Medium finding(s) and no High."),
-            ("unique_low > 0", 2, "Low findings only ({unique_low})."),
+            ("unique_medium > 0", 3, "{unique_medium} unique Medium finding(s) on the devices scanned."),
+            ("unique_low > 0", 2, "{unique_low} unique Low finding(s) on the devices scanned."),
             ("unique_high == 0 and unique_medium == 0 and unique_low == 0", 1, "No findings."),
         ),
     ),
@@ -177,7 +186,7 @@ DEFAULT_SCORING_RULES = (
                 3,
                 "Unencrypted connections: {unencrypted}. An ordinary user able to log in: {sql_login_allowed}.",
             ),
-            ("listeners > 0", 2, "{listeners} listener(s) found and nothing more serious recorded."),
+            ("listeners > 0", 2, "{listeners} database listener(s) found."),
             ("listeners == 0", 1, "No database listeners found."),
         ),
     ),
@@ -243,7 +252,7 @@ DEFAULT_SCORING_RULES = (
                 "A weak pre-shared key, an apparent rogue access point that is not confirmed "
                 "({rogue_unconfirmed}), or a network the client did not declare ({undeclared}).",
             ),
-            ("hidden > 0", 3, "Hidden networks only ({hidden})."),
+            ("hidden > 0", 3, "{hidden} hidden network(s)."),
             (
                 "open_not_guest == 0 and weak_psk == false and rogue_unconfirmed == 0 and hidden == 0",
                 1,
@@ -267,8 +276,8 @@ DEFAULT_SCORING_RULES = (
         (
             ("known_exploited > 0", 6, "{known_exploited} CVE(s) of the running version known to be exploited."),
             ("cve_high > 0", 5, "{cve_high} Critical or High CVE(s) for the running version."),
-            ("cve_medium > 0", 3, "{cve_medium} Medium CVE(s) and none higher."),
-            ("cve_low > 0", 2, "Low CVEs only ({cve_low})."),
+            ("cve_medium > 0", 3, "{cve_medium} Medium CVE(s) for the running version."),
+            ("cve_low > 0", 2, "{cve_low} Low CVE(s) for the running version."),
             ("cve_high == 0 and cve_medium == 0 and cve_low == 0", 1, "No CVEs for the running version."),
         ),
     ),

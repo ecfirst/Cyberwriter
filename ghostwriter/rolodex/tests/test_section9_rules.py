@@ -22,13 +22,16 @@ from django.urls import reverse
 
 from ghostwriter.factories import MgrFactory, ProjectFactory
 from ghostwriter.modules.linting_utils import LINTER_CONTEXT
-from ghostwriter.rolodex.migrations._ca_part_c_rules import SCORING_RULES
+from ghostwriter.rolodex.migrations._ca_part_c_rules import SCORING_RULES as FIRST_SEED_RULES
+from ghostwriter.rolodex.migrations._ca_part_c_rules_v2 import SCORING_RULES
 from ghostwriter.rolodex.models import OptionScoringMode, Project, ScoringRule, ScoringRuleRevision
 from ghostwriter.rolodex.option_cards import build_option_cards, build_option_scoring
 from ghostwriter.rolodex.scoring import calibration, registry, rule_inputs
 from ghostwriter.rolodex.scoring.rule_defaults import DEFAULT_SCORING_RULES
 from ghostwriter.rolodex.scoring.rules import (
     DEFAULT_RULES_VERSION,
+    NOT_IN_SCOPE,
+    NOTES_KEY,
     default_rules,
     load_scoring_rules,
     score_from_rules,
@@ -38,6 +41,7 @@ from ghostwriter.rolodex.tests.test_scoring_registry import ca_project
 
 PASSWORD = "SuperNaturalReporting!"
 seed_migration = importlib.import_module("ghostwriter.rolodex.migrations.0110_seed_scoring_rules")
+upgrade_migration = importlib.import_module("ghostwriter.rolodex.migrations.0111_upgrade_seeded_scoring_rules")
 
 SEVERITY_CLEAN = {"unique_high": 0, "unique_medium": 0, "unique_low": 0}
 PASS_FAIL_CLEAN = {"checked": 100, "passed": 97, "failed": 3, "pass_pct": 97.0, "fail_pct": 3.0}
@@ -52,8 +56,9 @@ NEXPOSE_CLEAN = dict(
     medium_hosts=0,
     high_host_pct=0.0,
     medium_host_pct=0.0,
-    validated_exploitable=None,
-    validated_on_required=None,
+    # Validation is not part of the scope these values stand for.
+    validated_exploitable=NOT_IN_SCOPE,
+    validated_on_required=NOT_IN_SCOPE,
 )
 SEVERITY_CASES_FIVE = [
     ({"unique_high": 1, "unique_medium": 9}, 5, 1),
@@ -78,7 +83,7 @@ FAIL_RATE_CASES = [
 # option: (values that score 1, [(changes, score, position of the rule that fires), ...])
 CASES = {
     ("external", "nexpose"): (
-        dict(SEVERITY_CLEAN, validated_exploitable=None, is_comprehensive=True),
+        dict(SEVERITY_CLEAN, validated_exploitable=0, is_comprehensive=True),
         [
             ({"validated_exploitable": 1}, 6, 1),
             ({"unique_high": 2, "validated_exploitable": 0}, 5, 2),
@@ -103,7 +108,7 @@ CASES = {
         ],
     ),
     ("external", "osint"): (
-        {"open_buckets": 0, "leaks": 0, "exposure_count": 0, "breach_with_password": None,
+        {"open_buckets": 0, "leaks": 0, "exposure_count": 0, "breach_with_password": NOT_IN_SCOPE,
          "is_comprehensive": False},
         [
             ({"open_buckets": 1, "leaks": 4}, 5, 1),
@@ -160,7 +165,6 @@ CASES = {
             ({"systems": 10, "strings_found": 2}, 3, 3),
             ({"systems": 1, "strings_found": 1}, 3, 3),
             ({}, 1, 4),
-            ({"systems": None}, 1, 4),
         ],
     ),
     ("internal", "sql"): (
@@ -209,13 +213,15 @@ CASES = {
             ({"cracked_pct": 10.0, "any_cracked": True}, 3, 4),
             ({"policy_meets_reference": False}, 3, 4),
             ({}, 1, 5),
-            # No cracking was done: the policy alone decides.
-            ({"privileged_cracked": None, "cracked": None, "cracked_pct": None, "any_cracked": None}, 1, 5),
+            # Cracking is not in the scope: the policy alone decides.
+            ({"privileged_cracked": NOT_IN_SCOPE, "cracked": NOT_IN_SCOPE, "cracked_pct": NOT_IN_SCOPE,
+              "any_cracked": NOT_IN_SCOPE, "hashes_tested": NOT_IN_SCOPE}, 1, 5),
         ],
     ),
     ("wireless", "walkthru"): (
         {"open_networks": 0, "open_not_guest": 0, "psk_networks": 2, "weak_psk": False, "hidden": 0, "rogue": 0,
-         "rogue_confirmed": None, "rogue_unconfirmed": 0, "psk_recovered": None, "undeclared": None},
+         "rogue_confirmed": NOT_IN_SCOPE, "rogue_unconfirmed": 0, "psk_recovered": NOT_IN_SCOPE,
+         "undeclared": NOT_IN_SCOPE},
         [
             ({"rogue_confirmed": 1, "rogue": 1}, 6, 1),
             ({"psk_recovered": 1}, 6, 1),
@@ -240,7 +246,7 @@ CASES = {
         ],
     ),
     ("firewall", "os"): (
-        {"known_exploited": None, "cve_high": 0, "cve_medium": 0, "cve_low": 0},
+        {"known_exploited": 0, "cve_high": 0, "cve_medium": 0, "cve_low": 0},
         [
             ({"known_exploited": 1, "cve_medium": 1}, 6, 1),
             ({"cve_high": 1, "known_exploited": 0}, 5, 2),
@@ -260,7 +266,8 @@ CASES = {
             ({"complexity_count": 2}, 3, 3),
             ({"no_reason_pct": 4.9, "no_reason": 4}, 2, 4),
             ({}, 1, 5),
-            ({"complexity_count": None}, 1, 5),
+            # The rule review is not read at this depth: the stated reasons alone decide.
+            ({"complexity_count": NOT_IN_SCOPE}, 1, 5),
         ],
     ),
 }
@@ -269,19 +276,47 @@ for _platform in ("m365", "azure", "aws", "oci", "gcp"):
 
 # Values no rule may turn into a score: something that matters is not known.
 UNKNOWN_CASES = {
-    ("external", "nexpose"): [{"unique_high": None, "unique_medium": None, "unique_low": None}],
-    ("external", "dns"): [{"zone_transfer": None}, {"issue_count": None}],
-    ("external", "osint"): [{"exposure_count": None}],
+    ("external", "nexpose"): [
+        {"unique_high": None, "unique_medium": None, "unique_low": None},
+        # In scope and not recorded: "no findings" cannot be said (the floor would be 1).
+        {"validated_exploitable": None},
+        {"unique_high": None},
+        {"unique_medium": None},
+        {"unique_low": None},
+    ],
+    ("external", "web"): [{"unique_high": None}, {"unique_medium": None}, {"unique_low": None}],
+    ("external", "dns"): [{"zone_transfer": None}, {"issue_count": None}, {"dmarc_missing": None},
+                          {"spf_missing": None}, {"dmarc_none": None}],
+    ("external", "osint"): [{"exposure_count": None}, {"breach_with_password": None}, {"open_buckets": None},
+                            {"leaks": None}],
     ("internal", "nexpose"): [
         {"any_findings": True, "high_hosts": 3, "high_host_pct": None, "medium_host_pct": None},
         {"any_findings": None},
+        {"validated_exploitable": None, "validated_on_required": None},
+        {"high_host_pct": None},
+        {"medium_host_pct": None},
     ],
-    ("internal", "endpoint"): [{"unprotected": None, "unprotected_pct": None}],
-    ("internal", "sql"): [{"listeners": None}],
-    ("iam", "password"): [{"policy_meets_reference": None}],
-    ("wireless", "walkthru"): [{"weak_psk": None}, {"hidden": None}],
-    ("firewall", "os"): [{"cve_low": None}],
-    ("firewall", "rules"): [{"no_reason_pct": None, "no_reason": None, "rules_total": None}],
+    ("internal", "iot_iomt"): [{"unique_high": None}, {"unique_medium": None}, {"unique_low": None}],
+    ("internal", "endpoint"): [{"unprotected": None, "unprotected_pct": None}, {"unprotected_pct": None}],
+    ("internal", "snmp"): [{"systems": None}, {"read_write": None}],
+    ("internal", "sql"): [{"listeners": None}, {"weak_creds": None}, {"open_data_stores": None},
+                          {"sql_elevated": None}, {"internet_exposed": None}, {"unsupported": None},
+                          {"unencrypted": None}, {"sql_login_allowed": None}],
+    ("iam", "password"): [
+        {"policy_meets_reference": None},
+        # Cracking is in scope and nothing is recorded for it.
+        {"privileged_cracked": None, "cracked": None, "cracked_pct": None, "any_cracked": None},
+        {"privileged_cracked": None},
+        {"cracked_pct": None},
+        {"min_length": None},
+    ],
+    ("wireless", "walkthru"): [{"weak_psk": None}, {"hidden": None}, {"rogue_confirmed": None},
+                               {"psk_recovered": None}, {"undeclared": None}, {"open_not_guest": None},
+                               {"rogue_unconfirmed": None}],
+    ("firewall", "os"): [{"cve_low": None}, {"cve_high": None}, {"cve_medium": None}, {"known_exploited": None}],
+    ("firewall", "configuration"): [{"unique_high": None}, {"unique_medium": None}, {"unique_low": None}],
+    ("firewall", "rules"): [{"no_reason_pct": None, "no_reason": None, "rules_total": None},
+                            {"complexity_count": None}, {"any_any": None}],
     ("cloud", "m365"): [{"fail_pct": None}],
 }
 
@@ -372,7 +407,14 @@ class SeededRuleTests(SimpleTestCase):
         def plain(rules):
             return tuple((area, option, tuple(tuple(rule) for rule in entries)) for area, option, entries in rules)
 
+        # The copy migration 0111 leaves is the rules the code ships.
         self.assertEqual(plain(SCORING_RULES), plain(DEFAULT_SCORING_RULES))
+        # Between the two seeds only wording changed: every condition and score is the same.
+        self.assertEqual(
+            [(area, option, [(rule[0], rule[1]) for rule in rules]) for area, option, rules in FIRST_SEED_RULES],
+            [(area, option, [(rule[0], rule[1]) for rule in rules]) for area, option, rules in SCORING_RULES],
+        )
+        self.assertNotEqual(plain(FIRST_SEED_RULES), plain(SCORING_RULES))
 
 
 CONTEXT = {
@@ -383,6 +425,8 @@ CONTEXT = {
         "external.nexpose": {"validation": True},
         "external.osint": {"depth_pass": True},
         "internal.nexpose": {"validation": True},
+        "iam.password": {"hashes_cracked": True},
+        "wireless.walkthru": {"rogue_validation": True, "client_networks": True, "psk_crack": True},
     },
 }
 EXPRESS = {"is_ca_model": True, "depth": "express", "is_express": True, "option_flags": {}}
@@ -403,8 +447,9 @@ class InputTests(TestCase):
         self.assertEqual([rule_inputs.yes_no(value) for value in ("Yes", "no", True, "TRUE", "maybe", None)],
                          [True, False, True, True, None, None])
         self.assertEqual(rule_inputs.share(1, 3), 33.3)
-        self.assertEqual(rule_inputs.share(9, 3), 100.0)
-        for part, whole in ((None, 3), (1, None), (1, 0)):
+        self.assertEqual(rule_inputs.share(3, 3), 100.0)
+        # More than the whole is a mistake in one of the two, not 100%.
+        for part, whole in ((None, 3), (1, None), (1, 0), (9, 3), (-1, 3)):
             self.assertIsNone(rule_inputs.share(part, whole))
 
     def test_external_nexpose(self):
@@ -417,7 +462,7 @@ class InputTests(TestCase):
         )
         # Validation is not in an Express scope: a count left from before says nothing.
         express = rule_inputs.external_nexpose_inputs({"validated_exploitable": 1}, artifacts, EXPRESS)
-        self.assertIsNone(express["validated_exploitable"])
+        self.assertIs(express["validated_exploitable"], NOT_IN_SCOPE)
         self.assertFalse(express["is_comprehensive"])
         # No scan uploaded: nothing to assess, whatever was typed.
         self.assertIsNone(rule_inputs.external_nexpose_inputs({"validated_exploitable": 1}, {}, CONTEXT))
@@ -459,9 +504,17 @@ class InputTests(TestCase):
         self.assertIsNone(missing_dmarc["zone_transfer"])
         # One domain with no answer leaves the question open.
         mixed = rule_inputs.external_dns_inputs(
-            {"records": [{"zone_transfer": "no"}, {"zone_transfer": None}]}, {"dns_issues": []}, CONTEXT
+            {"records": [{"domain": "example.test", "zone_transfer": "no"},
+                         {"domain": "example.org", "zone_transfer": None}]},
+            {"dns_issues": [{"domain": "example.test", "issues": [{"issue": "x"}]},
+                            {"domain": "example.org", "issues": []}]},
+            CONTEXT,
         )
         self.assertIsNone(mixed["zone_transfer"])
+        # No answer and no report read: there is nothing to assess.
+        self.assertIsNone(rule_inputs.external_dns_inputs(
+            {"records": [{"zone_transfer": "no"}, {"zone_transfer": None}]}, {"dns_issues": []}, CONTEXT
+        ))
         # Records typed with no findings uploaded: only the zone transfer is known.
         typed_only = rule_inputs.external_dns_inputs({"records": [{"zone_transfer": "yes"}]}, {}, CONTEXT)
         self.assertEqual((typed_only["zone_transfer"], typed_only["issue_count"]), (True, None))
@@ -471,12 +524,14 @@ class InputTests(TestCase):
         area = {"total_buckets": 0, "total_leaks": 2, "total_ips": 5, "total_cloud": 1, "total_hostnames": None,
                 "total_domains": 3, "total_squat": 40, "breach_with_password": 7}
         values = rule_inputs.external_osint_inputs(area, {}, CONTEXT)
+        # One of the four exposure counts is blank: what is known is counted, and said to be partial.
+        self.assertEqual(len(values.pop(NOTES_KEY)), 1)
         self.assertEqual(
             values,
             {"open_buckets": 0, "leaks": 2, "exposure_count": 9, "breach_with_password": 7,
              "is_comprehensive": True},
         )
-        self.assertIsNone(rule_inputs.external_osint_inputs(area, {}, EXPRESS)["breach_with_password"])
+        self.assertIs(rule_inputs.external_osint_inputs(area, {}, EXPRESS)["breach_with_password"], NOT_IN_SCOPE)
         # Look-alike domains alone are not an exposure count.
         self.assertIsNone(rule_inputs.external_osint_inputs({"total_squat": 40}, {}, CONTEXT))
 
@@ -537,8 +592,8 @@ class InputTests(TestCase):
         none = rule_inputs.internal_nexpose_inputs(dict(area, validated_exploitable=0), artifacts, CONTEXT)
         self.assertIs(none["validated_on_required"], False)
         out_of_scope = rule_inputs.internal_nexpose_inputs(area, artifacts, EXPRESS)
-        self.assertIsNone(out_of_scope["validated_exploitable"])
-        self.assertIsNone(out_of_scope["validated_on_required"])
+        self.assertIs(out_of_scope["validated_exploitable"], NOT_IN_SCOPE)
+        self.assertIs(out_of_scope["validated_on_required"], NOT_IN_SCOPE)
 
     def test_internal_iot(self):
         artifacts = {"iot_iomt_nexpose_metrics": summary(0, 2, 1)}
@@ -556,9 +611,11 @@ class InputTests(TestCase):
         by_domain = {"domains": [{"audited_computers": 100, "systems_ood": 10},
                                  {"audited_computers": 300, "systems_ood": 30}]}
         self.assertEqual(rule_inputs.internal_endpoint_inputs(by_domain, {}, CONTEXT)["unprotected_pct"], 10.0)
-        # A domain with no count: the share is not known.
+        # A domain with no count: the share is not known, and the option says why.
         partial = {"domains": [{"audited_computers": 100, "systems_ood": 10}, {"audited_computers": 300}]}
-        self.assertIsNone(rule_inputs.internal_endpoint_inputs(partial, {}, CONTEXT))
+        values = rule_inputs.internal_endpoint_inputs(partial, {}, CONTEXT)
+        self.assertEqual(len(values.pop(NOTES_KEY)), 1)
+        self.assertEqual(values, {"computers_assessed": None, "unprotected": None, "unprotected_pct": None})
         self.assertIsNone(rule_inputs.internal_endpoint_inputs({"endpoint_mode": "cloud", "cloud": {}}, {}, CONTEXT))
         self.assertIsNone(rule_inputs.internal_endpoint_inputs({"domains": []}, {}, CONTEXT))
 
@@ -618,6 +675,11 @@ class InputTests(TestCase):
              values["any_cracked"], values["min_length"], values["lockout_set"], values["domains"]),
             (False, 40, 400, 10.0, True, 14, True, 1),
         )
+        # Cracking is not in an Express scope: counts left from before say nothing. A tier project cracks.
+        express = rule_inputs.iam_password_inputs({"policies": [self.policy()]}, {}, EXPRESS)
+        for name in ("privileged_cracked", "cracked", "hashes_tested", "cracked_pct", "any_cracked"):
+            self.assertIs(express[name], NOT_IN_SCOPE)
+        self.assertEqual(rule_inputs.iam_password_inputs({"policies": [self.policy()]}, {}, TIER)["cracked"], 40)
         typed = rule_inputs.iam_password_inputs({"policies": [self.policy()], "hashes_tested": 800}, {}, CONTEXT)
         self.assertEqual((typed["hashes_tested"], typed["cracked_pct"]), (800, 5.0))
         two = rule_inputs.iam_password_inputs(
@@ -631,8 +693,9 @@ class InputTests(TestCase):
         )
         self.assertEqual((two["privileged_cracked"], two["min_length"], two["lockout_set"], two["domains"]),
                          (True, 7, False, 2))
-        # Only the domain with a cracked count is in the rate.
-        self.assertEqual((two["cracked"], two["hashes_tested"], two["cracked_pct"]), (40, 400, 10.0))
+        # One domain has no cracked count: a password was cracked, and the rate of them all is not known.
+        self.assertEqual((two["any_cracked"], two["cracked"], two["cracked_pct"]), (True, None, None))
+        self.assertTrue(two[NOTES_KEY])
         self.assertIs(two["policy_meets_reference"], False)
         none = rule_inputs.iam_password_inputs(
             {"policies": [self.policy(passwords_cracked=None, admin_cracked=None)]}, {}, CONTEXT
@@ -644,9 +707,11 @@ class InputTests(TestCase):
     def test_the_password_policy_is_judged_by_the_compliance_matrix(self):
         from ghostwriter.rolodex.scoring.rule_inputs import _policy_meets_reference
 
-        weak = _policy_meets_reference([self.policy(min_length=6)])
+        weak, _unchecked = _policy_meets_reference([self.policy(min_length=6)])
         self.assertIs(weak, False)
-        self.assertIsNone(_policy_meets_reference([{"domain_name": "corp.example.test"}]))
+        unknown, unchecked = _policy_meets_reference([{"domain_name": "corp.example.test"}])
+        self.assertIsNone(unknown)
+        self.assertGreater(unchecked, 0)
 
     def test_wireless_walkthru(self):
         area = {"open_count": 3, "psk_count": 4, "hidden_count": 1, "rogue_count": 5, "weak_psks": "no",
@@ -662,9 +727,11 @@ class InputTests(TestCase):
         self.assertEqual(rule_inputs.wireless_walkthru_inputs({"open_count": 2}, {}, CONTEXT)["open_not_guest"], 2)
         over = rule_inputs.wireless_walkthru_inputs({"open_count": 2, "open_captive_guest_count": 9}, {}, CONTEXT)
         self.assertEqual(over["open_not_guest"], 0)
-        # Not validated: every apparent rogue is unconfirmed.
-        express = rule_inputs.wireless_walkthru_inputs({"rogue_count": 2, "rogue_confirmed": None}, {}, EXPRESS)
-        self.assertEqual((express["rogue_confirmed"], express["rogue_unconfirmed"]), (None, 2))
+        # Not validated: every apparent rogue is unconfirmed, whatever count is left from before.
+        express = rule_inputs.wireless_walkthru_inputs({"rogue_count": 2, "rogue_confirmed": 1}, {}, EXPRESS)
+        self.assertEqual((express["rogue_confirmed"], express["rogue_unconfirmed"]), (NOT_IN_SCOPE, 2))
+        self.assertIs(express["psk_recovered"], NOT_IN_SCOPE)
+        self.assertIs(express["undeclared"], NOT_IN_SCOPE)
         no_psk = rule_inputs.wireless_walkthru_inputs({"psk_count": 0, "open_count": 0}, {}, CONTEXT)
         self.assertIs(no_psk["weak_psk"], False)
         self.assertIsNone(rule_inputs.wireless_walkthru_inputs({"weak_psks": "yes"}, {}, CONTEXT))
@@ -691,21 +758,40 @@ class InputTests(TestCase):
             "junk",
         ]
         artifacts = {"firewall_findings": findings}
-        self.assertEqual(rule_inputs.firewall_os_inputs({"os_known_exploited": 1}, artifacts, CONTEXT),
+        current = dict(CONTEXT, firewall_evidence={
+            "state": "current", "reason": "", "audits_read": ["VULNAUDIT", "SECURITYAUDIT", "COMPLEXITY"],
+            "audits_found": ["VULNAUDIT", "SECURITYAUDIT", "COMPLEXITY"],
+            "audits_expected": ["VULNAUDIT", "SECURITYAUDIT", "COMPLEXITY"],
+        })
+        self.assertEqual(rule_inputs.firewall_os_inputs({"os_known_exploited": 1}, artifacts, current),
                          {"known_exploited": 1, "cve_high": 2, "cve_medium": 1, "cve_low": 0})
-        self.assertEqual(rule_inputs.firewall_configuration_inputs({}, artifacts, CONTEXT),
+        self.assertEqual(rule_inputs.firewall_configuration_inputs({}, artifacts, current),
                          {"unique_high": 0, "unique_medium": 1, "unique_low": 1})
-        self.assertIsNone(rule_inputs.firewall_os_inputs({"os_known_exploited": 1}, {}, CONTEXT))
+        # No report: nothing to assess, unless an exploited CVE was confirmed and typed.
+        self.assertIsNone(rule_inputs.firewall_os_inputs({}, {}, CONTEXT))
+        self.assertEqual(rule_inputs.firewall_os_inputs({"os_known_exploited": 1}, {}, CONTEXT),
+                         {"known_exploited": 1, "cve_high": None, "cve_medium": None, "cve_low": None})
         self.assertIsNone(rule_inputs.firewall_configuration_inputs({}, {}, CONTEXT))
-        # An upload with no findings of the type was looked at and found clean.
-        self.assertEqual(rule_inputs.firewall_os_inputs({}, {"firewall_findings": []}, CONTEXT),
-                         {"known_exploited": None, "cve_high": 0, "cve_medium": 0, "cve_low": 0})
+        # A report read with the audit in it, and no finding of the type: looked at and found clean.
+        self.assertEqual(rule_inputs.firewall_os_inputs({}, {"firewall_findings": []}, current),
+                         {"known_exploited": 0, "cve_high": 0, "cve_medium": 0, "cve_low": 0})
+        # The same empty list with nothing to show the audit was run says nothing.
+        unproven = rule_inputs.firewall_os_inputs({}, {"firewall_findings": []}, CONTEXT)
+        self.assertTrue(unproven.pop(NOTES_KEY))
+        self.assertEqual(unproven, {"known_exploited": None, "cve_high": None, "cve_medium": None,
+                                    "cve_low": None})
 
     def test_firewall_rules(self):
         area = {"rules_total": 420, "rules_no_reason": 37, "rules_any_any": 2, "complexity_count": 5}
-        self.assertEqual(rule_inputs.firewall_rules_inputs(area, {}, CONTEXT),
+        # A tier project may hold the complexity count typed, with no report behind it.
+        self.assertEqual(rule_inputs.firewall_rules_inputs(area, {}, TIER),
                          {"rules_total": 420, "any_any": 2, "no_reason": 37, "no_reason_pct": 8.8,
                           "complexity_count": 5})
+        # Under the CA model the count comes from the report: a stored figure with no report is not used.
+        self.assertIsNone(rule_inputs.firewall_rules_inputs(area, {}, CONTEXT)["complexity_count"])
+        # A scope that does not read the rule review has no complexity findings to wait for.
+        shallow = dict(CONTEXT, firewall_evidence={"state": "none", "audits_expected": ["VULNAUDIT"]})
+        self.assertIs(rule_inputs.firewall_rules_inputs(area, {}, shallow)["complexity_count"], NOT_IN_SCOPE)
         # The rule review is typed; complexity findings alone are not a review.
         self.assertIsNone(rule_inputs.firewall_rules_inputs({"complexity_count": 5}, {}, CONTEXT))
 
@@ -720,7 +806,7 @@ class InputTests(TestCase):
                 values = definition.inputs(workbook.get(definition.workbook_key) or {}, artifacts, CONTEXT)
                 if values is None:
                     continue
-                self.assertEqual(set(values), set(definition.input_names))
+                self.assertEqual(set(values) - {NOTES_KEY}, set(definition.input_names))
                 result = score_from_rules(values, rules[(definition.area, definition.option)], "rules-1")
                 self.assertIn(result.aggregate, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
 
@@ -741,29 +827,90 @@ class InputTests(TestCase):
 
 
 class SeedMigrationTests(TestCase):
-    def run_seed(self):
+    def run_seed(self, upgrade=True):
         seed_migration.seed_scoring_rules(django_apps, None)
+        if upgrade:
+            upgrade_migration.upgrade_seeded_rules(django_apps, None)
 
-    def test_every_option_gets_its_rules_as_version_one(self):
+    def test_the_first_seed_is_version_one(self):
+        self.run_seed(upgrade=False)
+        self.assertEqual(ScoringRule.objects.count(), sum(len(rules) for _a, _o, rules in FIRST_SEED_RULES))
+        self.assertEqual(ScoringRuleRevision.objects.count(), len(FIRST_SEED_RULES))
+        self.assertEqual(set(ScoringRule.objects.values_list("version", flat=True)), {1})
+
+    def test_a_clean_install_ends_with_the_shipped_rules(self):
         self.run_seed()
         self.assertEqual(ScoringRule.objects.count(), sum(len(rules) for _a, _o, rules in SCORING_RULES))
-        self.assertEqual(ScoringRuleRevision.objects.count(), len(SCORING_RULES))
-        self.assertEqual(set(ScoringRule.objects.values_list("version", flat=True)), {1})
         for rule in ScoringRule.objects.all():
             rule.full_clean()
+        reworded = {
+            (area, option)
+            for (area, option, first), (_a, _o, second) in zip(FIRST_SEED_RULES, SCORING_RULES)
+            if tuple(first) != tuple(second)
+        }
+        self.assertTrue(reworded)
         stored = load_scoring_rules()
         shipped = default_rules()
         for key, rules in shipped.items():
             with self.subTest(option=key):
-                self.assertEqual(stored["versions"][key], "rules-1")
+                # An option whose wording changed is at its second version; the others were not touched.
+                self.assertEqual(stored["versions"][key], "rules-2" if key in reworded else "rules-1")
                 self.assertEqual(
                     [(rule["position"], rule["condition"], rule["score"], rule["explanation"])
                      for rule in stored["rules"][key]],
                     [(rule["position"], rule["condition"], rule["score"], rule["explanation"]) for rule in rules],
                 )
-        revision = ScoringRuleRevision.objects.get(area="external", option="web")
+                self.assertEqual(
+                    ScoringRuleRevision.objects.filter(area=key[0], option=key[1]).count(),
+                    2 if key in reworded else 1,
+                )
+        revision = ScoringRuleRevision.objects.get(area="external", option="web", version=2)
         self.assertEqual(len(revision.rules), 5)
         self.assertIsNone(revision.changed_by)
+        # The first version is still there to explain a score stored with it.
+        first = ScoringRuleRevision.objects.get(area="external", option="web", version=1)
+        self.assertIn("and no High", first.rules[1]["explanation"])
+
+    def test_the_upgrade_leaves_rules_an_administrator_changed(self):
+        self.run_seed(upgrade=False)
+        # Edited: one rule's wording. The option has a second revision, by a person.
+        edited = ScoringRule.objects.get(area="external", option="web", position=2)
+        edited.explanation = "Ours."
+        edited.save()
+        from ghostwriter.rolodex.scoring.rules import record_rules_change
+        record_rules_change("external", "web")
+        # Changed in the table with no revision written (by hand): the rules no longer equal the seed.
+        ScoringRule.objects.filter(area="external", option="dns", position=4).update(score=3)
+        # Removed on purpose.
+        ScoringRule.objects.filter(area="internal", option="iot_iomt").delete()
+        record_rules_change("internal", "iot_iomt")
+        before = {
+            key: list(ScoringRule.objects.filter(area=key[0], option=key[1]).order_by("position").values_list(
+                "condition", "score", "explanation", "version"))
+            for key in (("external", "web"), ("external", "dns"), ("internal", "iot_iomt"))
+        }
+        revisions = ScoringRuleRevision.objects.count()
+        upgrade_migration.upgrade_seeded_rules(django_apps, None)
+        for key, rows in before.items():
+            with self.subTest(option=key):
+                self.assertEqual(
+                    list(ScoringRule.objects.filter(area=key[0], option=key[1]).order_by("position").values_list(
+                        "condition", "score", "explanation", "version")),
+                    rows,
+                )
+        self.assertFalse(ScoringRuleRevision.objects.filter(area="external", option="dns", version=2).exists())
+        self.assertEqual(ScoringRuleRevision.objects.filter(area="internal", option="iot_iomt").count(), 2)
+        # The untouched options were upgraded; these three were not.
+        self.assertGreater(ScoringRuleRevision.objects.count(), revisions)
+        self.assertEqual(load_scoring_rules()["rules"][("internal", "iot_iomt")], [])
+
+    def test_the_upgrade_does_nothing_before_the_seed_or_twice(self):
+        upgrade_migration.upgrade_seeded_rules(django_apps, None)
+        self.assertFalse(ScoringRule.objects.exists())
+        self.run_seed()
+        before = (ScoringRule.objects.count(), ScoringRuleRevision.objects.count())
+        upgrade_migration.upgrade_seeded_rules(django_apps, None)
+        self.assertEqual((ScoringRule.objects.count(), ScoringRuleRevision.objects.count()), before)
 
     def test_before_the_seed_the_shipped_rules_are_used(self):
         stored = load_scoring_rules()
@@ -919,6 +1066,8 @@ class CalibrationTests(TestCase):
 
     def setUp(self):
         self.tier = ProjectFactory()
+        # A tier project is compared on the options its own scoping selected.
+        self.tier.scoping = {"internal": {"selected": True, "sql": True}, "iam": {"selected": True, "ad": True}}
         self.tier.workbook_data = {
             "sql": {"listeners": 4, "weak_creds": 0, "open_data_stores": 0, "sql_elevated": 0,
                     "internet_exposed": 0, "unsupported": 1, "unencrypted": 0, "sql_login_allowed": 0},
@@ -948,18 +1097,27 @@ class CalibrationTests(TestCase):
 
     def test_the_summary_counts_only_scores_an_analyst_gave(self):
         rows = [
-            {"option": "internal.sql", "project_id": 1, "difference": 0.0, "typed_source": "typed"},
-            {"option": "internal.sql", "project_id": 2, "difference": -1.0, "typed_source": "override"},
-            {"option": "internal.sql", "project_id": 3, "difference": 2.0, "typed_source": "typed"},
-            {"option": "internal.sql", "project_id": 4, "difference": 0.0, "typed_source": "computed"},
-            {"option": "internal.sql", "project_id": 5, "difference": None, "typed_source": ""},
-            {"option": "iam.ad", "project_id": 1, "difference": None, "typed_source": ""},
+            self.row(1, 3.0, 3.0, "typed"),
+            self.row(2, 2.0, 3.0, "override"),
+            self.row(3, 5.0, 3.0, "typed"),
+            self.row(4, 3.0, 3.0, "computed"),
+            self.row(5, None, None, ""),
+            self.row(1, None, None, "", option="iam.ad"),
         ]
         summaries = {summary["option"]: summary for summary in calibration.summarise(rows)}
         sql = summaries["internal.sql"]
         self.assertEqual((sql["projects"], sql["compared"], sql["within_one"], sql["review"]), (5, 3, 2, [3]))
         self.assertEqual((sql["agreement"], sql["meets_target"]), (0.667, False))
+        self.assertEqual(sql["excluded"], {calibration.EXCLUDED_COMPUTED: 1,
+                                           calibration.EXCLUDED_NO_ANALYST_SCORE: 1})
         self.assertEqual((summaries["iam.ad"]["compared"], summaries["iam.ad"]["agreement"]), (0, None))
+        self.assertFalse(summaries["iam.ad"]["meets_target"])
+
+    @staticmethod
+    def row(project_id, computed, typed, source, option="internal.sql", in_scope=True):
+        difference = None if computed is None or typed is None else round(computed - typed, 1)
+        return {"option": option, "project_id": project_id, "in_scope": in_scope, "computed": computed,
+                "typed": typed, "typed_source": source, "difference": difference}
 
     def test_the_command_prints_a_comparison_and_writes_nothing_to_a_project(self):
         before = {
@@ -974,8 +1132,8 @@ class CalibrationTests(TestCase):
             with open(path, newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
         text = out.getvalue()
-        self.assertIn("internal.sql: 1 of 1 (100%), meets the target", text)
-        self.assertIn(f"iam.ad: 0 of 1 (0%), below the 90% target; differ by two or more: projects {self.tier.pk}",
+        self.assertIn("internal.sql: 1 of 1 (100%), meets the target.", text)
+        self.assertIn(f"iam.ad: 0 of 1 (0%), below the 90% target; differ by two or more: projects {self.tier.pk}.",
                       text)
         definitions = calibration.scored_definitions()
         self.assertEqual(len(rows), 2 * len(definitions))

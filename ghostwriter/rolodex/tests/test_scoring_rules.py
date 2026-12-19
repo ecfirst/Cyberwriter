@@ -272,7 +272,9 @@ class RuleScoringTests(SimpleTestCase):
         result = score_from_rules({"high": None, "medium": 3}, rules)
         self.assertIsNone(result.aggregate)
         self.assertEqual(result.not_assessed, ["score"])
-        self.assertEqual(result.explanations, {"score": NO_RULE_MATCHED})
+        # The explanation says which value was not recorded.
+        self.assertEqual(result.explanations, {"score": NO_RULE_MATCHED + " Not recorded: high."})
+        self.assertEqual(result.extra["incomplete"], {"score": ["high"]})
 
     def test_a_rule_that_cannot_be_read_is_passed_over_and_named(self):
         rules = self.rules(("high >", 6, "Broken."), ("high > 0", 4, "High."))

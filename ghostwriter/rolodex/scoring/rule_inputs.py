@@ -11,6 +11,13 @@ What every function keeps to (section 8.3):
   assessed. It never returns zeros in place of data that is missing.
 * A value that is not known is ``None``. A rule that compares it does not
   fire, so an unknown never raises or lowers a score.
+* A count that answers a question from several places (several domains,
+  several files) is known only when every place is. Part of it can show
+  that something was found; it cannot show that nothing was (``_found``).
+* A check the project's scope leaves out is not an unknown. Its value is
+  ``NOT_IN_SCOPE``: nothing can be found by a check that is not made.
+* What is known only by inference is inferred only where it must be so: no
+  listener, so no listener with a weak password.
 * A value that depends on size is a share: of the hosts scanned, of the
   accounts enabled, of the settings checked.
 
@@ -25,6 +32,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from ghostwriter.rolodex import numbers
 from ghostwriter.rolodex.scoring import (
     benchmarks,
     database,
@@ -34,6 +42,7 @@ from ghostwriter.rolodex.scoring import (
     wireless_extra,
 )
 from ghostwriter.rolodex.scoring.context import option_flag
+from ghostwriter.rolodex.scoring.rules import NOT_IN_SCOPE, NOTES_KEY
 from ghostwriter.rolodex.scoring.types import OptionDefinition
 
 Inputs = Optional[Dict[str, Any]]
@@ -61,17 +70,14 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def count(value: Any) -> Optional[int]:
-    """Return a stored count, or ``None`` when nothing usable is stored."""
+    """Return a stored count, or ``None`` when what is stored is not a count.
 
-    if isinstance(value, bool) or value in (None, ""):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value) if value >= 0 and value == value else None
-    try:
-        number = float(str(value).replace(",", "").strip())
-    except (TypeError, ValueError):
-        return None
-    return int(number) if number >= 0 and number == number else None
+    A fraction, a negative number, infinity and text that is not a number
+    are not counts (``ghostwriter.rolodex.numbers``). ``None`` is "not
+    known": it is never read as 0.
+    """
+
+    return numbers.whole_number(value)
 
 
 def yes_no(value: Any) -> Optional[bool]:
@@ -87,25 +93,57 @@ def yes_no(value: Any) -> Optional[bool]:
     return None
 
 
-def share(part: Optional[int], whole: Optional[int]) -> Optional[float]:
-    """Return ``part`` as a percentage of ``whole``, to one decimal; ``None`` when either is missing."""
+def share(part: Optional[float], whole: Optional[float]) -> Optional[float]:
+    """Return ``part`` as a percentage of ``whole``, to one decimal.
 
-    if part is None or not whole or whole < 0:
-        return None
-    return round(min(part / float(whole), 1.0) * 100, 1)
+    ``None`` when either is missing, and when ``part`` is more than
+    ``whole``: the two do not then describe the same thing.
+    """
+
+    return numbers.share(part, whole)
+
+
+def _share_of(part: Optional[int], whole: Optional[int]) -> Optional[float]:
+    """A share, where none of something is 0% of however many there are."""
+
+    return 0.0 if part == 0 else share(part, whole)
 
 
 def _all_missing(*values: Any) -> bool:
     return all(value is None for value in values)
 
 
-def _total(values: List[Optional[int]]) -> Optional[int]:
+def _found(values: List[Optional[int]]) -> Tuple[Optional[int], int]:
+    """Add up counts that together answer one question, and say how many are missing.
+
+    The total is the sum when every count is known. With some missing, a
+    sum above zero is still returned (at least that many were found), but a
+    sum of zero is not: none found in part of the evidence is not none
+    found. It is ``None`` then.
+    """
+
     known = [value for value in values if value is not None]
-    return sum(known) if known else None
+    missing = len(values) - len(known)
+    if not known:
+        return None, missing
+    total = sum(known)
+    if missing and total == 0:
+        return None, missing
+    return total, missing
+
+
+def _note(values: Dict[str, Any], sentence: str) -> None:
+    """Add a sentence about the evidence to what the rules are given."""
+
+    values.setdefault(NOTES_KEY, []).append(sentence)
 
 
 def _is_comprehensive(context: Mapping[str, Any]) -> bool:
     return str(context.get("depth") or "").lower() == "comprehensive" and not context.get("is_express")
+
+
+def _is_ca_model(context: Mapping[str, Any]) -> bool:
+    return bool(_mapping(context).get("is_ca_model"))
 
 
 def _flag(context: Mapping[str, Any], option_id: str, name: str) -> bool:
@@ -127,6 +165,15 @@ def _severity_counts(summary: Mapping[str, Any]) -> Dict[str, Optional[int]]:
     }
 
 
+def _none_found(severities: Mapping[str, Optional[int]]) -> Optional[bool]:
+    """``True`` when every severity is known to be zero, ``False`` when one is above zero, else ``None``."""
+
+    values = list(severities.values())
+    if any(value is not None and value > 0 for value in values):
+        return False
+    return True if all(value == 0 for value in values) else None
+
+
 SEVERITY_NAMES: Dict[str, str] = {
     "unique_high": "Unique High findings",
     "unique_medium": "Unique Medium findings",
@@ -146,9 +193,15 @@ def external_nexpose_inputs(
     if summary is None:
         return None
     values: Dict[str, Any] = _severity_counts(summary)
-    # Typed only where validation by hand is in scope.
-    validated = _flag(context, "external.nexpose", "validation")
-    values["validated_exploitable"] = count(_mapping(area).get("validated_exploitable")) if validated else None
+    if _flag(context, "external.nexpose", "validation"):
+        validated: Any = count(_mapping(area).get("validated_exploitable"))
+        if validated is None and _none_found(values) is True:
+            # With nothing found there is nothing to confirm.
+            validated = 0
+    else:
+        # Validation by hand is not part of this project's scope.
+        validated = NOT_IN_SCOPE
+    values["validated_exploitable"] = validated
     values["is_comprehensive"] = _is_comprehensive(context)
     return values
 
@@ -165,15 +218,20 @@ def external_web_inputs(
     return None if _all_missing(*values.values()) else values
 
 
+def _domain_key(value: Any) -> str:
+    return str(value or "").strip().strip(".").lower()
+
+
 def external_dns_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
-    """Zone transfers from the typed records; everything else from the stored DNS findings.
+    """Zone transfers from the typed records; everything else from the DNS reports.
 
-    The stored findings are failed checks only. A domain with no finding
-    naming DMARC is not known to have a policy, so ``dmarc_missing`` and
-    ``dmarc_none`` say "found" or "not found by a finding", and the score of
-    1 rests on there being no finding at all.
+    The stored findings are failed checks only, so a domain with no finding
+    is clean only if its report was read. Which reports were read is known
+    from ``dns_findings`` (every row of each report). A domain entered on
+    the card with no report behind it leaves the answers open: a finding on
+    another domain still counts, and "no findings" is not claimed.
     """
 
     from ghostwriter.rolodex.dns_groups import RESULT_NOT_FOUND, build_email_records
@@ -188,7 +246,12 @@ def external_dns_inputs(
         zone_transfer = False
 
     stored = _mapping(artifacts).get("dns_issues")
-    if not isinstance(stored, list):
+    stored = stored if isinstance(stored, list) else []
+    reports = _mapping(artifacts).get("dns_findings")
+    reported = {_domain_key(domain) for domain, rows in _mapping(reports).items() if rows}
+    reported |= {_domain_key(_mapping(entry).get("domain")) for entry in stored if isinstance(entry, Mapping)}
+    reported.discard("")
+    if not reported:
         if zone_transfer is None:
             return None
         return {
@@ -199,20 +262,37 @@ def external_dns_inputs(
             "issue_count": None,
             "domains": len(records),
         }
+    entered = {_domain_key(row.get("domain")) for row in records} - {""}
+    unreported = entered - reported
     email = build_email_records(stored)
     issue_count = 0
     for entry in stored:
         issues = _mapping(entry).get("issues")
         if isinstance(issues, list):
             issue_count += len([issue for issue in issues if isinstance(issue, Mapping)])
-    return {
+
+    def seen(found: bool) -> Optional[bool]:
+        # Not finding it says something only when every domain's report was read.
+        return True if found else (None if unreported else False)
+
+    values: Dict[str, Any] = {
         "zone_transfer": zone_transfer,
-        "dmarc_missing": any(row.get("dmarc") == RESULT_NOT_FOUND for row in email),
-        "spf_missing": any(row.get("spf") == RESULT_NOT_FOUND for row in email),
-        "dmarc_none": any(row.get("dmarc_policy") == "none" for row in email),
-        "issue_count": issue_count,
-        "domains": len(email) or len(records),
+        "dmarc_missing": seen(any(row.get("dmarc") == RESULT_NOT_FOUND for row in email)),
+        "spf_missing": seen(any(row.get("spf") == RESULT_NOT_FOUND for row in email)),
+        "dmarc_none": seen(any(row.get("dmarc_policy") == "none" for row in email)),
+        "issue_count": issue_count if issue_count or not unreported else None,
+        "domains": len(reported),
     }
+    if unreported:
+        _note(
+            values,
+            f"No DNS report is stored for {len(unreported)} of the {len(entered)} domain(s) entered, "
+            "so what was not found is not known.",
+        )
+    return values
+
+
+OSINT_EXPOSURE_KEYS = ("total_ips", "total_cloud", "total_hostnames", "total_domains")
 
 
 def external_osint_inputs(
@@ -223,20 +303,29 @@ def external_osint_inputs(
     leaks = count(area.get("total_leaks"))
     # Look-alike domains (total_squat) are left out: they do not score
     # without evidence of impersonation.
-    exposure = _total(
-        [count(area.get(key)) for key in ("total_ips", "total_cloud", "total_hostnames", "total_domains")]
-    )
-    if _all_missing(buckets, leaks, exposure):
+    parts = [count(area.get(key)) for key in OSINT_EXPOSURE_KEYS]
+    if _all_missing(buckets, leaks, *parts):
         return None
-    depth_pass = _flag(context, "external.osint", "depth_pass")
-    return {
+    exposure, missing = _found(parts)
+    if _flag(context, "external.osint", "depth_pass"):
+        breach: Any = count(area.get("breach_with_password"))
+    else:
+        # Counted only where the depth pass is in scope.
+        breach = NOT_IN_SCOPE
+    values: Dict[str, Any] = {
         "open_buckets": buckets,
         "leaks": leaks,
         "exposure_count": exposure,
-        # Counted only where the depth pass is in scope.
-        "breach_with_password": count(area.get("breach_with_password")) if depth_pass else None,
+        "breach_with_password": breach,
         "is_comprehensive": _is_comprehensive(context),
     }
+    if missing:
+        _note(
+            values,
+            f"{missing} of the 4 exposure counts (addresses, cloud assets, host names, domains) "
+            "are not recorded, so the exposure count is not complete.",
+        )
+    return values
 
 
 # ---------------------------------------------------------------------------
@@ -245,9 +334,24 @@ def external_osint_inputs(
 
 
 def _hosts_with(host_counts: Any, key: str) -> Optional[int]:
+    """Count the hosts with a finding of one severity; ``None`` when a host's row cannot be read.
+
+    A row that is not a row, or that holds no usable count for the
+    severity, is not a host with none: the count is then not known.
+    """
+
     if not isinstance(host_counts, list):
         return None
-    return sum(1 for row in host_counts if isinstance(row, Mapping) and (count(row.get(key)) or 0) > 0)
+    hosts = 0
+    for row in host_counts:
+        if not isinstance(row, Mapping):
+            return None
+        found = count(row.get(key))
+        if found is None:
+            return None
+        if found > 0:
+            hosts += 1
+    return hosts
 
 
 def internal_nexpose_inputs(
@@ -256,9 +360,11 @@ def internal_nexpose_inputs(
     """Findings as a share of the hosts scanned.
 
     The hosts scanned are, in order: on an Express, the sample; the hosts
-    the credentialed access report covers; the number typed on the card.
-    Without one of them the shares are unknown and only the rules that need
-    no share can fire.
+    the credentialed access report covers (only when all three of its
+    counts are recorded); the number typed on the card. A number smaller
+    than the hosts that have findings cannot be the hosts scanned and is
+    passed over. Without one the shares are unknown and only the rules
+    that need no share can fire.
     """
 
     metrics = _mapping(_mapping(artifacts).get("internal_nexpose_metrics"))
@@ -266,32 +372,64 @@ def internal_nexpose_inputs(
     if summary is None:
         return None
     area = _mapping(area)
+    values: Dict[str, Any] = dict(_severity_counts(summary))
+    nothing = _none_found(values)
+    any_findings: Optional[bool] = None if nothing is None else not nothing
+
+    host_counts = metrics.get("host_counts")
+    high_hosts = _hosts_with(host_counts, "high")
+    medium_hosts = _hosts_with(host_counts, "med")
+    if isinstance(host_counts, list) and host_counts and (high_hosts is None or medium_hosts is None):
+        _note(values, "The stored per-host counts cannot all be read. Upload the scan again.")
+    if any_findings is False:
+        if (high_hosts or 0) > 0 or (medium_hosts or 0) > 0:
+            # The summary says nothing was found and the hosts say otherwise.
+            any_findings = None
+            _note(values, "The scan summary and its per-host counts disagree. Upload the scan again.")
+        else:
+            high_hosts = 0 if high_hosts is None else high_hosts
+            medium_hosts = 0 if medium_hosts is None else medium_hosts
+
     sample = _mapping(area.get("sample"))
     is_sample = bool(context.get("is_express")) and count(sample.get("hosts_selected")) is not None
-    reached = _total([count(area.get(key)) for key in ("access_full", "access_limited", "access_failed")])
+    access = [count(area.get(key)) for key in ("access_full", "access_limited", "access_failed")]
+    candidates: List[Tuple[Optional[int], str]] = []
     if is_sample:
-        hosts_scanned, source = count(sample.get("hosts_selected")), "the sample"
-    elif reached:
-        hosts_scanned, source = reached, "the credentialed access report"
+        candidates.append((count(sample.get("hosts_selected")), "the sample"))
     else:
-        hosts_scanned, source = count(area.get("hosts_scanned")), "typed"
+        if all(value is not None for value in access):
+            candidates.append((sum(access), "the credentialed access report"))  # type: ignore[arg-type]
+        candidates.append((count(area.get("hosts_scanned")), "typed"))
+    least = max(high_hosts or 0, medium_hosts or 0)
+    hosts_scanned: Optional[int] = None
+    source: Optional[str] = None
+    for number, where in candidates:
+        if not number:
+            continue
+        if number < least:
+            _note(
+                values,
+                f"The hosts scanned from {where if where != 'typed' else 'the card'} ({number}) are fewer "
+                f"than the hosts with findings ({least}), so that number is not used.",
+            )
+            continue
+        hosts_scanned, source = number, where
+        break
     if not hosts_scanned:
-        hosts_scanned, scanned_text = None, "the number of hosts scanned is not recorded"
+        scanned_text = "the number of hosts scanned is not recorded"
     elif is_sample:
         scanned_text = f"a sample of {hosts_scanned} hosts"
     else:
         scanned_text = f"{hosts_scanned} hosts scanned"
 
-    host_counts = metrics.get("host_counts")
-    high_hosts = _hosts_with(host_counts, "high")
-    medium_hosts = _hosts_with(host_counts, "med")
-    severities = _severity_counts(summary)
-    findings = [value for value in severities.values() if value is not None]
-
-    validated: Optional[int] = None
-    on_required: Optional[bool] = None
+    validated: Any = NOT_IN_SCOPE
+    on_required: Any = NOT_IN_SCOPE
     if _flag(context, internal_scan.OPTION_ID, "validation"):
         validated = count(area.get("validated_exploitable"))
+        on_required = None
+        if validated is None and any_findings is False:
+            # With nothing found there is nothing to confirm.
+            validated = 0
         if validated == 0:
             on_required = False
         elif validated:
@@ -302,18 +440,17 @@ def internal_nexpose_inputs(
                 on_required = any(
                     internal_scan.host_bucket(row.get("host"), buckets) == internal_scan.BUCKETS[0] for row in rows
                 )
-    values: Dict[str, Any] = dict(severities)
     values.update(
         {
-            "any_findings": (sum(findings) > 0) if findings else None,
+            "any_findings": any_findings,
             "hosts_scanned": hosts_scanned,
-            "hosts_scanned_source": source if hosts_scanned else None,
+            "hosts_scanned_source": source,
             "scanned_text": scanned_text,
             "is_sample": is_sample,
             "high_hosts": high_hosts,
             "medium_hosts": medium_hosts,
-            "high_host_pct": share(high_hosts, hosts_scanned),
-            "medium_host_pct": share(medium_hosts, hosts_scanned),
+            "high_host_pct": _share_of(high_hosts, hosts_scanned),
+            "medium_host_pct": _share_of(medium_hosts, hosts_scanned),
             "validated_exploitable": validated,
             "validated_on_required": on_required,
         }
@@ -339,36 +476,63 @@ def internal_endpoint_inputs(
 
     Cloud-managed devices: those reported missing protection, of those whose
     state is known. Otherwise the audited computers whose protection is out
-    of date. A device whose state is unknown is in neither number.
+    of date, added up across the domains, and only when every domain holds
+    both numbers: a total short of a domain is not a total.
     """
 
     area = _mapping(area)
+    values: Dict[str, Any] = {"computers_assessed": None, "unprotected": None, "unprotected_pct": None}
     if str(area.get("endpoint_mode") or "").lower() == "cloud":
         cloud = _mapping(area.get("cloud"))
         missing, protected = count(cloud.get("missing")), count(cloud.get("protected"))
-        assessed = None if missing is None or protected is None else missing + protected
-        unprotected = missing
+        if missing is None or protected is None or missing + protected == 0:
+            return None
+        assessed, unprotected = missing + protected, missing
+        unread = count(cloud.get("unread")) or 0
+        if unread:
+            _note(
+                values,
+                f"{unread} row(s) of the device file have no usable scope and are in neither number.",
+            )
+            if unprotected == 0:
+                # None missing among the rows that could be read is not none missing.
+                values["computers_assessed"] = assessed
+                return values
     else:
-        totals = _mapping(area.get("endpoint_totals"))
-        assessed, unprotected = count(totals.get("audited_computers")), count(totals.get("systems_ood"))
-        if assessed is None or unprotected is None:
-            domains = area.get("domains")
-            domains = [row for row in domains if isinstance(row, Mapping)] if isinstance(domains, list) else []
-            complete = [
-                row
-                for row in domains
-                if count(row.get("audited_computers")) is not None and count(row.get("systems_ood")) is not None
-            ]
-            if complete and len(complete) == len(domains):
-                assessed = sum(count(row.get("audited_computers")) or 0 for row in complete)
-                unprotected = sum(count(row.get("systems_ood")) or 0 for row in complete)
-    if not assessed or unprotected is None:
-        return None
-    return {
-        "computers_assessed": assessed,
-        "unprotected": unprotected,
-        "unprotected_pct": share(unprotected, assessed),
-    }
+        domains = area.get("domains")
+        rows = [row for row in domains if isinstance(row, Mapping)] if isinstance(domains, list) else []
+        if rows:
+            pairs = [(count(row.get("audited_computers")), count(row.get("systems_ood"))) for row in rows]
+            if all(audited is None and outdated is None for audited, outdated in pairs):
+                return None
+            short = sum(1 for audited, outdated in pairs if audited is None or outdated is None)
+            if short:
+                _note(
+                    values,
+                    f"{short} of the {len(rows)} domain(s) do not have both the computers audited and "
+                    "those out of date, so no share is worked out.",
+                )
+                return values
+            assessed = sum(audited for audited, _outdated in pairs)  # type: ignore[misc]
+            unprotected = sum(outdated for _audited, outdated in pairs)  # type: ignore[misc]
+        else:
+            totals = _mapping(area.get("endpoint_totals"))
+            assessed, unprotected = count(totals.get("audited_computers")), count(totals.get("systems_ood"))
+            if assessed is None or unprotected is None:
+                return None
+        if not assessed:
+            return None
+    values["computers_assessed"] = assessed
+    if unprotected > assessed:
+        _note(
+            values,
+            f"More computers are recorded without protection ({unprotected}) than were assessed "
+            f"({assessed}), so no share is worked out.",
+        )
+        return values
+    values["unprotected"] = unprotected
+    values["unprotected_pct"] = share(unprotected, assessed)
+    return values
 
 
 def internal_snmp_inputs(
@@ -382,7 +546,23 @@ def internal_snmp_inputs(
         read_write = True
     if _all_missing(systems, strings, read_write):
         return None
+    if read_write is None and (systems == 0 or strings == 0):
+        # No system answered a community string, so none gave write access.
+        read_write = False
+    if systems is None and strings == 0:
+        # No community string was accepted, so no system answered to one.
+        systems = 0
     return {"read_write": read_write, "systems": systems, "strings_found": strings}
+
+
+# What the database review counts about the listeners it found. With no
+# listener there is none of any of them.
+_SQL_LISTENER_COUNTS = (
+    "weak_creds", "internet_exposed", "unsupported", "unencrypted", "sql_login_allowed", "sql_elevated",
+)
+# The counts only the uploaded review files give. A project scoped by tier
+# has no such review: they are not part of what it assessed.
+_SQL_REVIEW_COUNTS = ("open_data_stores", "sql_elevated", "internet_exposed", "unencrypted", "sql_login_allowed")
 
 
 def internal_sql_inputs(
@@ -399,7 +579,7 @@ def internal_sql_inputs(
     listeners = count(area.get("listeners"))
     if listeners is None:
         listeners = count(area.get("total_open"))
-    values = {
+    values: Dict[str, Any] = {
         "weak_creds": count(area.get("weak_creds")),
         "open_data_stores": count(area.get("open_data_stores")),
         "sql_elevated": count(area.get("sql_elevated")),
@@ -409,10 +589,23 @@ def internal_sql_inputs(
         "sql_login_allowed": count(area.get("sql_login_allowed")),
         "listeners": listeners,
     }
-    return None if _all_missing(*values.values()) else values
+    if _all_missing(*values.values()):
+        return None
+    if listeners == 0:
+        for key in _SQL_LISTENER_COUNTS:
+            if values[key] is None:
+                values[key] = 0
+    if not _is_ca_model(context):
+        for key in _SQL_REVIEW_COUNTS:
+            if values[key] is None:
+                values[key] = NOT_IN_SCOPE
+    elif option_flag(context, database.OPTION_ID, "user_access") is False:
+        # Access as an ordinary user is not part of this project's scope.
+        values["sql_login_allowed"] = values["sql_elevated"] = NOT_IN_SCOPE
+    return values
 
 
-def _pass_fail(passed: Optional[int], failed: Optional[int]) -> Inputs:
+def _pass_fail(passed: Optional[float], failed: Optional[float]) -> Inputs:
     """Pass and fail as shares of the two together. Manual and not-assessed settings are in neither."""
 
     if passed is None or failed is None or passed + failed <= 0:
@@ -430,15 +623,44 @@ def _pass_fail(passed: Optional[int], failed: Optional[int]) -> Inputs:
 def system_configuration_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
+    # Averages across the systems reviewed, so they may carry a fraction.
     area = _mapping(area)
-    return _pass_fail(count(area.get("average_pass")), count(area.get("average_fail")))
+    return _pass_fail(
+        numbers.finite_number(area.get("average_pass"), minimum=0, maximum=numbers.MAX_COUNT),
+        numbers.finite_number(area.get("average_fail"), minimum=0, maximum=numbers.MAX_COUNT),
+    )
 
 
 def db_benchmark_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
+    """The fail rate across the instances, once every instance holds both counts.
+
+    The totals on the card leave out an instance with no count. A rate
+    worked out from them would be the rate of some of the instances.
+    """
+
     area = _mapping(area)
-    return _pass_fail(count(area.get("pass_total")), count(area.get("fail_total")))
+    instances = area.get("instances")
+    rows = [row for row in instances if isinstance(row, Mapping)] if isinstance(instances, list) else []
+    if not rows:
+        return _pass_fail(count(area.get("pass_total")), count(area.get("fail_total")))
+    pairs = [(count(row.get("pass")), count(row.get("fail"))) for row in rows]
+    if all(passed is None and failed is None for passed, failed in pairs):
+        return None
+    short = sum(1 for passed, failed in pairs if passed is None or failed is None)
+    if short:
+        values: Dict[str, Any] = {"checked": None, "passed": None, "failed": None, "pass_pct": None, "fail_pct": None}
+        _note(
+            values,
+            f"{short} of the {len(rows)} instance(s) do not have both a pass and a fail count, "
+            "so no rate is worked out.",
+        )
+        return values
+    return _pass_fail(
+        sum(passed for passed, _failed in pairs),  # type: ignore[misc]
+        sum(failed for _passed, failed in pairs),  # type: ignore[misc]
+    )
 
 
 def cloud_benchmark_inputs(platform: str) -> Callable[..., Inputs]:
@@ -456,10 +678,13 @@ def cloud_benchmark_inputs(platform: str) -> Callable[..., Inputs]:
 # ---------------------------------------------------------------------------
 
 
-def _policy_meets_reference(policies: List[Mapping[str, Any]]) -> Optional[bool]:
-    """Whether every domain's policy passes the password compliance matrix.
+def _policy_meets_reference(policies: List[Mapping[str, Any]]) -> Tuple[Optional[bool], int]:
+    """Whether every domain's policy passes the password compliance matrix, and the settings not checked.
 
-    ``None`` when no setting of any policy could be checked.
+    ``False`` as soon as one setting fails. ``True`` only when every
+    setting of every policy could be checked and passed. ``None`` when
+    none failed and some could not be checked: a setting that is not
+    recorded has not passed.
     """
 
     from ghostwriter.rolodex.data_parsers import (
@@ -470,22 +695,41 @@ def _policy_meets_reference(policies: List[Mapping[str, Any]]) -> Optional[bool]
     )
 
     matrix = load_password_compliance_matrix()
-    checked = 0
+    unchecked = 0
     for policy in policies:
         for setting, definition in matrix.items():
             data_type = _mapping(definition).get("data_type", "numeric")
             if data_type == "numeric":
                 value: Any = _coerce_int(policy.get(setting))
                 if value is None:
+                    unchecked += 1
                     continue
             else:
                 if policy.get(setting) in (None, ""):
+                    unchecked += 1
                     continue
                 value = _normalize_policy_string(policy.get(setting))
-            checked += 1
             if _evaluate_compliance_rule(_mapping(definition).get("rule"), value, data_type):
-                return False
-    return True if checked else None
+                return False, unchecked
+    if not matrix:
+        return None, 0
+    return (None if unchecked else True), unchecked
+
+
+def _privileged_cracked(policies: List[Mapping[str, Any]]) -> Optional[bool]:
+    """``True`` when a domain reports an administrator password cracked, ``False`` when every domain says none."""
+
+    counts = typed_fields.password_counts(policies)
+    admin = counts.get("admin_cracked_count")
+    if admin:
+        return True
+    for policy in policies:
+        raw = policy.get("admin_cracked")
+        confirm = raw.get("confirm") if isinstance(raw, Mapping) else policy.get("admin_cracked_confirm")
+        if yes_no(confirm) is not False:
+            # No answer for this domain, or a yes with no number beside it.
+            return None
+    return False
 
 
 def iam_password_inputs(
@@ -493,9 +737,14 @@ def iam_password_inputs(
 ) -> Inputs:
     """Cracking results as a share of the hashes tested, and the weakest policy settings.
 
-    The share uses the number of hashes typed on the card. Where none is
-    typed it uses the enabled accounts of the domains that have a cracked
-    count, which is what the cracking was run over.
+    Cracking is part of a profile, depth and size project only where the
+    scope includes it. The share uses the number of hashes typed on the
+    card; where none is typed it uses the enabled accounts of the domains,
+    which is what the cracking was run over.
+
+    Every value speaks for all the domains or for none: a domain with a
+    setting missing leaves "the shortest minimum length" and "every domain
+    locks accounts out" unknown, unless what is recorded already settles it.
     """
 
     area = _mapping(area)
@@ -503,33 +752,61 @@ def iam_password_inputs(
     policies = [row for row in policies if isinstance(row, Mapping)] if isinstance(policies, list) else []
     if not policies:
         return None
-    counts = typed_fields.password_counts(policies)
-    admin = counts.get("admin_cracked_count")
-    privileged = None if admin is None else admin > 0
-
-    with_cracked = [row for row in policies if count(row.get("passwords_cracked")) is not None]
-    cracked = _total([count(row.get("passwords_cracked")) for row in with_cracked])
-    tested = count(area.get("hashes_tested"))
-    if not tested:
-        enabled = [count(row.get("enabled_accounts")) for row in with_cracked]
-        tested = sum(enabled) if enabled and all(value for value in enabled) else None
+    values: Dict[str, Any] = {}
+    cracking = not _is_ca_model(context) or _flag(context, "iam.password", "hashes_cracked")
+    if cracking:
+        cracked_counts = [count(row.get("passwords_cracked")) for row in policies]
+        cracked, missing = _found(cracked_counts)
+        tested = count(area.get("hashes_tested"))
+        if not tested:
+            enabled = [count(row.get("enabled_accounts")) for row in policies]
+            tested = sum(enabled) if all(value for value in enabled) else None  # type: ignore[arg-type]
+        values.update(
+            {
+                "privileged_cracked": _privileged_cracked(policies),
+                # A total short of a domain is a floor for "any", and no base for a share.
+                "cracked": None if missing else cracked,
+                "hashes_tested": tested,
+                "cracked_pct": None if missing else _share_of(cracked, tested),
+                "any_cracked": None if cracked is None else cracked > 0,
+            }
+        )
+        if missing:
+            _note(values, f"{missing} of the {len(policies)} domain(s) have no count of passwords cracked.")
+        elif cracked is not None and tested is not None and cracked > tested:
+            _note(
+                values,
+                f"More passwords are recorded as cracked ({cracked}) than hashes tested ({tested}), "
+                "so no share is worked out.",
+            )
+    else:
+        for key in ("privileged_cracked", "cracked", "hashes_tested", "cracked_pct", "any_cracked"):
+            values[key] = NOT_IN_SCOPE
 
     lengths = [count(row.get("min_length")) for row in policies]
-    lengths = [value for value in lengths if value is not None]
     thresholds = [count(row.get("lockout_threshold")) for row in policies]
-    thresholds = [value for value in thresholds if value is not None]
-    return {
-        "privileged_cracked": privileged,
-        "cracked": cracked,
-        "hashes_tested": tested,
-        "cracked_pct": share(cracked, tested),
-        "any_cracked": None if cracked is None else cracked > 0,
-        "min_length": min(lengths) if lengths else None,
+    lockout: Optional[bool] = None
+    if any(value == 0 for value in thresholds):
         # No lockout in any one domain is no lockout.
-        "lockout_set": all(value > 0 for value in thresholds) if thresholds else None,
-        "policy_meets_reference": _policy_meets_reference(policies),
-        "domains": len(policies),
-    }
+        lockout = False
+    elif all(value is not None for value in thresholds):
+        lockout = True
+    meets, unchecked = _policy_meets_reference(policies)
+    values.update(
+        {
+            # Known only when every domain's is.
+            "min_length": None if any(value is None for value in lengths) else min(lengths),  # type: ignore[type-var]
+            "lockout_set": lockout,
+            "policy_meets_reference": meets,
+            "domains": len(policies),
+        }
+    )
+    if unchecked and meets is None:
+        _note(
+            values,
+            f"{unchecked} policy setting(s) are not recorded, so the policy cannot be said to meet the reference.",
+        )
+    return values
 
 
 # ---------------------------------------------------------------------------
@@ -547,10 +824,26 @@ def wireless_walkthru_inputs(
         return None
     # A blank count of captive guest networks counts as none.
     guest = count(area.get("open_captive_guest_count")) or 0
-    confirmed = count(area.get("rogue_confirmed"))
     weak = yes_no(area.get("weak_psks"))
     if weak is None and psk_count == 0:
         weak = False
+
+    # Confirmed against the client's DHCP leases, and the networks the
+    # client did not declare: only where rogue validation is in scope.
+    confirmed: Any = NOT_IN_SCOPE
+    undeclared: Any = NOT_IN_SCOPE
+    if _flag(context, wireless_extra.OPTION_ID, "rogue_validation"):
+        confirmed = count(area.get("rogue_confirmed"))
+        if confirmed is None and rogue == 0:
+            # With no apparent rogue there is none to confirm.
+            confirmed = 0
+        undeclared = count(area.get("undeclared_count"))
+    recovered: Any = NOT_IN_SCOPE
+    if _flag(context, wireless_extra.OPTION_ID, "psk_crack"):
+        recovered = count(area.get("psk_recovered_count"))
+        if recovered is None and psk_count == 0:
+            recovered = 0
+    known_confirmed = confirmed if isinstance(confirmed, int) else 0
     return {
         "open_networks": open_count,
         "open_not_guest": None if open_count is None else max(open_count - guest, 0),
@@ -558,12 +851,10 @@ def wireless_walkthru_inputs(
         "weak_psk": weak,
         "hidden": hidden,
         "rogue": rogue,
-        # Confirmed against the client's DHCP leases (Comprehensive, with
-        # Active Directory). Unknown anywhere else.
         "rogue_confirmed": confirmed,
-        "rogue_unconfirmed": None if rogue is None else max(rogue - (confirmed or 0), 0),
-        "psk_recovered": count(area.get("psk_recovered_count")),
-        "undeclared": count(area.get("undeclared_count")),
+        "rogue_unconfirmed": None if rogue is None else max(rogue - known_confirmed, 0),
+        "psk_recovered": recovered,
+        "undeclared": undeclared,
     }
 
 
@@ -583,18 +874,95 @@ def wireless_segmentation_inputs(
 # Firewall
 # ---------------------------------------------------------------------------
 
+FIREWALL_AUDIT_NAMES: Dict[str, str] = {
+    "VULNAUDIT": "vulnerability audit",
+    "SECURITYAUDIT": "security audit",
+    "COMPLEXITY": "complexity audit",
+}
+# The types of stored finding each audit writes.
+FIREWALL_AUDIT_KINDS: Dict[str, Tuple[str, ...]] = {
+    "VULNAUDIT": ("vuln", "vulnerability"),
+    "SECURITYAUDIT": ("config", "configuration", "rule", "rules"),
+    "COMPLEXITY": ("complexity",),
+}
 
-def _firewall_rows(artifacts: Mapping[str, Any], kinds: Tuple[str, ...]) -> Optional[Dict[str, int]]:
-    """Count the stored firewall findings of the given types by severity; ``None`` with no upload."""
+
+def _firewall_kind(row: Any) -> str:
+    return str(_mapping(row).get("Type") or "").strip().lower()
+
+
+def firewall_audit_evidence(
+    artifacts: Mapping[str, Any], context: Mapping[str, Any], audit: str
+) -> Tuple[Optional[List[Mapping[str, Any]]], str, bool]:
+    """Return the stored findings of one Nipper audit, why there are none to use, and whether any exist.
+
+    ``(rows, "", True)`` when the stored results are current and show that
+    the audit was part of the report: ``rows`` is then every finding of
+    that audit, and an empty list means the audit found nothing.
+
+    ``(None, reason, exists)`` otherwise. The findings are never counted
+    then, not even as zeros, when:
+
+    * the stored results are out of date, or the report could not be read
+      (``context["firewall_evidence"]``, from the same checks the project
+      uses to decide a firewall report must be read again);
+    * the report was read without this audit;
+    * nothing shows the audit was in the report. A report read since the
+      sections found were recorded says so itself. Results from before
+      that, and a report in the format that has no section per audit, show
+      it only by holding a finding of that audit: with none, "no findings"
+      and "audit not run" look the same.
+
+    ``exists`` is ``False`` only when the project holds no firewall
+    results at all, which is "nothing uploaded" and not a gap.
+    """
+
+    artifacts = _mapping(artifacts)
+    findings = artifacts.get("firewall_findings")
+    evidence = _mapping(_mapping(context).get("firewall_evidence"))
+    state = str(evidence.get("state") or ("unrecorded" if isinstance(findings, list) else "none"))
+    name = FIREWALL_AUDIT_NAMES.get(audit, audit)
+    if state == "none":
+        return None, "", False
+    if state in ("stale", "parse_error"):
+        return None, str(evidence.get("reason") or "The stored firewall results are out of date."), True
+    read = evidence.get("audits_read")
+    if not isinstance(findings, list):
+        if state != "current" or not isinstance(read, list):
+            return None, "The firewall report holds no results.", True
+        # Read, with nothing in it.
+        findings = []
+    if isinstance(read, list) and audit not in read:
+        return None, f"The firewall report was read without the {name}.", True
+    kinds = FIREWALL_AUDIT_KINDS.get(audit, ())
+    rows = [row for row in findings if isinstance(row, Mapping) and _firewall_kind(row) in kinds]
+    found = evidence.get("audits_found")
+    if isinstance(found, list):
+        if audit in found or rows:
+            return rows, "", True
+        return (
+            None,
+            f"The firewall report holds nothing from the {name} (no section and no finding), so whether it "
+            "found anything is not known.",
+            True,
+        )
+    if rows:
+        return rows, "", True
+    return (
+        None,
+        f"The stored firewall results do not show whether the {name} was run. Upload the report again.",
+        True,
+    )
+
+
+def _firewall_severities(rows: List[Mapping[str, Any]], kinds: Tuple[str, ...]) -> Dict[str, int]:
+    """Count stored firewall findings of the given types by severity."""
 
     from ghostwriter.rolodex.data_parsers import _coerce_firewall_score, _risk_bucket_from_score
 
-    findings = _mapping(artifacts).get("firewall_findings")
-    if not isinstance(findings, list):
-        return None
     counts = {"High": 0, "Medium": 0, "Low": 0}
-    for row in findings:
-        if not isinstance(row, Mapping) or str(row.get("Type") or "").strip().lower() not in kinds:
+    for row in rows:
+        if _firewall_kind(row) not in kinds:
             continue
         score = _coerce_firewall_score(row.get("Score"))
         if score > 0.0:
@@ -609,12 +977,26 @@ def _firewall_rows(artifacts: Mapping[str, Any], kinds: Tuple[str, ...]) -> Opti
 def firewall_os_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
-    counts = _firewall_rows(artifacts, ("vuln", "vulnerability"))
-    if counts is None:
-        return None
+    """CVEs of the running version, from the vulnerability audit of a current firewall report."""
+
+    rows, reason, exists = firewall_audit_evidence(artifacts, context, "VULNAUDIT")
+    # Typed: there is no feed of exploited vulnerabilities.
+    exploited = count(_mapping(area).get("os_known_exploited"))
+    if rows is None:
+        if not exists and exploited is None:
+            return None
+        values: Dict[str, Any] = {
+            "known_exploited": exploited, "cve_high": None, "cve_medium": None, "cve_low": None,
+        }
+        if reason:
+            _note(values, reason)
+        return values
+    counts = _firewall_severities(rows, FIREWALL_AUDIT_KINDS["VULNAUDIT"])
+    if exploited is None and not rows:
+        # The audit ran and found no CVE, so none is known to be exploited.
+        exploited = 0
     return {
-        # Typed: there is no feed of exploited vulnerabilities.
-        "known_exploited": count(_mapping(area).get("os_known_exploited")),
+        "known_exploited": exploited,
         "cve_high": counts["High"],
         "cve_medium": counts["Medium"],
         "cve_low": counts["Low"],
@@ -624,10 +1006,37 @@ def firewall_os_inputs(
 def firewall_configuration_inputs(
     area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Inputs:
-    counts = _firewall_rows(artifacts, ("config", "configuration"))
-    if counts is None:
-        return None
+    """Configuration findings, from the security audit of a current firewall report."""
+
+    rows, reason, exists = firewall_audit_evidence(artifacts, context, "SECURITYAUDIT")
+    if rows is None:
+        if not exists:
+            return None
+        values: Dict[str, Any] = {"unique_high": None, "unique_medium": None, "unique_low": None}
+        if reason:
+            _note(values, reason)
+        return values
+    counts = _firewall_severities(rows, ("config", "configuration"))
     return {"unique_high": counts["High"], "unique_medium": counts["Medium"], "unique_low": counts["Low"]}
+
+
+def _complexity_count(
+    area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> Tuple[Any, str]:
+    """Complexity findings: from a current report that holds the audit, or typed where there is no report."""
+
+    evidence = _mapping(_mapping(context).get("firewall_evidence"))
+    expected = evidence.get("audits_expected")
+    if isinstance(expected, list) and "COMPLEXITY" not in expected:
+        # The rule review is not read at this depth or tier.
+        return NOT_IN_SCOPE, ""
+    rows, reason, exists = firewall_audit_evidence(artifacts, context, "COMPLEXITY")
+    if rows is not None:
+        return len(rows), ""
+    if not exists and not _is_ca_model(context):
+        # A project scoped by tier may hold the count typed, with no report behind it.
+        return count(area.get("complexity_count")), ""
+    return None, reason
 
 
 def firewall_rules_inputs(
@@ -639,13 +1048,23 @@ def firewall_rules_inputs(
     # The rule review is typed. Without it there is nothing to score here.
     if _all_missing(total, any_any, no_reason):
         return None
-    return {
+    complexity, reason = _complexity_count(area, artifacts, context)
+    values: Dict[str, Any] = {
         "rules_total": total,
         "any_any": any_any,
         "no_reason": no_reason,
-        "no_reason_pct": share(no_reason, total),
-        "complexity_count": count(area.get("complexity_count")),
+        "no_reason_pct": _share_of(no_reason, total),
+        "complexity_count": complexity,
     }
+    if reason:
+        _note(values, reason)
+    if no_reason is not None and total is not None and no_reason > total:
+        _note(
+            values,
+            f"More rules are recorded with no stated reason ({no_reason}) than were reviewed ({total}), "
+            "so no share is worked out.",
+        )
+    return values
 
 
 # ---------------------------------------------------------------------------

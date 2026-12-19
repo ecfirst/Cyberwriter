@@ -2002,7 +2002,12 @@
           }
           if (threshold.type === 'percent_of_enabled') {
             const enabled = normalizeNumber(domain.enabled_accounts);
+            const total = normalizeNumber(domain.total_accounts);
             if (!enabled || enabled <= 0) {
+              return false;
+            }
+            if (total !== null && enabled > total) {
+              // More enabled accounts than accounts: nothing is measured against either.
               return false;
             }
             return fieldValue > enabled * threshold.value;
@@ -2010,7 +2015,7 @@
           if (threshold.type === 'min_ratio') {
             const enabled = normalizeNumber(domain.enabled_accounts);
             const total = normalizeNumber(domain.total_accounts);
-            if (!enabled || !total || total <= 0) {
+            if (enabled === null || enabled < 0 || !total || total <= 0 || enabled > total) {
               return false;
             }
             return (enabled / total) < threshold.value;
@@ -4641,8 +4646,10 @@
 
         // Weighted power mean: (sum(w_i * v_i^p))^(1/p). Mirrors weighted_power_mean in
         // rolodex/workbook_entry.py. Entries with a null value are skipped and the remaining
-        // weights renormalized; zero total weight falls back to equal shares.
-        const weightedPowerMean = function(entries, exponent) {
+        // weights renormalized. A weight of 0 does not move the total: when anything that
+        // counts carries a weight (anyWeighted) and none of the weighted ones has a value
+        // yet, there is no total. Equal shares are used only when nothing carries a weight.
+        const weightedPowerMean = function(entries, exponent, anyWeighted) {
           const kept = (entries || []).filter(function(entry) {
             return entry && typeof entry.value === 'number' && !Number.isNaN(entry.value);
           });
@@ -4655,12 +4662,17 @@
           }, 0);
           const useEqualShares = !(weightSum > 0);
           if (useEqualShares) {
+            if (anyWeighted) {
+              return null;
+            }
             weightSum = kept.length;
           }
           const power = Math.max(toPositiveNumber(exponent, 1), 1);
           let accumulated = 0;
           kept.forEach(function(entry) {
-            const weight = useEqualShares ? 1 : entry.weight;
+            const weight = useEqualShares
+              ? 1
+              : (typeof entry.weight === 'number' && entry.weight > 0 ? entry.weight : 0);
             const value = Math.min(Math.max(entry.value, 0), 6);
             accumulated += (weight / weightSum) * Math.pow(value, power);
           });
@@ -4725,6 +4737,10 @@
             const inputs = group.querySelectorAll('.workbook-score-input');
             const weightLookup = scopingWeights[category] || {};
             const hasWeights = Object.keys(weightLookup).length > 0;
+            // Whether any option in scope carries a weight, scored yet or not.
+            const anyWeighted = Object.keys(weightLookup).some(function(option) {
+              return typeof weightLookup[option] === 'number' && weightLookup[option] > 0;
+            });
             const entries = [];
             inputs.forEach(function(input) {
               const option = input.getAttribute('data-option');
@@ -4739,7 +4755,7 @@
                 weight: typeof weight === 'number' ? weight : 0,
               });
             });
-            const roundedTotal = weightedPowerMean(entries, areaScoreExponent);
+            const roundedTotal = weightedPowerMean(entries, areaScoreExponent, anyWeighted);
             if (roundedTotal === null) {
               if (totalDisplay) { totalDisplay.textContent = '—'; }
               if (gradeDisplay) { gradeDisplay.textContent = '—'; }
@@ -9012,6 +9028,16 @@
               ? 'Computed from the uploaded evidence. Nothing has been assessed yet.'
               : 'Computed from the uploaded evidence. Type a value to override it, with a reason.';
             note.appendChild(text);
+          }
+          // Why the rules gave this score, or gave none: what was found, and
+          // what was not recorded.
+          const computedReasons = entry.explanations || {};
+          const computedReasonKeys = Object.keys(computedReasons);
+          if (info.rules && computedReasonKeys.length && computedReasons[computedReasonKeys[0]]) {
+            const why = document.createElement('div');
+            why.className = 'workbook-score-advisory-reason';
+            why.textContent = computedReasons[computedReasonKeys[0]];
+            note.appendChild(why);
           }
           note.appendChild(reason);
           return note;

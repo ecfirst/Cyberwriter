@@ -44,6 +44,7 @@ from ghostwriter.modules.openai_client import submit_prompt_to_assistant
 from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, parse_ip_text
 from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
+    FIREWALL_AUDITS_FOUND_KEY,
     FIREWALL_AUDITS_KEY,
     FIREWALL_PARSE_ERROR_KEY,
     FIREWALL_SOURCE_KEY,
@@ -2080,7 +2081,7 @@ def _coerce_int(value: Any) -> Optional[int]:
     except (TypeError, ValueError):
         try:
             return int(float(normalized))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
 
@@ -3203,8 +3204,15 @@ def parse_nipper_firewall_report_report_root(
     raw_bytes: Optional[bytes] = None,
     depth: Optional[str] = None,
     audits: Optional[Iterable[str]] = None,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Parse report-root Nipper firewall exports into normalized findings."""
+    """Parse report-root Nipper firewall exports into normalized findings.
+
+    This format has no section for an audit, only findings that name the
+    audit they came from. ``coverage["audits_found"]`` therefore lists the
+    audits with at least one finding: an audit with none may have found
+    nothing or may not have been run, and the report does not say which.
+    """
 
     applicable_refs, normalized_tier = _nipper_applicable_refs(project_type, depth, audits)
 
@@ -3374,6 +3382,17 @@ def parse_nipper_firewall_report_report_root(
         len(findings),
     )
 
+    if coverage is not None:
+        coverage["format"] = "report"
+        coverage["audits_found"] = [
+            ref
+            for ref, found in (
+                ("VULNAUDIT", vulnaudit_count),
+                ("SECURITYAUDIT", security_count),
+                ("COMPLEXITY", complexity_count),
+            )
+            if found
+        ]
     return findings
 
 
@@ -3383,12 +3402,18 @@ def parse_nipper_firewall_report(
     depth: Optional[str] = None,
     audits: Optional[Iterable[str]] = None,
     strict: bool = False,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Parse a Nipper XML export into normalized firewall findings.
 
     With ``strict`` a report that cannot be read, is not XML, or is not a
     Nipper export raises :class:`NipperParseError`. Without it those return
     an empty list, as they always have.
+
+    ``coverage``, when given, is filled with ``audits_found``: the audits,
+    of those read, that the report itself holds a section for. An audit
+    that was asked for and has no section was not run, and an empty list
+    of findings from it does not mean it found nothing.
     """
 
     try:
@@ -3427,7 +3452,7 @@ def parse_nipper_firewall_report(
     if not (root_tag == "document" or normalized_root_tag == "document" or document_node is not None):
         if root_tag == "report" or normalized_root_tag == "report":
             return parse_nipper_firewall_report_report_root(
-                root, project_type, raw_bytes=raw_bytes, depth=depth, audits=audits
+                root, project_type, raw_bytes=raw_bytes, depth=depth, audits=audits, coverage=coverage
             )
 
     if strict and document_node is None and normalized_root_tag != "document":
@@ -3710,7 +3735,38 @@ def parse_nipper_firewall_report(
         len(findings),
     )
 
+    if coverage is not None:
+        coverage["format"] = "document"
+        coverage["audits_found"] = [
+            ref
+            for ref, sections in (
+                ("VULNAUDIT", vulnaudit_sections),
+                ("SECURITYAUDIT", security_sections),
+                ("COMPLEXITY", complexity_sections),
+            )
+            if sections
+        ]
     return findings
+
+
+def read_nipper_firewall_report(
+    file_obj: File,
+    project_type: Optional[str] = None,
+    depth: Optional[str] = None,
+    audits: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Read a Nipper export strictly and return its findings with the audits it was found to hold.
+
+    ``{"findings": [...], "audits_found": [...]}``. Raises
+    :class:`NipperParseError` for a report that cannot be read.
+    """
+
+    coverage: Dict[str, Any] = {}
+    findings = parse_nipper_firewall_report(
+        file_obj, project_type, depth=depth, audits=audits, strict=True, coverage=coverage
+    )
+    found = coverage.get("audits_found")
+    return {"findings": findings, "audits_found": list(found) if isinstance(found, list) else None}
 
 
 def parse_dns_report(file_obj: File) -> List[Dict[str, str]]:
@@ -6967,17 +7023,22 @@ def build_project_artifacts(
             try:
                 # A failure raises, so it is never cached and never stored
                 # as a report with nothing in it.
-                parsed_firewall_xml, firewall_was_cached = _resolve_cached_or_fresh_parse(
+                firewall_report, firewall_was_cached = _resolve_cached_or_fresh_parse(
                     data_file,
                     firewall_cache_key,
-                    lambda: parse_nipper_firewall_report(
+                    lambda: read_nipper_firewall_report(
                         data_file.file,
                         project_type_value,
                         depth=project_depth,
                         audits=firewall_audits,
-                        strict=True,
                     ),
                 )
+                if isinstance(firewall_report, dict):
+                    parsed_firewall_xml = firewall_report.get("findings")
+                    firewall_audits_found = firewall_report.get("audits_found")
+                else:
+                    # A bare list of findings says nothing about the audits found.
+                    parsed_firewall_xml, firewall_audits_found = firewall_report, None
             except NipperParseError as exc:
                 logger.warning(
                     "Firewall XML upload '%s' for project ID=%s could not be read: %s",
@@ -7001,6 +7062,8 @@ def build_project_artifacts(
                     artifacts[FIREWALL_SOURCE_KEY] = previous_source
                     if isinstance(previous_artifacts.get(FIREWALL_AUDITS_KEY), list):
                         artifacts[FIREWALL_AUDITS_KEY] = previous_artifacts[FIREWALL_AUDITS_KEY]
+                    if isinstance(previous_artifacts.get(FIREWALL_AUDITS_FOUND_KEY), list):
+                        artifacts[FIREWALL_AUDITS_FOUND_KEY] = previous_artifacts[FIREWALL_AUDITS_FOUND_KEY]
                 continue
             if firewall_was_cached:
                 logger.info(
@@ -7019,6 +7082,10 @@ def build_project_artifacts(
             artifacts[FIREWALL_XML_FILE_NAME_KEY] = data_file.filename
             artifacts.pop(FIREWALL_PARSE_ERROR_KEY, None)
             artifacts[FIREWALL_AUDITS_KEY] = list(effective_firewall_audits)
+            if isinstance(firewall_audits_found, list):
+                artifacts[FIREWALL_AUDITS_FOUND_KEY] = list(firewall_audits_found)
+            else:
+                artifacts.pop(FIREWALL_AUDITS_FOUND_KEY, None)
             artifacts[FIREWALL_SOURCE_KEY] = {
                 "file_id": data_file.pk,
                 **firewall_version,

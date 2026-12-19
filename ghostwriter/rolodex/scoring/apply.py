@@ -11,6 +11,7 @@ from copy import deepcopy
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Set
 
+from ghostwriter.rolodex.numbers import finite_number
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex import report_card_grades
 from ghostwriter.rolodex.scoring.context import build_scoring_context, refresh_cross_option_facts
@@ -35,7 +36,16 @@ REPORT_CARD_MANUAL_KEY = report_card_grades.REPORT_CARD_MANUAL_KEY
 # A grade set by hand for an area that has left the project's scope, kept
 # here (by area) so that it comes back if the area does.
 REPORT_CARD_OUT_OF_SCOPE_KEY = "report_card_out_of_scope"
-_OVERRIDE_KEYS = ("score", "score_override_note", "score_override_by", "score_override_at")
+# Who typed an advisory score, and when. Written by the save path only.
+TYPED_BY_KEY = "score_typed_by"
+TYPED_AT_KEY = "score_typed_at"
+# "import" when the typed score came in with a workbook file (the person and
+# time are then the import's); absent when it was typed on the page.
+TYPED_VIA_KEY = "score_typed_via"
+_OVERRIDE_MARK_KEYS = ("score_override_note", "score_override_by", "score_override_at")
+_TYPED_MARK_KEYS = (TYPED_BY_KEY, TYPED_AT_KEY, TYPED_VIA_KEY)
+# What is set aside with an analyst's score while its option is out of scope.
+_HELD_KEYS = ("score", "score_source") + _OVERRIDE_MARK_KEYS + _TYPED_MARK_KEYS
 
 
 def definitions_in_scope(project: Any, scoping: Optional[Mapping[str, Any]] = None) -> List[OptionDefinition]:
@@ -97,6 +107,32 @@ def _cap_entry(issue: str, general_cap_map: Any, defaults: Mapping[str, Any]) ->
     return payload
 
 
+def _has_score(entry: Mapping[str, Any]) -> bool:
+    from ghostwriter.rolodex.workbook_entry import _as_decimal
+
+    return _as_decimal(entry.get("score")) is not None
+
+
+def _analyst_source(entry: Mapping[str, Any], default_mode: str) -> Optional[str]:
+    """Return ``typed`` or ``override`` when the entry's score is one an analyst gave, else ``None``.
+
+    Read from what the server stored, never from a file (an import is
+    cleaned first, by ``drop_imported_overrides``). A score with no source
+    at all was saved before sources were kept: on an option that had no
+    scorer then (its default is advisory) an analyst typed it; on an
+    option that has always been scored in code nobody did.
+    """
+
+    if not _has_score(entry):
+        return None
+    source = entry.get("score_source")
+    if source in (SCORE_SOURCE_TYPED, SCORE_SOURCE_OVERRIDE):
+        return source
+    if source in (None, "") and default_mode == MODE_ADVISORY:
+        return SCORE_SOURCE_TYPED
+    return None
+
+
 def _grade_entry(
     existing: Any,
     result: OptionScore,
@@ -108,29 +144,48 @@ def _grade_entry(
 ) -> Dict[str, Any]:
     """Return an option's grade entry with what was just computed for it.
 
-    In **pre-fill** mode the computed score is the option's score, unless
-    the assessor overrode it. In **advisory** mode the score stays whatever
-    the analyst typed (nothing, if nothing was typed) and the computed
-    score, its reasons and its version are kept beside it.
+    Where a score comes from is kept in ``score_source`` and is only ever
+    written here and by the two save paths (``workbook_entry``):
 
-    Moving an option to pre-fill never invents an override and never
-    discards what an analyst typed: a score typed while the option was
-    advisory stays, marked ``typed``, until the analyst takes the computed
-    one or changes it (which is then an override, with a reason). An
-    option with nothing typed takes the computed score.
+    * ``computed``: worked out from the evidence by a rebuild.
+    * ``typed``: an analyst typed it while the option was advisory (or
+      before the option had a scorer).
+    * ``override``: an analyst set it over a computed score, with a reason.
+
+    In **pre-fill** mode the computed score is the option's score, unless
+    an analyst's score stands in its place: an override, or a score typed
+    while the option was advisory. That typed score stays, marked
+    ``typed``, until the analyst takes the computed one or changes it
+    (which is then an override, with a reason).
+
+    In **advisory** mode the score is what an analyst gave and nothing
+    else. A score the rebuild computed while the option was pre-fill is
+    not an analyst's score: it is taken out, and the option has no score
+    until one is typed (the computed one is still shown beside it). An
+    override keeps its reason, who made it and when, and is still an
+    override if the option goes back to pre-fill.
+
+    A change of mode therefore never turns a computed score into a typed
+    one and never loses what an analyst decided.
     """
 
     from ghostwriter.rolodex.workbook_entry import _as_decimal, _score_to_risk
 
     entry: Dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
-    stored_source = entry.get("score_source")
-    # An override made before the option left the scope comes back with it.
+    # A score an analyst gave before the option left the scope comes back
+    # with it, as what it was.
     held = entry.pop(OUT_OF_SCOPE_KEY, None)
     if isinstance(held, Mapping) and _as_decimal(held.get("score")) is not None:
-        entry["score_source"] = SCORE_SOURCE_OVERRIDE
-        for key in _OVERRIDE_KEYS:
+        held_source = held.get("score_source")
+        # Only overrides were put aside before sources were kept with them.
+        entry["score_source"] = held_source if held_source == SCORE_SOURCE_TYPED else SCORE_SOURCE_OVERRIDE
+        for key in _HELD_KEYS:
+            if key == "score_source":
+                continue
             if held.get(key) is not None:
                 entry[key] = held.get(key)
+            else:
+                entry.pop(key, None)
     computed = _as_decimal(result.aggregate)
     entry["computed_score"] = None if computed is None else float(computed)
     entry["metric_scores"] = dict(result.metric_scores)
@@ -139,53 +194,52 @@ def _grade_entry(
     entry["explanations"] = dict(result.explanations)
     entry["details"] = dict(result.extra)
     entry["score_mode"] = mode
-    entry["rule_version"] = version or result.extra.get("rule_version")
+    # A scorer that names its own version knows more than its definition
+    # does: the account hygiene score's carries a digest of its thresholds.
+    entry["rule_version"] = result.extra.get("rule_version") or version
 
-    if mode == MODE_ADVISORY:
+    analyst = _analyst_source(entry, default_mode)
+    if analyst is not None:
         score = _as_decimal(entry.get("score"))
-        entry["score_source"] = SCORE_SOURCE_TYPED
-        entry["score"] = None if score is None else float(score)
-        entry["risk"] = _score_to_risk(score, risk_score_map)
-        return entry
-
-    overridden = entry.get("score_source") == SCORE_SOURCE_OVERRIDE and _as_decimal(entry.get("score")) is not None
-    # Typed while the option was advisory, or before the option had a scorer at all.
-    typed_before = _as_decimal(entry.get("score")) is not None and (
-        stored_source == SCORE_SOURCE_TYPED or (stored_source is None and default_mode == MODE_ADVISORY)
-    )
-    if overridden:
-        score = _as_decimal(entry.get("score"))
-    elif typed_before:
-        score = _as_decimal(entry.get("score"))
+        entry["score_source"] = analyst
+    elif mode == MODE_ADVISORY:
+        # Nothing an analyst gave. What was computed is shown beside the
+        # empty score, not put in its place.
+        score = None
         entry["score_source"] = SCORE_SOURCE_TYPED
     else:
         score = computed
         entry["score_source"] = SCORE_SOURCE_COMPUTED
-        entry.pop("score_override_by", None)
-        entry.pop("score_override_at", None)
-        entry.pop("score_override_note", None)
+    if entry["score_source"] != SCORE_SOURCE_OVERRIDE:
+        for key in _OVERRIDE_MARK_KEYS:
+            entry.pop(key, None)
+    if entry["score_source"] != SCORE_SOURCE_TYPED or score is None:
+        for key in _TYPED_MARK_KEYS:
+            entry.pop(key, None)
     entry["score"] = None if score is None else float(score)
     entry["risk"] = _score_to_risk(score, risk_score_map)
     return entry
 
 
-def _retired_grade_entry(existing: Any) -> Optional[Dict[str, Any]]:
+def _retired_grade_entry(existing: Any, default_mode: str = MODE_PREFILL) -> Optional[Dict[str, Any]]:
     """Return the grade entry of a scored option that is no longer in the project's scope.
 
     It has no score, no risk and no metric scores, so nothing that reads the
-    grades (the area total, the risk summary, the report, the AI review)
-    takes it for a current result. An override the assessor made is set
-    aside with its reason and comes back if the option returns to scope; the
-    history of overrides stays.
+    grades (the area total, the risk summary, the report, the AI review,
+    the calibration) takes it for a current result. A score an analyst gave
+    (typed, or an override with its reason) is set aside with where it came
+    from and comes back as that if the option returns to scope; the history
+    of overrides stays. This is the same in either mode.
     """
-
-    from ghostwriter.rolodex.workbook_entry import _as_decimal
 
     if not isinstance(existing, Mapping):
         return None
     entry: Dict[str, Any] = dict(existing)
-    if entry.get("score_source") == SCORE_SOURCE_OVERRIDE and _as_decimal(entry.get("score")) is not None:
-        entry[OUT_OF_SCOPE_KEY] = {key: entry.get(key) for key in _OVERRIDE_KEYS}
+    analyst = _analyst_source(entry, default_mode)
+    if analyst is not None:
+        held = {key: entry.get(key) for key in _HELD_KEYS if entry.get(key) is not None}
+        held["score_source"] = analyst
+        entry[OUT_OF_SCOPE_KEY] = held
     entry["score"] = None
     entry["risk"] = None
     entry["computed_score"] = None
@@ -195,41 +249,72 @@ def _retired_grade_entry(existing: Any) -> Optional[Dict[str, Any]]:
     entry["explanations"] = {}
     entry["details"] = {}
     entry["score_source"] = SCORE_SOURCE_COMPUTED
-    for key in ("score_override_note", "score_override_by", "score_override_at"):
+    for key in _OVERRIDE_MARK_KEYS + _TYPED_MARK_KEYS:
         entry.pop(key, None)
     return entry
 
 
-def _retired_advisory_entry(existing: Any) -> Optional[Dict[str, Any]]:
-    """Return the grade entry of an advisory option that is no longer in the project's scope.
+def imported_grade(entry: Any, mode: Optional[str], user: Any = None, at: Optional[str] = None) -> Dict[str, Any]:
+    """Return what an imported workbook may say about the score of an option that has a scorer.
 
-    The score the analyst typed is theirs and stays (an option outside the
-    scope does not count toward anything). What was computed for it is not
-    a current result and is taken out.
+    Nothing in a file is taken as the server's word. Whatever the file
+    holds for the option, the result has at most a score and the one
+    source a file can honestly carry:
+
+    * **Pre-fill.** Nothing is kept. The score is worked out from the
+      project's evidence by the rebuild that follows, whatever the file
+      claims (typed, computed, an override, or nothing).
+    * **Advisory.** A typed score is the file's to carry, as it is for an
+      option with no scorer: it is kept, as ``typed``. That covers a file
+      that says ``typed`` and a file from before sources were kept, which
+      says nothing. A score the file itself marks as computed, or as an
+      override, or with a source that is not one of ours, is not a typed
+      score and is left out. So is a score outside 1 to 6.
+
+    Everything else (what was computed, the mode, the version, an
+    override's reason, who and when, the history, a score held aside) is
+    the server's to write and is dropped. A score that is kept is recorded
+    as brought in by this import: by ``user``, at ``at``.
     """
 
-    if not isinstance(existing, Mapping):
-        return None
-    entry: Dict[str, Any] = dict(existing)
-    entry["computed_score"] = None
-    entry["metric_scores"] = {}
-    entry["not_assessed"] = []
-    entry["not_scored"] = []
-    entry["explanations"] = {}
-    entry["details"] = {}
-    return entry
+    from ghostwriter.rolodex.scoring.overrides import user_label
+    from ghostwriter.rolodex.workbook_entry import _as_decimal
+
+    if not isinstance(entry, Mapping) or mode != MODE_ADVISORY:
+        return {}
+    # Read as it is written: a figure outside the scale is not brought to its nearest end.
+    if finite_number(entry.get("score"), minimum=1, maximum=6) is None:
+        return {}
+    score = _as_decimal(entry.get("score"))
+    if score is None:
+        return {}
+    if entry.get("score_source") not in (None, "", SCORE_SOURCE_TYPED):
+        return {}
+    kept: Dict[str, Any] = {"score": float(score), "score_source": SCORE_SOURCE_TYPED, TYPED_VIA_KEY: "import"}
+    label = user_label(user)
+    if label:
+        kept[TYPED_BY_KEY] = label
+    if at:
+        kept[TYPED_AT_KEY] = at
+    return kept
 
 
-def drop_imported_overrides(workbook: Any) -> Any:
-    """Return an imported workbook without the score overrides it claims for options scored in code.
+def drop_imported_overrides(workbook: Any, user: Any = None) -> Any:
+    """Return an imported workbook with only what a file may carry about scored options.
 
-    A workbook file replaces a project's typed values. An override of a
-    computed score, its reason, who made it and when are recorded by the
-    server when the override is made; a file that carries them is carrying
-    claims nobody here made. They are left out for every option scored in
-    code: its metric overrides, its option override and the history of
-    both. The computed scores themselves are worked out again by the
-    rebuild that follows the import.
+    A workbook file replaces a project's typed values. For every option
+    that has a scorer:
+
+    * its metric overrides, their reasons and the history of them are left
+      out (recorded by the server when an override is made);
+    * its grade entry is cut down to what :func:`imported_grade` allows: a
+      typed score for an advisory option, and nothing for a pre-fill one.
+
+    The computed scores are worked out again by the rebuild that follows
+    the import. An import therefore resets a pre-fill option to its
+    computed score, an override made earlier in the project included: the
+    file replaces the workbook, and an override is made in the project,
+    with a reason, not carried in by a file.
     """
 
     from ghostwriter.rolodex.scoring.overrides import (
@@ -242,8 +327,11 @@ def drop_imported_overrides(workbook: Any) -> Any:
 
     if not isinstance(workbook, dict):
         return workbook
+    from django.utils import timezone
+
     grades = workbook.get("external_internal_grades")
     modes = load_scoring_modes()
+    now = timezone.now().isoformat(timespec="seconds")
     for definition in registry.all_definitions():
         area = workbook.get(definition.workbook_key)
         if isinstance(area, dict):
@@ -253,26 +341,11 @@ def drop_imported_overrides(workbook: Any) -> Any:
             area.pop(OVERRIDE_HISTORY_KEY, None)
         if not definition.has_scorer or not isinstance(grades, dict):
             continue
-        entry = grades.get(definition.area)
-        entry = entry.get(definition.option) if isinstance(entry, dict) else None
-        if isinstance(entry, dict) and option_mode(definition, modes) == MODE_ADVISORY:
-            # The typed score is the file's to carry. What was computed is
-            # worked out again, and the override history is the server's.
-            if entry.get("score_source") == SCORE_SOURCE_OVERRIDE:
-                entry["score_source"] = SCORE_SOURCE_TYPED
-            for key in ("score_override_note", "score_override_by", "score_override_at"):
-                entry.pop(key, None)
-            entry.pop(OVERRIDE_HISTORY_KEY, None)
-            entry.pop(OUT_OF_SCOPE_KEY, None)
-        elif isinstance(entry, dict):
-            if entry.get("score_source") == SCORE_SOURCE_OVERRIDE:
-                entry["score_source"] = SCORE_SOURCE_COMPUTED
-                entry["score"] = None
-                entry["risk"] = None
-            for key in ("score_override_note", "score_override_by", "score_override_at"):
-                entry.pop(key, None)
-            entry.pop(OVERRIDE_HISTORY_KEY, None)
-            entry.pop(OUT_OF_SCOPE_KEY, None)
+        area_grades = grades.get(definition.area)
+        if isinstance(area_grades, dict) and definition.option in area_grades:
+            area_grades[definition.option] = imported_grade(
+                area_grades.get(definition.option), option_mode(definition, modes), user, now
+            )
     # The account hygiene overrides are kept per domain, with the domain's
     # counts. They are the server's to record in the same way.
     ad_area = workbook.get("ad")
@@ -547,10 +620,7 @@ def apply_option_scorers(
             # Out of scope: nothing computed for it stays current.
             area_grades = grades.get(definition.area)
             if isinstance(area_grades, dict):
-                if mode == MODE_PREFILL:
-                    retired = _retired_grade_entry(area_grades.get(definition.option))
-                else:
-                    retired = _retired_advisory_entry(area_grades.get(definition.option))
+                retired = _retired_grade_entry(area_grades.get(definition.option), definition.default_mode)
                 if retired is not None:
                     area_grades[definition.option] = retired
             response_key = definition.response_key or definition.workbook_key

@@ -40,9 +40,90 @@ def build_scoring_context(project: Any, workbook: Any, artifacts: Any) -> Dict[s
         "scoping": normalize_project_scoping(getattr(project, "scoping", {})),
         "package_answers": dict(_mapping(_mapping(getattr(project, "ca_scope", None)).get("package_answers"))),
         "facts": {},
+        "firewall_evidence": firewall_evidence(project, artifacts),
     }
     refresh_cross_option_facts(context, workbook, artifacts)
     return context
+
+
+FIREWALL_STALE_REASON = (
+    "The stored firewall results are out of date: the report has changed or is gone, or it was read "
+    "under a different scope. They are not scored until the report is read again."
+)
+
+
+def firewall_evidence(project: Any, artifacts: Any) -> Dict[str, Any]:
+    """Say what the stored firewall results can be relied on for.
+
+    ``state`` is one of:
+
+    * ``none``: the project holds no firewall results.
+    * ``parse_error``: the uploaded report could not be read. Whatever is
+      stored is what an earlier read gave, kept for reference.
+    * ``stale``: the results are not what the uploaded report gives now
+      (``Project.firewall_artifacts_stale_for``, the check that decides a
+      report must be read again): the report was replaced or removed, or
+      the scope or type reads other audits now.
+    * ``unrecorded``: results from before the audits read were recorded,
+      on a project nothing has changed about. They say nothing about which
+      audits were run.
+    * ``current``: read from the report as it is, under the audits that
+      apply now.
+
+    ``audits_read`` are the audits the report was read under,
+    ``audits_found`` the ones the report itself was found to hold (``None``
+    for results stored before that was recorded), and ``audits_expected``
+    the ones the project's scope or type reads now.
+    """
+
+    from ghostwriter.rolodex.constants import (
+        FIREWALL_AUDITS_FOUND_KEY,
+        FIREWALL_AUDITS_KEY,
+        FIREWALL_PARSE_ERROR_KEY,
+        FIREWALL_POLICY_CHANGED_KEY,
+    )
+
+    artifacts = _mapping(artifacts)
+    recorded = artifacts.get(FIREWALL_AUDITS_KEY)
+    found = artifacts.get(FIREWALL_AUDITS_FOUND_KEY)
+    error = artifacts.get(FIREWALL_PARSE_ERROR_KEY)
+    try:
+        expected = getattr(project, "effective_firewall_audits", None)
+    except Exception:  # pylint: disable=broad-except
+        expected = None
+    evidence: Dict[str, Any] = {
+        "state": "current",
+        "reason": "",
+        "audits_read": [str(ref) for ref in recorded] if isinstance(recorded, list) else None,
+        "audits_found": [str(ref) for ref in found] if isinstance(found, list) else None,
+        "audits_expected": [str(ref) for ref in expected] if isinstance(expected, list) else None,
+    }
+    if error:
+        message = str(_mapping(error).get("message") or "").strip().rstrip(".")
+        evidence["state"] = "parse_error"
+        evidence["reason"] = (
+            "The firewall report could not be read"
+            + (f" ({message})" if message else "")
+            + ". Results kept from an earlier read, if there are any, are not scored."
+        )
+        return evidence
+    if not isinstance(artifacts.get("firewall_findings"), list) and not isinstance(recorded, list):
+        evidence["state"] = "none"
+        return evidence
+    check = getattr(project, "firewall_artifacts_stale_for", None)
+    if callable(check):
+        view = dict(artifacts)
+        stored = _mapping(getattr(project, "data_artifacts", None))
+        if FIREWALL_POLICY_CHANGED_KEY not in view and stored.get(FIREWALL_POLICY_CHANGED_KEY):
+            # Noted on the stored results; a rebuild's fresh copy does not carry it yet.
+            view[FIREWALL_POLICY_CHANGED_KEY] = stored[FIREWALL_POLICY_CHANGED_KEY]
+        if check(view):
+            evidence["state"] = "stale"
+            evidence["reason"] = FIREWALL_STALE_REASON
+            return evidence
+    if not isinstance(recorded, list):
+        evidence["state"] = "unrecorded"
+    return evidence
 
 
 GPP_PASSWORDS_METRIC = "gpp_passwords"

@@ -846,7 +846,10 @@ def whole_number(value: Any) -> Optional[int]:
     text = str(value or "").strip()
     if not _WHOLE_NUMBER_RE.match(text):
         return None
-    return int(float(text))
+    try:
+        return int(float(text))
+    except (ValueError, OverflowError):
+        return None
 
 
 def split_list(value: Any) -> List[str]:

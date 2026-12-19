@@ -10,6 +10,7 @@ must never import this module back.
 from typing import Any, Dict, List, Mapping, Optional
 
 # Ghostwriter Libraries
+from ghostwriter.rolodex import numbers
 from ghostwriter.rolodex.data_parsers import NEXPOSE_CATEGORY_LABELS
 
 _MAJORITY_SUMMARY_MAP = {
@@ -21,21 +22,10 @@ _MAJORITY_SUMMARY_MAP = {
 
 def safe_int(value: Any) -> int:
     """Coerce workbook counts to ``int`` the same way the project rebuild does."""
-    if value in (None, ""):
-        return 0
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, (int, float)):
-        return int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return 0
-        try:
-            return int(float(text))
-        except ValueError:
-            return 0
-    return 0
+    # Never raises: infinity and a figure too large to be a count give 0.
+    return numbers.safe_int(value, 0)
 
 
 def derive_nexpose_workbook_section(

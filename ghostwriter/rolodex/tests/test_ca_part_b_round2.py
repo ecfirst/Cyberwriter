@@ -1968,8 +1968,12 @@ class GradeAliasProjectTests(ReportCardProjectBase):
         self.assertNotIn("firewall", project.risks)
         workbook = project.workbook_data
         self.assertEqual(project.build_risk_summary(workbook), project.risks)
-        # The option's result is still stored with the area that left.
-        self.assertEqual(workbook["external_internal_grades"]["firewall"]["os"]["risk"], "High")
+        # The score typed for the option is set aside with the area that left: kept, and no longer a
+        # current result (Part C review, CW-C01).
+        retired = workbook["external_internal_grades"]["firewall"]["os"]
+        self.assertEqual((retired["score"], retired["risk"]), (None, None))
+        self.assertEqual(retired["out_of_scope"]["score"], 6.0)
+        self.assertEqual(retired["out_of_scope"]["score_source"], "typed")
         prompt = rolodex_views._build_ai_review_prompt("firewall_rt", project, workbook, {})
         self.assertNotIn('"risk"', prompt)
         # A stale stored copy cannot bring a rating back either.

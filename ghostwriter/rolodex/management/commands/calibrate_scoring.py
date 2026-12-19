@@ -81,21 +81,29 @@ class Command(BaseCommand):
                     continue
                 rows.append(row)
 
-        self.stdout.write("project  option                          computed  typed  diff  source")
+        self.stdout.write("project  option                          computed  typed  diff  source    counted")
         for row in rows:
             if row["computed"] is None and row["typed"] is None:
                 continue
+            shown = {key: ("" if row[key] is None else row[key]) for key in COLUMNS}
+            shown["counted"] = "yes" if row["eligible"] else "no: " + row["excluded"]
             self.stdout.write(
-                "{project_id:<8} {option:<31} {computed:<9} {typed:<6} {difference:<5} {typed_source}".format(
-                    **{key: ("" if row[key] is None else row[key]) for key in COLUMNS}
-                )
+                "{project_id:<8} {option:<31} {computed:<9} {typed:<6} {difference:<5} {typed_source:<9} "
+                "{counted}".format(**shown)
             )
 
         self.stdout.write("")
-        self.stdout.write("Agreement per option (computed within one point of a score an analyst gave):")
+        self.stdout.write(
+            "Agreement per option (computed within one point of a score an analyst gave, "
+            "for options in the project's scope):"
+        )
         for summary in summarise(rows):
+            left_out = ", ".join(f"{count} {reason}" for reason, count in sorted(summary["excluded"].items()))
+            left_out = f" Left out: {left_out}." if left_out else ""
             if not summary["compared"]:
-                self.stdout.write(f"  {summary['option']}: nothing to compare")
+                self.stdout.write(
+                    f"  {summary['option']}: nothing to compare, so the target is not met.{left_out}"
+                )
                 continue
             line = (
                 f"  {summary['option']}: {summary['within_one']} of {summary['compared']} "
@@ -104,7 +112,7 @@ class Command(BaseCommand):
             line += ", meets the target" if summary["meets_target"] else f", below the {AGREEMENT_TARGET:.0%} target"
             if summary["review"]:
                 line += "; differ by two or more: projects " + ", ".join(str(pk) for pk in summary["review"])
-            self.stdout.write(line)
+            self.stdout.write(line + "." + left_out)
 
         if options["csv"]:
             with open(options["csv"], "w", newline="", encoding="utf-8") as handle:
