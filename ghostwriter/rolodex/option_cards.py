@@ -53,6 +53,7 @@ from datetime import date
 from django.utils import timezone
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping
 
+from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMARY_KEY
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number_between
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex.scoring.apply import definitions_in_scope
@@ -72,6 +73,17 @@ from ghostwriter.rolodex.scoring.types import OptionDefinition, UploadSpec
 # makes it. The view does its own access check.
 CARD_ACTIONS = {
     "share_findings_export": "rolodex:project_share_findings_export",
+}
+
+# What a card's benchmark results section calls, for its platform
+# (rolodex/views_benchmarks.py). Each view does its own access check.
+BENCHMARK_ACTIONS = {
+    "benchmark_files": "rolodex:project_benchmark_files",
+    "benchmark_files_remove": "rolodex:project_benchmark_files_remove",
+    "benchmark_checks": "rolodex:project_benchmark_checks",
+    "benchmark_reviews": "rolodex:project_benchmark_reviews",
+    "benchmark_preview": "rolodex:project_benchmark_preview",
+    "benchmark_workbook": "rolodex:project_benchmark_workbook",
 }
 
 TEXT_MAX = 500
@@ -146,7 +158,12 @@ def build_option_cards(project: Any) -> Dict[str, Any]:
 
     if not getattr(project, "is_ca_model", False):
         return {}
-    context = build_scoring_context(project, getattr(project, "workbook_data", None), {})
+    # Of the artifacts, a card's layout reads only whether a cloud platform's
+    # benchmark results were uploaded as files.
+    held = getattr(project, "data_artifacts", None)
+    held = held if isinstance(held, Mapping) else {}
+    artifacts = {BENCHMARK_SUMMARY_KEY: held.get(BENCHMARK_SUMMARY_KEY)}
+    context = build_scoring_context(project, getattr(project, "workbook_data", None), artifacts)
     cards: Dict[str, Any] = {}
     modes = load_scoring_modes()
     for definition in definitions_in_scope(project, context.get("scoping")):
@@ -221,6 +238,11 @@ VIRT_BACKUP_EVIDENCE_LINE = "Virtualization & Backup evidence"
 ENTRA_BASELINE_LINE = "Entra identity baseline (a domain is synchronized to Entra ID)"
 
 
+DB_BENCHMARK_EVIDENCE_LINE = (
+    "Database benchmark detailed results (not produced by Cyberwriter: deliver the workbook by hand)"
+)
+
+
 def missing_option_evidence(project: Any) -> List[str]:
     """Name the evidence an option needs that no single required file stands for.
 
@@ -253,6 +275,41 @@ def missing_option_evidence(project: Any) -> List[str]:
         and not upload_present(artifacts, entra_identity.BASELINE)
     ):
         missing.append(ENTRA_BASELINE_LINE)
+    missing.extend(missing_benchmark_evidence(artifacts, in_scope))
+    return missing
+
+
+def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> List[str]:
+    """Name what each benchmark in scope still lacks for its detailed workbook.
+
+    A cloud platform with no result file has no workbook to deliver, however
+    its counts were typed. One with files is named while checks are still
+    Unknown or Manual, or a long-details file is not uploaded. The database
+    benchmark is run through the scanner and has no result file the app can
+    read, so its workbook is not produced: the line says so every time.
+    """
+
+    from ghostwriter.rolodex import benchmark_catalog
+
+    missing: List[str] = []
+    for key, platform in benchmark_catalog.PLATFORMS.items():
+        if f"cloud.{key}" not in in_scope:
+            continue
+        results = benchmark_catalog.platform_summary(artifacts, key)
+        if results is None:
+            missing.append(f"{platform.label} benchmark result files")
+            continue
+        unresolved = int(results.get("unresolved") or 0)
+        if unresolved:
+            missing.append(f"{platform.label} benchmark: {unresolved} check(s) still Unknown or Manual")
+        external = int(results.get("external_missing") or 0)
+        if external:
+            missing.append(f"{platform.label} benchmark: {external} long-details file(s) not uploaded")
+        areas = int(results.get("missing_areas") or 0)
+        if areas:
+            missing.append(f"{platform.label} benchmark: {areas} area(s) with no result file")
+    if "internal.db_benchmark" in in_scope:
+        missing.append(DB_BENCHMARK_EVIDENCE_LINE)
     return missing
 
 
@@ -266,6 +323,10 @@ def _card_actions(project: Any, definition: OptionDefinition) -> Dict[str, str]:
         action = section.get("action") if section.get("type") == "download" else None
         if action in CARD_ACTIONS and getattr(project, "pk", None):
             actions[action] = reverse(CARD_ACTIONS[action], kwargs={"pk": project.pk})
+        platform = section.get("platform") if section.get("type") == "benchmark_results" else None
+        if platform and getattr(project, "pk", None):
+            for action, url_name in BENCHMARK_ACTIONS.items():
+                actions[action] = reverse(url_name, kwargs={"pk": project.pk, "platform": platform})
     return actions
 
 

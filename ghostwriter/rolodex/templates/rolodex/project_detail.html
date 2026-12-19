@@ -1130,6 +1130,7 @@
   {{ block.super }}
   {% get_solo "commandcenter.ReportConfiguration" as report_config %}
   <script src="{% static 'js/ca_option_cards.js' %}"></script>
+  <script src="{% static 'js/ca_benchmark_review.js' %}"></script>
   <script>
     const PROJECT_SCROLL_STORAGE_PREFIX = 'project-detail-scroll:';
 
@@ -5011,9 +5012,9 @@
 
         // A document a card asks for is made on request and fetched with a
         // POST, so it is never linked to or cached.
-        const downloadOptionDocument = function(url) {
+        const downloadOptionDocument = function(url, method) {
           return fetch(url, {
-            method: 'POST',
+            method: method || 'POST',
             headers: {'X-CSRFToken': getCsrfToken() || ''},
           }).then(function(response) {
             if (!response.ok) {
@@ -5023,10 +5024,20 @@
             }
             const disposition = response.headers.get('Content-Disposition') || '';
             const match = /filename="?([^";]+)"?/.exec(disposition);
+            // A name outside ASCII is sent as filename*=utf-8''<percent-encoded>.
+            const encoded = /filename\*=(?:utf-8|UTF-8)''([^;]+)/.exec(disposition);
+            let fileName = match ? match[1] : 'export.xlsx';
+            if (encoded) {
+              try {
+                fileName = decodeURIComponent(encoded[1]);
+              } catch (decodeError) {
+                fileName = match ? match[1] : 'export.xlsx';
+              }
+            }
             return response.blob().then(function(blob) {
               const link = document.createElement('a');
               link.href = URL.createObjectURL(blob);
-              link.download = match ? match[1] : 'export.xlsx';
+              link.download = fileName;
               document.body.appendChild(link);
               link.click();
               document.body.removeChild(link);
@@ -5036,6 +5047,136 @@
             console.error(error);
             alert(error.message || 'Unable to produce the document.');
           });
+        };
+
+        // Cloud benchmark result files (rolodex/views_benchmarks.py). The
+        // answer to the last upload of each platform is kept so the card,
+        // drawn again after it, can say which files were kept and which not.
+        const benchmarkUploadResults = {};
+        const benchmarkJson = function(response, fallbackMessage) {
+          return response.text().then(function(text) {
+            let data = null;
+            try {
+              data = text ? JSON.parse(text) : null;
+            } catch (parseError) {
+              data = null;
+            }
+            if (data === null) {
+              data = {error: response.status === 413
+                ? 'Those files are too large to upload together.'
+                : fallbackMessage + ' (server returned status ' + response.status + ').'};
+            } else if (!response.ok && !data.error) {
+              data.error = fallbackMessage;
+            }
+            return data;
+          });
+        };
+        const benchmarkWorkbookUrl = function(schema, run) {
+          const url = (schema.actions || {}).benchmark_workbook;
+          return url ? url + '?run=' + encodeURIComponent(run || '') : null;
+        };
+        const benchmarkCardApi = function(schema, areaKey, modalId) {
+          const actions = schema.actions || {};
+          const renderOptions = function() { return optionCardRenderOptions(areaKey, modalId); };
+          // The dialogs take the place of the area's own, which comes back
+          // when they close, drawn again if a decision was saved.
+          const overAreaModal = function(open) {
+            const areaModal = modalId ? document.getElementById(modalId) : null;
+            if (areaModal && areaModal.classList.contains('show')) {
+              $(areaModal).one('hidden.bs.modal', open);
+              $(areaModal).modal('hide');
+            } else {
+              open();
+            }
+          };
+          const backToAreaModal = function(saved) {
+            if (saved && saved.workbook_data) {
+              handleWorkbookUpdateResponse(saved, {
+                reopenModalId: modalId,
+                afterRender: function() { updateWorkbookCardProgress(areaKey); },
+              });
+            } else if (modalId) {
+              $('#' + modalId).modal('show');
+            }
+          };
+          return {
+            lastResult: function(platform) { return benchmarkUploadResults[platform] || null; },
+            upload: function(platform, files, run) {
+              if (!actions.benchmark_files || !files.length) {
+                return Promise.resolve();
+              }
+              const formData = new FormData();
+              files.forEach(function(file) { formData.append('files', file); });
+              if (run) {
+                formData.append('run', run);
+              }
+              return fetch(actions.benchmark_files, {
+                method: 'POST',
+                headers: {'X-CSRFToken': getCsrfToken() || ''},
+                body: formData,
+              }).then(function(response) {
+                return benchmarkJson(response, 'Unable to upload the files');
+              }).catch(function(error) {
+                console.error(error);
+                return {error: 'Unable to upload the files.'};
+              }).then(function(data) {
+                benchmarkUploadResults[platform] = data;
+                if (data.workbook_data) {
+                  handleWorkbookUpdateResponse(data, renderOptions());
+                } else {
+                  refreshWorkbookUi(renderOptions());
+                }
+              });
+            },
+            remove: function(platform, what) {
+              if (!actions.benchmark_files_remove) {
+                return Promise.resolve();
+              }
+              return fetch(actions.benchmark_files_remove, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() || ''},
+                body: JSON.stringify(what),
+              }).then(function(response) {
+                return benchmarkJson(response, 'Unable to remove the file');
+              }).then(function(data) {
+                if (!data.workbook_data) {
+                  throw new Error(data.error || 'Unable to remove the file.');
+                }
+                delete benchmarkUploadResults[platform];
+                handleWorkbookUpdateResponse(data, renderOptions());
+              }).catch(function(error) {
+                console.error(error);
+                alert(error.message || 'Unable to remove the file.');
+              });
+            },
+            workbook: function(platform, run) {
+              const url = benchmarkWorkbookUrl(schema, run);
+              return url ? downloadOptionDocument(url, 'GET') : Promise.resolve();
+            },
+            review: function() {
+              overAreaModal(function() {
+                window.caBenchmarkReview.openReview({
+                  label: schema.label,
+                  urls: {checks: actions.benchmark_checks, reviews: actions.benchmark_reviews},
+                  csrf: getCsrfToken,
+                  onClose: backToAreaModal,
+                });
+              });
+            },
+            preview: function() {
+              overAreaModal(function() {
+                window.caBenchmarkReview.openPreview({
+                  label: schema.label,
+                  urls: {preview: actions.benchmark_preview},
+                  workbook: function(run) {
+                    const url = benchmarkWorkbookUrl(schema, run);
+                    return url ? downloadOptionDocument(url, 'GET') : Promise.resolve();
+                  },
+                  onClose: function() { backToAreaModal(null); },
+                });
+              });
+            },
+          };
         };
 
         const renderOptionCard = function(container, areaKey, subkey, modalId) {
@@ -5063,6 +5204,7 @@
               return removeOptionFile(optionId, uploadKey, scope, areaKey, modalId);
             },
             download: downloadOptionDocument,
+            benchmarks: window.caBenchmarkReview ? benchmarkCardApi(schema, areaKey, modalId) : null,
           });
           container.appendChild(holder);
         };
@@ -9578,6 +9720,12 @@
           }
           if (data && data.data_artifacts) {
             updateDataArtifactsState(data.data_artifacts);
+          }
+          // A card's layout can follow its data: a cloud benchmark stops
+          // asking for typed counts once its result files are uploaded.
+          if (data && data.option_cards && typeof data.option_cards === 'object') {
+            Object.keys(optionCardSchemas).forEach(function(key) { delete optionCardSchemas[key]; });
+            Object.assign(optionCardSchemas, data.option_cards);
           }
           refreshWorkbookUi(renderOptions);
           refreshProjectDataTabs();

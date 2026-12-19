@@ -131,6 +131,11 @@ def derive_password_counts(
         # Whether hash cracking is in scope, for the card and the report to
         # read beside the counts: without it no hashes were extracted or tested.
         values["hashes_cracked"] = bool(option_flag(context, "iam.password", "hashes_cracked"))
+        if not values["hashes_cracked"]:
+            # Answers kept from an earlier scope are not results of this
+            # assessment. Blank, not zero: nothing was tested.
+            values["admin_cracked_count"] = None
+            values["lanman_count"] = None
     return values
 
 

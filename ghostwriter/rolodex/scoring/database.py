@@ -16,7 +16,7 @@ When no row of a file gives an answer the count is ``None``, never 0.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
 
 from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import norm
@@ -375,19 +375,42 @@ def _unsupported_typed(area: Any) -> bool:
     return isinstance(typed, Mapping) and typed.get("confirm") not in (None, "")
 
 
-def _unique(labels: Any) -> List[str]:
+def _unique(labels: Iterable[Any], limit: int = VERSIONS_MAX) -> Tuple[List[str], bool]:
+    """Return the first ``limit`` different labels in order, and whether there are more.
+
+    ``labels`` is read only as far as the label after the last one kept, so a
+    large inventory costs no more than the list it fills.
+    """
+
     kept: List[str] = []
-    seen: List[str] = []
+    seen: Set[str] = set()
     for label in labels:
         text = " ".join(str(label or "").split())[: ENGINE_MAX + VERSION_MAX + 1]
-        if text and text.lower() not in seen:
-            seen.append(text.lower())
-            kept.append(text)
-    return kept[:VERSIONS_MAX]
+        key = text.lower()
+        if not text or key in seen:
+            continue
+        if len(kept) == limit:
+            return kept, True
+        seen.add(key)
+        kept.append(text)
+    return kept, False
 
 
-def unsupported_versions(area: Mapping[str, Any], artifacts: Any) -> List[str]:
-    """Return the database versions past their end of support, for the report's list.
+def _inventory_version_labels(artifacts: Any) -> Iterator[str]:
+    """Yield the engine and version of each listener the inventory marks as past its end of support."""
+
+    ended = _answer("EndOfSupport", "yes")
+    for row in upload_rows(artifacts, DB_INVENTORY):
+        if not ended(row):
+            continue
+        engine = str(row.get("Engine") or "").strip()
+        engine = ENGINE_LABELS.get(norm(engine), engine[:ENGINE_MAX])
+        version = str(row.get("Version") or "").strip()[:VERSION_MAX]
+        yield f"{engine} {version}".strip()
+
+
+def unsupported_version_list(area: Mapping[str, Any], artifacts: Any) -> Tuple[List[str], bool]:
+    """Return the database versions past their end of support, and whether the list was cut short.
 
     What the assessor typed (one a line) is used as it is. With nothing
     typed, each engine and version the listener inventory marks as past its
@@ -398,17 +421,14 @@ def unsupported_versions(area: Mapping[str, Any], artifacts: Any) -> List[str]:
     if isinstance(typed, str) and typed.strip():
         return _unique(_LINE_SPLIT_RE.split(typed))
     if not upload_present(artifacts, DB_INVENTORY):
-        return []
-    ended = _answer("EndOfSupport", "yes")
-    labels = []
-    for row in upload_rows(artifacts, DB_INVENTORY):
-        if not ended(row):
-            continue
-        engine = str(row.get("Engine") or "").strip()
-        engine = ENGINE_LABELS.get(norm(engine), engine[:ENGINE_MAX])
-        version = str(row.get("Version") or "").strip()[:VERSION_MAX]
-        labels.append(f"{engine} {version}".strip())
-    return _unique(labels)
+        return [], False
+    return _unique(_inventory_version_labels(artifacts))
+
+
+def unsupported_versions(area: Mapping[str, Any], artifacts: Any) -> List[str]:
+    """The list alone, for the report."""
+
+    return unsupported_version_list(area, artifacts)[0]
 
 
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -439,7 +459,11 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
             labels = engine_labels(inventory)
             if labels:
                 values["db_types"] = labels
-    values[UNSUPPORTED_VERSIONS_KEY] = unsupported_versions(area, artifacts)
+    values[UNSUPPORTED_VERSIONS_KEY], more_versions = unsupported_version_list(area, artifacts)
+    if more_versions:
+        values["warnings"] = values["warnings"] + [
+            f"Only the first {VERSIONS_MAX} database versions past their end of support are listed."
+        ]
     return values
 
 

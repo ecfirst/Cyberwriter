@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ghostwriter.rolodex.benchmark_catalog import MAX_FILES_PER_UPLOAD, default_benchmark_title, platform_summary
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import OptionDefinition
@@ -51,7 +52,14 @@ CIS_LEVEL_LABELS: Dict[str, str] = {"1": "Level 1", "1+2": "Levels 1 and 2"}
 CIS_LEVEL_CHOICES = [[level, CIS_LEVEL_LABELS[level]] for level in CIS_LEVELS]
 
 COUNT_KEYS: Tuple[str, ...] = ("pass", "fail", "manual", "not_assessed")
-BENCHMARK_NAME_MAX = 200
+# Where a platform's counts come from: the scripts' result files, or what was typed.
+SOURCE_FILES = "files"
+SOURCE_TYPED = "typed"
+# Card flags, set for each platform as the scoring context is built.
+FLAG_UPLOADED = "results_uploaded"
+FLAG_TYPED = "results_typed"
+# Long enough for the four Azure benchmarks named together.
+BENCHMARK_NAME_MAX = 300
 # The pass and fail counts the system configuration area already holds.
 SYSTEM_PASS_KEY = "average_pass"
 SYSTEM_FAIL_KEY = "average_fail"
@@ -131,7 +139,9 @@ def platforms_in_scope(context: Mapping[str, Any]) -> List[str]:
     return [platform for platform in PLATFORMS if cloud.get(platform)]
 
 
-def _platform_entry(existing: Any, prefill: Any) -> Dict[str, Any]:
+def _platform_entry(
+    existing: Any, prefill: Any, results: Any = None, platform: Optional[str] = None
+) -> Dict[str, Any]:
     """Return one platform's block: what was typed, then the values worked out from it."""
 
     entry: Dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
@@ -144,10 +154,107 @@ def _platform_entry(existing: Any, prefill: Any) -> Dict[str, Any]:
         entry[key] = typed_count(entry.get(key))
     entry["benchmark"] = benchmark_name(entry.get("benchmark"))
     entry.setdefault("failed_cis_refs", None)
+    _apply_result_files(entry, results, platform)
     entry["cis_level_label"] = CIS_LEVEL_LABELS.get(level or "")
     entry["checked"] = checked_total(entry["pass"], entry["fail"])
     entry["failed_cis_refs_list"] = parse_cis_refs(entry.get("failed_cis_refs"))
     return entry
+
+
+def _apply_result_files(entry: Dict[str, Any], results: Any, platform: Optional[str]) -> None:
+    """Fill a platform's counts from its uploaded result files, where there are any.
+
+    A check counts by its final status: the script's, or the one an analyst
+    gave a check the script left Unknown or Manual. One still to be decided
+    is "manual" or "not assessed", and is in neither the pass nor the fail
+    count. With no file the typed counts stand; counts left from files that
+    were since removed are cleared, so they are not read as typed.
+    """
+
+    # The name this function filled in last time. While the box still holds
+    # it, nobody has typed another, and it follows the files.
+    filled = benchmark_name(entry.get("benchmark_filled"))
+    untouched = entry.get("benchmark") is None or entry.get("benchmark") == filled
+    if not isinstance(results, Mapping):
+        if entry.get("source") == SOURCE_FILES:
+            for key in COUNT_KEYS:
+                entry[key] = None
+            entry["failed_cis_refs"] = None
+            if untouched:
+                entry["benchmark"] = None
+        entry["benchmark_filled"] = None
+        entry["source"] = SOURCE_TYPED
+        entry["not_applicable"] = None
+        entry["unresolved"] = None
+        entry["runs"] = []
+        entry["result_warnings"] = []
+        return
+    entry["source"] = SOURCE_FILES
+    entry["pass"] = int(results.get("compliant") or 0)
+    entry["fail"] = int(results.get("not_compliant") or 0)
+    entry["manual"] = int(results.get("manual") or 0)
+    entry["not_assessed"] = int(results.get("unknown") or 0)
+    entry["not_applicable"] = int(results.get("na") or 0)
+    entry["unresolved"] = entry["manual"] + entry["not_assessed"]
+    refs = [str(ref) for ref in results.get("failed_refs") or []]
+    entry["failed_cis_refs"] = ", ".join(refs) if refs else None
+    entry["runs"] = [dict(run) for run in results.get("runs") or [] if isinstance(run, Mapping)]
+    if untouched:
+        entry["benchmark"] = benchmark_name(uploaded_benchmark_titles(entry["runs"], platform))
+        entry["benchmark_filled"] = entry["benchmark"]
+    entry["result_warnings"] = result_warnings(entry, results)
+
+
+def uploaded_benchmark_titles(runs: Any, platform: Optional[str]) -> Optional[str]:
+    """The name and version of each benchmark a result file was uploaded for, in the catalog's order.
+
+    One name for most platforms. Azure has four benchmarks, and the report
+    names the ones assessed.
+    """
+
+    titles: List[str] = []
+    for run in runs or []:
+        for benchmark in run.get("benchmarks") or []:
+            title = f"{benchmark.get('name')} v{benchmark.get('version')}"
+            if benchmark.get("name") and title not in titles:
+                titles.append(title)
+    if not titles:
+        return default_benchmark_title(platform) if platform else None
+    return "; ".join(titles)
+
+
+def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> List[str]:
+    """What an analyst should know about the uploaded result files before the report goes out."""
+
+    warnings: List[str] = []
+    unresolved = int(entry.get("unresolved") or 0)
+    if unresolved:
+        warnings.append(
+            f"{unresolved} check(s) are still Unknown or Manual. Give each a final status in Review checks; "
+            "until then they are in neither the pass nor the fail count."
+        )
+    for run in entry.get("runs") or []:
+        for benchmark in run.get("benchmarks") or []:
+            missing = benchmark.get("missing_areas") or []
+            if missing:
+                warnings.append(
+                    f"{run.get('run')}: no result file for {', '.join(str(label) for label in missing)} "
+                    f"({benchmark.get('name')}). Those areas are left out of the workbook."
+                )
+    external = int(results.get("external_missing") or 0)
+    if external:
+        warnings.append(
+            f'{external} check(s) say "See external results" and their .txt file is not uploaded.'
+        )
+    unread = int(results.get("unread_statuses") or 0)
+    if unread:
+        warnings.append(f"{unread} check(s) carried a status the scripts do not write and are held as Unknown.")
+    if int(results.get("level2_rows") or 0) and entry.get("cis_level") == "1":
+        warnings.append(
+            "The results hold Level 2 checks and the level assessed is Level 1. Check the level, or upload a "
+            "Level 1 run."
+        )
+    return warnings
 
 
 def derive_cloud_benchmarks(
@@ -156,7 +263,8 @@ def derive_cloud_benchmarks(
     """Rebuild ``platforms`` and ``benchmarks``; add up pass and fail over the platforms in scope.
 
     Shared by the five cloud options. The area's own ``pass`` and ``fail`` are
-    replaced only by a sum of typed counts; with none typed they stay as they are.
+    replaced only by a sum of counts; with none they stay as they are, unless
+    the sum they hold came from result files that have since been removed.
 
     A platform in scope with no count typed adds nothing to a sum, which is
     then short of that platform and not a total with 0 for it. Those platforms
@@ -174,7 +282,8 @@ def derive_cloud_benchmarks(
         if not selected and not isinstance(stored.get(platform), Mapping):
             continue
         prefill = option_flag(context, f"cloud.{platform}", "cis_level") if selected else None
-        entry = _platform_entry(stored.get(platform), prefill)
+        results = platform_summary(artifacts, platform) if selected else None
+        entry = _platform_entry(stored.get(platform), prefill, results, platform)
         platforms[platform] = entry
         if selected:
             benchmarks.append(
@@ -187,8 +296,11 @@ def derive_cloud_benchmarks(
                     "fail": entry["fail"],
                     "manual": entry["manual"],
                     "not_assessed": entry["not_assessed"],
+                    "not_applicable": entry["not_applicable"],
                     "checked": entry["checked"],
                     "failed_cis_refs": list(entry["failed_cis_refs_list"]),
+                    "source": entry["source"],
+                    "unresolved": entry["unresolved"],
                 }
             )
 
@@ -201,7 +313,16 @@ def derive_cloud_benchmarks(
         if typed:
             totals[key] = sum(typed)
             updates[key] = totals[key]
+        elif area.get("totals_from_files"):
+            # The sum the area holds came from result files that are no
+            # longer held, and nothing is typed in their place.
+            totals[key] = None
+            updates[key] = None
     any_typed = bool(covered["pass"] or covered["fail"])
+    updates["totals_from_files"] = any_typed and any(
+        entry["source"] == SOURCE_FILES and (entry["pass"] is not None or entry["fail"] is not None)
+        for entry in benchmarks
+    )
     updates["incomplete_platforms"] = [
         PLATFORM_LABELS[entry["platform"]]
         for entry in benchmarks
@@ -279,18 +400,69 @@ def _cloud_card(platform: str) -> Dict[str, Any]:
                         "path": f"{prefix}.benchmark",
                         "label": "Benchmark name and version",
                         "type": "text",
-                        "help": 'As the report names it: "CIS Microsoft 365 Foundations Benchmark v7.0.0".',
+                        "help": (
+                            f'As the report names it: "{default_benchmark_title(platform)}". Filled with that '
+                            "name when result files are uploaded and none is typed."
+                        ),
                     },
-                    {"path": f"{prefix}.pass", "label": "Settings that passed", "type": "number"},
-                    {"path": f"{prefix}.fail", "label": "Settings that failed", "type": "number"},
-                    {"path": f"{prefix}.manual", "label": "Settings needing manual review", "type": "number"},
-                    {"path": f"{prefix}.not_assessed", "label": "Settings not assessed", "type": "number"},
+                    # Typed only while no result file is uploaded: with the
+                    # files, the counts below are worked out from them.
+                    {
+                        "path": f"{prefix}.pass",
+                        "label": "Settings that passed",
+                        "type": "number",
+                        "flag": FLAG_TYPED,
+                    },
+                    {
+                        "path": f"{prefix}.fail",
+                        "label": "Settings that failed",
+                        "type": "number",
+                        "flag": FLAG_TYPED,
+                    },
+                    {
+                        "path": f"{prefix}.manual",
+                        "label": "Settings needing manual review",
+                        "type": "number",
+                        "flag": FLAG_TYPED,
+                    },
+                    {
+                        "path": f"{prefix}.not_assessed",
+                        "label": "Settings not assessed",
+                        "type": "number",
+                        "flag": FLAG_TYPED,
+                    },
                     {
                         "path": f"{prefix}.failed_cis_refs",
                         "label": "Failed CIS items",
                         "type": "textarea",
                         "help": "The CIS item numbers that failed, separated by commas or new lines.",
+                        "flag": FLAG_TYPED,
                     },
+                ],
+            },
+            {
+                "type": "benchmark_results",
+                "title": "Benchmark result files",
+                "platform": platform,
+                "path": prefix,
+                "max_files": MAX_FILES_PER_UPLOAD,
+                "help": (
+                    "Upload the files the benchmark script wrote, as it named them, all at once. Cyberwriter "
+                    "works out the counts from them and builds the benchmark workbook for the supplemental "
+                    "documents. Long-details .txt files go in with them."
+                ),
+            },
+            {"type": "warnings", "title": "Before the report goes out", "path": f"{prefix}.result_warnings"},
+            {
+                "type": "metrics",
+                "title": "From the result files",
+                "flag": FLAG_UPLOADED,
+                "items": [
+                    {"path": f"{prefix}.pass", "label": "Compliant"},
+                    {"path": f"{prefix}.fail", "label": "Not compliant"},
+                    {"path": f"{prefix}.not_applicable", "label": "Not applicable"},
+                    {"path": f"{prefix}.manual", "label": "Manual, still to be decided"},
+                    {"path": f"{prefix}.not_assessed", "label": "Unknown, still to be decided"},
                 ],
             },
             {

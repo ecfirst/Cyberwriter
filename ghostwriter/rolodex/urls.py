@@ -5,7 +5,7 @@ from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 
 # Ghostwriter Libraries
-from ghostwriter.rolodex import views, views_ca_scope, views_matrices, views_scan_processing
+from ghostwriter.rolodex import views, views_benchmarks, views_ca_scope, views_matrices, views_scan_processing
 
 app_name = "rolodex"
 
@@ -299,6 +299,36 @@ urlpatterns += [
         "projects/<int:pk>/shares/findings-export/",
         views.ProjectShareFindingsExport.as_view(),
         name="project_share_findings_export",
+    ),
+    path(
+        "projects/<int:pk>/benchmarks/<str:platform>/files/",
+        views_benchmarks.BenchmarkFilesUpload.as_view(),
+        name="project_benchmark_files",
+    ),
+    path(
+        "projects/<int:pk>/benchmarks/<str:platform>/files/remove/",
+        views_benchmarks.BenchmarkFilesRemove.as_view(),
+        name="project_benchmark_files_remove",
+    ),
+    path(
+        "projects/<int:pk>/benchmarks/<str:platform>/checks/",
+        views_benchmarks.BenchmarkChecks.as_view(),
+        name="project_benchmark_checks",
+    ),
+    path(
+        "projects/<int:pk>/benchmarks/<str:platform>/reviews/",
+        views_benchmarks.BenchmarkReviews.as_view(),
+        name="project_benchmark_reviews",
+    ),
+    path(
+        "projects/<int:pk>/benchmarks/<str:platform>/preview/",
+        views_benchmarks.BenchmarkPreview.as_view(),
+        name="project_benchmark_preview",
+    ),
+    path(
+        "projects/<int:pk>/benchmarks/<str:platform>/workbook/",
+        views_benchmarks.BenchmarkWorkbook.as_view(),
+        name="project_benchmark_workbook",
     ),
     path("projects/<int:pk>/data/files/", views.ProjectDataFileUpload.as_view(), name="project_data_file_upload"),
     path(

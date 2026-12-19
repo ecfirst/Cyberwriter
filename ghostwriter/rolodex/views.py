@@ -217,6 +217,14 @@ from ghostwriter.rolodex.scoring.apply import (
     ensure_report_card_provenance,
 )
 from ghostwriter.rolodex.scoring.context import build_scoring_context
+from ghostwriter.rolodex.scoring.endpoint_cloud import endpoint_wifi_assessed
+from ghostwriter.rolodex.password_scope import (
+    CRACKING_AREA_KEYS,
+    CRACKING_POLICY_KEYS,
+    password_cracking_in_scope,
+    scope_password_summary,
+    scope_password_workbook,
+)
 from ghostwriter.rolodex.scoring.types import UploadSpec
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
@@ -801,6 +809,11 @@ def _build_ai_review_prompt(
         )
         details = json.dumps(_attach_risk(payload), indent=2, default=str)
     elif normalized_key == "password":
+        # With hash cracking out of scope the prompt carries no cracking
+        # result: none is a finding of this assessment.
+        cracking_in_scope = password_cracking_in_scope(project)
+        workbook = scope_password_workbook(workbook, cracking_in_scope)
+        withheld_fields = () if cracking_in_scope else CRACKING_POLICY_KEYS + CRACKING_AREA_KEYS
         password_data = workbook.get("password") if isinstance(workbook, Mapping) else {}
         policies = password_data.get("policies") if isinstance(password_data, Mapping) else []
         normalized_policies: list[dict[str, Any]] = []
@@ -819,6 +832,8 @@ def _build_ai_review_prompt(
                     ("admin_cracked", "Admin Passwords Cracked"),
                     ("enabled_accounts", "Enabled Accounts"),
                 ):
+                    if field in withheld_fields:
+                        continue
                     value = policy.get(field)
                     if value not in (None, ""):
                         labeled_policy[label] = value
@@ -826,7 +841,7 @@ def _build_ai_review_prompt(
                 policy_controls = {
                     key: value
                     for key, value in policy.items()
-                    if key not in used_fields and value not in (None, "")
+                    if key not in used_fields and key not in withheld_fields and value not in (None, "")
                 }
                 if policy_controls:
                     labeled_policy["Policy Controls"] = policy_controls
@@ -838,6 +853,7 @@ def _build_ai_review_prompt(
             if isinstance(project.data_responses, Mapping)
             else {}
         )
+        password_responses = scope_password_summary(password_responses, cracking_in_scope)
         password_entries = (
             password_responses.get("entries") if isinstance(password_responses, Mapping) else []
         )
@@ -1782,9 +1798,15 @@ def _merge_endpoint_summary(section: Dict[str, Any], workbook_data: Dict[str, An
     section["entries"] = cleaned_entries
     section["domains_str"] = "/".join(domains)
     section["ood_count_str"] = "/".join(ood_counts)
-    section["wifi_count_str"] = "/".join(wifi_counts)
     section["ood_risk_string"] = "/".join(ood_risks)
-    section["wifi_risk_string"] = "/".join(wifi_risks)
+    if endpoint_wifi_assessed(workbook_data):
+        section["wifi_count_str"] = "/".join(wifi_counts)
+        section["wifi_risk_string"] = "/".join(wifi_risks)
+    else:
+        # Not collected in cloud mode: blank, not a row of zeros. The
+        # answers held on each entry are kept for a return to the other mode.
+        section["wifi_count_str"] = ""
+        section["wifi_risk_string"] = ""
 
 
 ##################

@@ -16,7 +16,7 @@ worked out from rows that could not be read.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import norm
@@ -356,26 +356,33 @@ def psk_tier_label(value: Any) -> Optional[str]:
     return PSK_TIER_LABELS[match.group(1)] if match else None
 
 
-def _network_key(value: Any) -> str:
-    return " ".join(str(value or "").split()).lower()
+def _network_name(value: Any) -> str:
+    """A network's name as both files write it. Names are case-sensitive."""
+
+    return str(value or "").strip()
 
 
-def psk_excluded_networks(artifacts: Mapping[str, Any]) -> Optional[Set[str]]:
-    """Return the networks the client excluded from disconnection, or ``None`` with no capture log.
+def psk_capture_exclusions(artifacts: Mapping[str, Any]) -> Optional[Dict[str, bool]]:
+    """Return, for each network in the capture log, whether the client excluded it from disconnection.
 
-    A network counts once any of its access points carries the note. With no
-    log uploaded nothing is known either way, which is not the same as "no
-    network was excluded".
+    ``None`` with no capture log. A network is in the map only when the log
+    has a row for it: ``True`` once any of its access points carries the
+    note, ``False`` when none does. A network the log does not mention is
+    not in the map, which is not the same as "not excluded", and a row with
+    no name answers for no network. Names are matched as written: "Clinic"
+    and "clinic" are two networks.
     """
 
     if not upload_present(artifacts, PSK_CAPTURE):
         return None
-    excluded: Set[str] = set()
+    networks: Dict[str, bool] = {}
     for row in upload_rows(artifacts, PSK_CAPTURE):
+        name = _network_name(row.get("SSID"))
+        if not name:
+            continue
         note = " ".join(str(row.get("Note") or "").lower().split())
-        if PSK_CLIENT_EXCLUDED_NOTE in note:
-            excluded.add(_network_key(row.get("SSID")))
-    return excluded
+        networks[name] = networks.get(name, False) or PSK_CLIENT_EXCLUDED_NOTE in note
+    return networks
 
 
 def _psk_values(
@@ -387,8 +394,13 @@ def _psk_values(
         return {"psk_networks": [], "psk_recovered_count": None}
     networks: List[Dict[str, Any]] = []
     unknown = 0
-    excluded = psk_excluded_networks(artifacts)
+    exclusions = psk_capture_exclusions(artifacts)
+    unmatched = 0
     for row in upload_rows(artifacts, PSK_CRACK):
+        # Blank unless the capture log has a row for this very network.
+        excluded = None if exclusions is None else exclusions.get(_network_name(row.get("SSID")))
+        if exclusions is not None and excluded is None:
+            unmatched += 1
         captured = norm(row.get("Capture"))
         method = norm(row.get("Method"))
         cracked = _PSK_RESULTS.get(norm(row.get("Result")))
@@ -409,10 +421,7 @@ def _psk_values(
                 "psk_tiers_run": _text(row.get("TiersRun"), 120) or None,
                 "psk_tiers_skipped": _text(row.get("TiersSkipped"), 120) or None,
                 "psk_disconnected": method == "disconnect",
-                # Blank until the capture log is uploaded: without it nobody has said either way.
-                "psk_disconnect_excluded": (
-                    None if excluded is None else _network_key(row.get("SSID")) in excluded
-                ),
+                "psk_disconnect_excluded": excluded,
             }
         )
     if unknown:
@@ -420,6 +429,11 @@ def _psk_values(
             f"{unknown} row(s) of the cracking results file carry a result that is not "
             f"{', '.join(PSK_RESULTS[:-1])} or {PSK_RESULTS[-1]} (a run that did not finish is one). "
             "They are not counted as resisted."
+        )
+    if unmatched:
+        warnings.append(
+            f"{unmatched} network(s) in the cracking results have no row in the capture log, so whether the "
+            "client excluded them from disconnection is not known. Names are matched exactly as written."
         )
     recovered: Optional[int] = sum(1 for network in networks if network["psk_cracked"] == PSK_RECOVERED)
     if networks and unknown == len(networks):

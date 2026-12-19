@@ -364,17 +364,21 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
             if not has_data_file(firewall_slug):
                 missing.append("Nipper XML")
 
+        # The two older benchmark workbooks are options of a tier project.
+        # A Profile, Depth and Size project has a platform each in their
+        # place, whose own result files are named below.
+        legacy_benchmarks = not getattr(project, "is_ca_model", False)
         if (
-            cloud_scope.get("iam_management") or scoping_option_selected(scoping, "cloud", "iam_management")
-        ) and not has_data_file(
-            IAM_MANAGEMENT_REQUIREMENT_SLUG
+            legacy_benchmarks
+            and (cloud_scope.get("iam_management") or scoping_option_selected(scoping, "cloud", "iam_management"))
+            and not has_data_file(IAM_MANAGEMENT_REQUIREMENT_SLUG)
         ):
             missing.append("IAM Management Benchmark XLSX")
 
         if (
-            cloud_scope.get("cloud_management") or scoping_option_selected(scoping, "cloud", "cloud_management")
-        ) and not has_data_file(
-            CLOUD_MANAGEMENT_REQUIREMENT_SLUG
+            legacy_benchmarks
+            and (cloud_scope.get("cloud_management") or scoping_option_selected(scoping, "cloud", "cloud_management"))
+            and not has_data_file(CLOUD_MANAGEMENT_REQUIREMENT_SLUG)
         ):
             missing.append("Cloud Management Benchmark XLSX")
 

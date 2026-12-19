@@ -438,6 +438,8 @@ _MGMT_DERIVED_FIELDS = (
 )
 _SCANNER_ZONE_MAX = 200
 MGMT_ROWS_FIELD = "rows"
+MGMT_ROWS_TOTAL_FIELD = "rows_total"
+MGMT_ROWS_OMITTED_FIELD = "rows_omitted"
 MGMT_ROWS_MAX = 200
 # Each role in a report's words.
 MGMT_ROLE_LABELS: Dict[str, str] = {
@@ -683,28 +685,42 @@ def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def _mgmt_report_rows(confident: List[Dict[str, Any]], exposed: Optional[Set[str]]) -> List[Dict[str, Any]]:
+def _mgmt_exposure(address: str, exposed: Optional[Set[str]], complete: bool) -> Optional[str]:
+    """Return Yes, No or nothing for one system against the exposure file.
+
+    The two files are joined on the address alone. "No" is said only where a
+    match could have been found: the system has an address and every row of
+    the exposure file has one. Anything else is not known, not "not exposed".
+    """
+
+    if exposed is None or not address:
+        return None
+    if address in exposed:
+        return YES
+    return NO if complete else None
+
+
+def _mgmt_report_rows(
+    confident: List[Dict[str, Any]], exposed: Optional[Set[str]], complete: bool = True
+) -> List[Dict[str, Any]]:
     """Return one row per management system for the report: system, roles, exposed, KEV count.
 
     Only rows the scores are worked out from: a low-confidence match and a
     row with a value outside the documented set are left out, as they are
-    from every count. ``exposed`` is blank with no exposure file, and
-    ``kev_count`` is blank where the known exploited check did not run.
+    from every count. ``exposed`` is blank with no exposure file and where
+    the system cannot be matched to it, and ``kev_count`` is blank where the
+    known exploited check did not run. At most ``MGMT_ROWS_MAX`` rows.
     """
 
     order = list(rules.MGMT_ROLES)
     listed: List[Dict[str, Any]] = []
     for values in confident[:MGMT_ROWS_MAX]:
         roles = sorted(values["roles"], key=order.index)
-        if exposed is None:
-            exposure = None
-        else:
-            exposure = YES if values["address"] and values["address"] in exposed else NO
         listed.append(
             {
                 "system": values["system"],
                 "roles": ", ".join(MGMT_ROLE_LABELS.get(role, role) for role in roles),
-                "exposed": exposure,
+                "exposed": _mgmt_exposure(values["address"], exposed, complete),
                 "kev_count": values["kev"],
             }
         )
@@ -726,6 +742,8 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
     out.update({field: None for field in _MGMT_DERIVED_FIELDS})
     # The report's table of management systems. Empty until the block is signed off.
     out[MGMT_ROWS_FIELD] = []
+    out[MGMT_ROWS_TOTAL_FIELD] = 0
+    out[MGMT_ROWS_OMITTED_FIELD] = 0
     inventory_present = upload_present(artifacts, INVENTORY)
     exposure_present = upload_present(artifacts, EXPOSURE)
     vulns_present = upload_present(artifacts, VULNS)
@@ -833,10 +851,33 @@ def _derive_mgmt_plane(block: Mapping[str, Any], artifacts: Any, area: Mapping[s
     out["inventory_unrecognised_rows"] = inventory_unrecognised
     out["unrecognised_rows"] = unrecognised
     if stands:
-        exposed = (
-            {_text(row.get("IP")).lower() for row in upload_rows(artifacts, EXPOSURE)} if exposure_present else None
-        )
-        out[MGMT_ROWS_FIELD] = _mgmt_report_rows(confident, exposed)
+        exposed: Optional[Set[str]] = None
+        complete = True
+        if exposure_present:
+            addresses = [_text(row.get("IP")).lower() for row in upload_rows(artifacts, EXPOSURE)]
+            exposed = {address for address in addresses if address}
+            complete = all(addresses)
+        out[MGMT_ROWS_FIELD] = _mgmt_report_rows(confident, exposed, complete)
+        out[MGMT_ROWS_TOTAL_FIELD] = len(confident)
+        out[MGMT_ROWS_OMITTED_FIELD] = max(0, len(confident) - MGMT_ROWS_MAX)
+        if exposure_present:
+            unmatched = sum(1 for values in confident if not values["address"])
+            if unmatched:
+                warnings.append(
+                    f"{_plural(unmatched, 'management system')} in the inventory "
+                    f"{'has' if unmatched == 1 else 'have'} no IP address, so the exposure file cannot say whether "
+                    f"{'it is' if unmatched == 1 else 'they are'} exposed. The report leaves that blank."
+                )
+            if not complete:
+                warnings.append(
+                    "The exposure file has rows with no IP address. A system it does not name is left blank "
+                    'in the report, not shown as "No".'
+                )
+        if out[MGMT_ROWS_OMITTED_FIELD]:
+            warnings.append(
+                f"The report lists the first {MGMT_ROWS_MAX} management systems of {len(confident)}. "
+                "The counts and scores cover all of them."
+            )
 
     warnings.append(rules.ASSISTED_REVIEW_NOTE)
     if notice:

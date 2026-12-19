@@ -55,6 +55,47 @@ ENDPOINT_CLOUD = UploadSpec(
 )
 
 
+WIFI_SUMMARY_KEYS = ("wifi_count_str", "wifi_risk_string", "wifi_risk_string_rt")
+WIFI_ENTRY_KEYS = ("open_wifi", "open_wifi_risk", "wifi_risk")
+
+
+def endpoint_wifi_assessed(workbook_data: Any) -> bool:
+    """Return whether open wireless network history was collected for this project.
+
+    It is read from domain-joined computers only. In cloud mode nothing was
+    collected, so a count or a risk for it, old ones included, is not a result.
+    """
+
+    area = workbook_data.get("endpoint") if isinstance(workbook_data, Mapping) else None
+    mode = area.get("endpoint_mode") if isinstance(area, Mapping) else None
+    return str(mode or "").strip().lower() != MODE_CLOUD
+
+
+def scope_endpoint_summary(summary: Any, workbook_data: Any) -> Any:
+    """Return the endpoint answers as the report may show them, on a copy.
+
+    Where open wireless history was not collected, its count and risk are
+    blank and each domain's entry loses its rating: blank, never "0" or
+    "Low". What is stored is left as it is, so the values return with the mode.
+    """
+
+    if not isinstance(summary, Mapping) or endpoint_wifi_assessed(workbook_data):
+        return summary
+    scoped = dict(summary)
+    for key in WIFI_SUMMARY_KEYS:
+        if key in scoped:
+            scoped[key] = ""
+    entries = scoped.get("entries")
+    if isinstance(entries, list):
+        scoped["entries"] = [
+            {key: value for key, value in entry.items() if key not in WIFI_ENTRY_KEYS}
+            if isinstance(entry, Mapping)
+            else entry
+            for entry in entries
+        ]
+    return scoped
+
+
 def endpoint_mode(area: Any, context: Mapping[str, Any]) -> Optional[str]:
     """Return the mode typed on the card, or the scope's mode while nothing is typed."""
 

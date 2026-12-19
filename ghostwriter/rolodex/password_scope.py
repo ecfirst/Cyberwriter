@@ -1,0 +1,203 @@
+"""Hash cracking results, and whether the project's scope includes them.
+
+On a Profile, Depth and Size project hash extraction and cracking is its own
+scope item (``iam-hash``). With it out of scope nothing was extracted or
+tested, so a count or a finding kept from an earlier scope is not a result of
+this assessment: the scores, the report values, the corrective actions and
+the AI review inputs all leave it out. Blank, never zero: "none cracked" would
+be a claim nobody tested.
+
+Nothing stored is changed here. Every function returns a copy, so the values
+are used again as soon as the item is back in scope.
+"""
+
+from __future__ import annotations
+
+# Standard Libraries
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+OPTION_ID = "iam.password"
+FLAG = "hashes_cracked"
+
+# Per-policy answers that only hash extraction and cracking can give.
+CRACKING_POLICY_KEYS: Tuple[str, ...] = (
+    "passwords_cracked",
+    "strong_passwords",
+    "admin_cracked",
+    "admin_cracked_confirm",
+    "lanman_stored",
+    "enabled_accounts",
+    "password_pattern",
+)
+# Values of the password area worked out from them.
+CRACKING_AREA_KEYS: Tuple[str, ...] = ("admin_cracked_count", "lanman_count", "hashes_tested")
+# Report strings and totals of ``data_responses["password"]``.
+CRACKING_SUMMARY_TEXT_KEYS: Tuple[str, ...] = (
+    "cracked_count_str",
+    "cracked_finding_string",
+    "cracked_risk_string",
+    "cracked_risk_string_rt",
+    "enabled_count_string",
+    "admin_cracked_string",
+    "admin_cracked_doms",
+    "lanman_list_string",
+)
+CRACKING_SUMMARY_NUMBER_KEYS: Tuple[str, ...] = ("total_cracked",)
+# Each domain's values, as the corrective action plan reads them.
+CRACKING_DOMAIN_KEYS: Tuple[str, ...] = ("passwords_cracked", "enabled_accounts", "admin_cracked", "lanman")
+# The analyst's risk for the passwords cracked in a domain.
+CRACKING_ENTRY_KEYS: Tuple[str, ...] = ("risk",)
+CRACKING_CAP_ISSUES: Tuple[str, ...] = ("Weak passwords in use", "LANMAN password hashing enabled")
+
+_EMPTY_POLICY_VALUES: Dict[str, Any] = {
+    "admin_cracked": {"confirm": None, "count": None},
+    "password_pattern": {"confirm": None, "passwords": []},
+}
+
+
+def password_cracking_in_scope(project: Any) -> bool:
+    """Return whether hash cracking is part of this project's assessment.
+
+    Always on a tier project. On a Profile, Depth and Size project it is read
+    from the scope as resolved and stored on the project, never from a value
+    the page posts or a marker kept in the workbook.
+    """
+
+    if not getattr(project, "is_ca_model", False):
+        return True
+    resolver = getattr(project, "_ca_resolved", None)
+    resolved = resolver() if callable(resolver) else {}
+    flags = resolved.get("option_flags") if isinstance(resolved, Mapping) else None
+    option = flags.get(OPTION_ID) if isinstance(flags, Mapping) else None
+    return bool(option.get(FLAG)) if isinstance(option, Mapping) else False
+
+
+def context_cracking_in_scope(context: Any) -> bool:
+    """The same answer from a scoring context."""
+
+    if not isinstance(context, Mapping) or not context.get("is_ca_model"):
+        return True
+    flags = context.get("option_flags")
+    option = flags.get(OPTION_ID) if isinstance(flags, Mapping) else None
+    return bool(option.get(FLAG)) if isinstance(option, Mapping) else False
+
+
+def scope_password_workbook(workbook_data: Any, in_scope: bool) -> Any:
+    """Return the workbook with each policy's cracking answers blank when out of scope."""
+
+    if in_scope or not isinstance(workbook_data, Mapping):
+        return workbook_data
+    area = workbook_data.get("password")
+    if not isinstance(area, Mapping):
+        return workbook_data
+    scoped_area = dict(area)
+    for key in CRACKING_AREA_KEYS:
+        if key in scoped_area:
+            scoped_area[key] = None
+    policies = scoped_area.get("policies")
+    if isinstance(policies, list):
+        scoped_policies = []
+        for policy in policies:
+            if not isinstance(policy, Mapping):
+                scoped_policies.append(policy)
+                continue
+            scoped = dict(policy)
+            for key in CRACKING_POLICY_KEYS:
+                if key in scoped:
+                    empty = _EMPTY_POLICY_VALUES.get(key)
+                    scoped[key] = dict(empty) if isinstance(empty, dict) else None
+            scoped_policies.append(scoped)
+        scoped_area["policies"] = scoped_policies
+    scoped_workbook = dict(workbook_data)
+    scoped_workbook["password"] = scoped_area
+    return scoped_workbook
+
+
+def blank_cracking_summary(section: Dict[str, Any]) -> None:
+    """Blank the cracking strings and totals of a section being rebuilt, in place."""
+
+    for key in CRACKING_SUMMARY_TEXT_KEYS:
+        if key in section:
+            section[key] = ""
+    for key in CRACKING_SUMMARY_NUMBER_KEYS:
+        if key in section:
+            section[key] = None
+
+
+def scope_password_summary(summary: Any, in_scope: bool) -> Any:
+    """Return the password answers with the cracking strings and totals blank when out of scope."""
+
+    if in_scope or not isinstance(summary, Mapping):
+        return summary
+    scoped = dict(summary)
+    for key in CRACKING_SUMMARY_TEXT_KEYS:
+        if key in scoped:
+            scoped[key] = ""
+    for key in CRACKING_SUMMARY_NUMBER_KEYS:
+        if key in scoped:
+            scoped[key] = None
+    entries = scoped.get("entries")
+    if isinstance(entries, list):
+        scoped["entries"] = [
+            {key: value for key, value in entry.items() if key not in CRACKING_ENTRY_KEYS}
+            if isinstance(entry, Mapping)
+            else entry
+            for entry in entries
+        ]
+    return scoped
+
+
+def scope_password_domain_values(domain_values: Any, in_scope: bool) -> Any:
+    """Return each domain's values with the cracking ones blank when out of scope."""
+
+    if in_scope or not isinstance(domain_values, Mapping):
+        return domain_values
+    scoped: Dict[str, Any] = {}
+    for domain, values in domain_values.items():
+        if isinstance(values, Mapping):
+            scoped[domain] = {key: (None if key in CRACKING_DOMAIN_KEYS else value) for key, value in values.items()}
+        else:
+            scoped[domain] = values
+    return scoped
+
+
+def scope_password_cap(cap: Any, in_scope: bool) -> Any:
+    """Return the corrective action plan without the cracking findings when out of scope."""
+
+    if in_scope or not isinstance(cap, Mapping):
+        return cap
+    section = cap.get("password")
+    if not isinstance(section, Mapping):
+        return cap
+    scoped_section = dict(section)
+    for key, value in section.items():
+        scoped_section[key] = _without_cracking_issues(value)
+    scoped_cap = dict(cap)
+    scoped_cap["password"] = scoped_section
+    return scoped_cap
+
+
+def _without_cracking_issues(value: Any, depth: int = 0) -> Any:
+    """Drop the cracking findings from a map of findings, or of domains to findings."""
+
+    if not isinstance(value, Mapping) or depth > 2:
+        return value
+    kept: Dict[str, Any] = {}
+    for key, item in value.items():
+        if key in CRACKING_CAP_ISSUES:
+            continue
+        cleaned = _without_cracking_issues(item, depth + 1)
+        if isinstance(item, Mapping) and item and not cleaned and depth == 0:
+            # A domain left with no finding is not listed.
+            continue
+        kept[key] = cleaned
+    return kept
+
+
+def scoped_response(
+    response: Tuple[Any, Any, Any], in_scope: bool
+) -> Tuple[Any, Any, Optional[Any]]:
+    """Apply the scope to what ``build_workbook_password_response`` returns."""
+
+    summary, domain_values, domains = response
+    return scope_password_summary(summary, in_scope), scope_password_domain_values(domain_values, in_scope), domains

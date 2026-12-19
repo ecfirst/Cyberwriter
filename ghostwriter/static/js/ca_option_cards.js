@@ -573,7 +573,181 @@
     return wrapper;
   }
 
+  /* ---- cloud benchmark result files ---- */
+
+  function benchmarkFileLine(file) {
+    var parts = [file.file_name || ''];
+    if (file.rows !== undefined && file.rows !== null) { parts.push(file.rows + ' check(s)'); }
+    var who = [file.uploaded_by, file.uploaded_at ? String(file.uploaded_at).slice(0, 10) : ''].filter(Boolean);
+    if (who.length) { parts.push(who.join(', ')); }
+    return parts.filter(Boolean).join(' \u2014 ');
+  }
+
+  function benchmarkCounts(counts) {
+    counts = isObject(counts) ? counts : {};
+    var open = (counts.unknown || 0) + (counts.manual || 0);
+    return (counts.compliant || 0) + ' compliant, ' + (counts.not_compliant || 0) + ' not compliant, ' +
+      (counts.na || 0) + ' N/A' + (open ? ', ' + open + ' to decide' : '');
+  }
+
+  // What an upload answered, as lines to show: one for the files kept, then
+  // one for each file refused or set aside, with the reason.
+  function benchmarkUploadLines(result) {
+    var lines = [];
+    if (!isObject(result)) { return lines; }
+    if (result.error) { lines.push({style: 'danger', text: result.error}); }
+    var accepted = Array.isArray(result.accepted) ? result.accepted : [];
+    if (accepted.length) {
+      lines.push({style: 'success', text: accepted.length + ' file(s) kept.'});
+      accepted.forEach(function (entry) {
+        (entry.notes || []).forEach(function (note) {
+          lines.push({style: 'warning', text: entry.file + ': ' + note});
+        });
+      });
+    }
+    (Array.isArray(result.refused) ? result.refused : []).forEach(function (entry) {
+      lines.push({style: 'danger', text: 'Not kept: ' + entry.file + '. ' + entry.reason});
+    });
+    (Array.isArray(result.skipped) ? result.skipped : []).forEach(function (entry) {
+      lines.push({style: 'muted', text: 'Set aside: ' + entry.file + '. ' + entry.reason});
+    });
+    return lines;
+  }
+
+  function renderBenchmarkResults(section, card, ctx) {
+    var api = ctx.benchmarks;
+    if (!isObject(api)) { return null; }
+    var wrapper = sectionShell(section);
+    var platform = section.platform;
+    var entry = getPath(ctx.area, section.path);
+    entry = isObject(entry) ? entry : {};
+    var runs = Array.isArray(entry.runs) ? entry.runs : [];
+
+    var picker = el('div', 'd-flex flex-wrap align-items-center mb-2');
+    var input = el('input', 'form-control-file form-control-sm mr-2 mb-1');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = '.tsv,.csv,.txt,.log';
+    input.style.maxWidth = '22rem';
+    input.setAttribute('aria-label', 'Benchmark result files');
+    var send = el('button', 'btn btn-sm btn-primary mb-1',
+      runs.length ? 'Upload more or replace' : 'Upload result files');
+    send.type = 'button';
+    send.addEventListener('click', function () {
+      if (!input.files || !input.files.length) { return; }
+      if (section.max_files && input.files.length > section.max_files) {
+        root.alert('Upload at most ' + section.max_files + ' files at a time.');
+        return;
+      }
+      send.disabled = true;
+      Promise.resolve(api.upload(platform, Array.prototype.slice.call(input.files)))
+        .then(function () { send.disabled = false; });
+    });
+    picker.appendChild(input);
+    picker.appendChild(send);
+    wrapper.appendChild(picker);
+
+    var last = typeof api.lastResult === 'function' ? api.lastResult(platform) : null;
+    benchmarkUploadLines(last).forEach(function (line) {
+      wrapper.appendChild(el('div', 'small text-' + line.style + ' text-break', line.text));
+    });
+
+    if (!runs.length) {
+      wrapper.appendChild(el('p', 'small text-muted mb-0', 'No result file is uploaded. The counts are typed above.'));
+      return wrapper;
+    }
+
+    runs.forEach(function (run) {
+      var block = el('div', 'border rounded p-2 mb-2');
+      var head = el('div', 'd-flex flex-wrap justify-content-between align-items-center');
+      var title = el('div', 'font-weight-bold text-break pr-2', run.run);
+      var actions = el('div', 'mb-1');
+      var download = el('button', 'btn btn-sm btn-outline-secondary mr-1', 'Download workbook');
+      download.type = 'button';
+      download.addEventListener('click', function () { api.workbook(platform, run.run); });
+      var removeRun = el('button', 'btn btn-sm btn-outline-danger', 'Remove all');
+      removeRun.type = 'button';
+      removeRun.addEventListener('click', function () {
+        var question = 'Remove every result file of ' + run.run + ', and the decisions made on its checks?';
+        if (!root.confirm(question)) { return; }
+        api.remove(platform, {run: run.run});
+      });
+      // A long-details file is named after its check, not its tenant or
+      // account: sent from here, it is known whose it is.
+      var extraInput = el('input', 'd-none');
+      extraInput.type = 'file';
+      extraInput.multiple = true;
+      extraInput.accept = '.txt';
+      extraInput.setAttribute('aria-label', 'Long-details files of ' + run.run);
+      extraInput.addEventListener('change', function () {
+        if (!extraInput.files || !extraInput.files.length) { return; }
+        if (section.max_files && extraInput.files.length > section.max_files) {
+          root.alert('Upload at most ' + section.max_files + ' files at a time.');
+          return;
+        }
+        api.upload(platform, Array.prototype.slice.call(extraInput.files), run.run);
+      });
+      var extra = el('button', 'btn btn-sm btn-outline-secondary mr-1', 'Add long-details files');
+      extra.type = 'button';
+      extra.addEventListener('click', function () { extraInput.click(); });
+      actions.appendChild(download);
+      actions.appendChild(extra);
+      actions.appendChild(extraInput);
+      actions.appendChild(removeRun);
+      head.appendChild(title);
+      head.appendChild(actions);
+      block.appendChild(head);
+      block.appendChild(el('div', 'small text-muted mb-1', benchmarkCounts(run)));
+      (run.benchmarks || []).forEach(function (benchmark) {
+        if ((run.benchmarks || []).length > 1) {
+          block.appendChild(el('div', 'small font-weight-bold mt-1', benchmark.name + ' v' + benchmark.version));
+        }
+        var table = el('table', 'table table-sm mb-1');
+        var body = el('tbody');
+        (benchmark.areas || []).forEach(function (area) {
+          var row = el('tr');
+          row.appendChild(el('td', 'small text-nowrap', area.label));
+          var fileCell = el('td', 'small text-break', benchmarkFileLine(area));
+          fileCell.appendChild(el('div', 'text-muted', benchmarkCounts(area)));
+          row.appendChild(fileCell);
+          var cell = el('td', 'text-right');
+          var remove = el('button', 'btn btn-sm btn-link text-danger p-0', 'Remove');
+          remove.type = 'button';
+          remove.addEventListener('click', function () {
+            if (!root.confirm('Remove this result file and the decisions made on its checks?')) { return; }
+            api.remove(platform, {file: area.file_id});
+          });
+          cell.appendChild(remove);
+          row.appendChild(cell);
+          body.appendChild(row);
+        });
+        table.appendChild(body);
+        block.appendChild(table);
+        if ((benchmark.missing_areas || []).length) {
+          block.appendChild(el('div', 'small text-muted',
+            'No file yet for: ' + benchmark.missing_areas.join(', ') + '.'));
+        }
+      });
+      wrapper.appendChild(block);
+    });
+
+    var unresolved = entry.unresolved || 0;
+    var buttons = el('div', 'd-flex flex-wrap');
+    var review = el('button', 'btn btn-sm mr-2 mb-1 ' + (unresolved ? 'btn-warning' : 'btn-outline-secondary'),
+      unresolved ? 'Review checks (' + unresolved + ' to decide)' : 'Review checks');
+    review.type = 'button';
+    review.addEventListener('click', function () { api.review(platform); });
+    var preview = el('button', 'btn btn-sm btn-outline-secondary mr-2 mb-1', 'Preview report');
+    preview.type = 'button';
+    preview.addEventListener('click', function () { api.preview(platform); });
+    buttons.appendChild(review);
+    buttons.appendChild(preview);
+    wrapper.appendChild(buttons);
+    return wrapper;
+  }
+
   var RENDERERS = {
+    benchmark_results: renderBenchmarkResults,
     uploads: renderUploads,
     metrics: renderMetrics,
     fields: renderFields,
@@ -651,7 +825,15 @@
     return result;
   }
 
-  var api = {render: render, serialize: serialize, merge: merge, getPath: getPath};
+  var api = {
+    render: render,
+    serialize: serialize,
+    merge: merge,
+    getPath: getPath,
+    benchmarkUploadLines: benchmarkUploadLines,
+    benchmarkCounts: benchmarkCounts,
+    benchmarkFileLine: benchmarkFileLine
+  };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; }
   root.caOptionCards = api;
 })(typeof window !== 'undefined' ? window : globalThis);

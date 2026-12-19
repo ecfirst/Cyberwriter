@@ -1,0 +1,608 @@
+/*
+ * The two dialogs of a cloud benchmark's result files
+ * (ghostwriter/rolodex/views_benchmarks.py):
+ *
+ *  - Review checks: the checks a script left Unknown or Manual, each given a
+ *    final status and a note saying what it rests on. A check the script
+ *    decided is shown and cannot be changed.
+ *  - Preview report: the summary and every tab of the workbook, as the
+ *    supplemental documents will hold them.
+ *
+ * The server decides what may be saved; nothing here does. Everything is
+ * written with textContent: a check's details come from a tenant and are
+ * never treated as markup.
+ */
+(function (root) {
+  'use strict';
+
+  var NOTE_MAX = 2000;
+  var STATUS_BADGES = {
+    'Compliant': 'badge-success',
+    'Not-Compliant': 'badge-danger',
+    'N/A': 'badge-secondary',
+    'Unknown': 'badge-warning',
+    'Manual': 'badge-warning'
+  };
+
+  function statusBadge(status) {
+    return STATUS_BADGES[status] || 'badge-light';
+  }
+
+  /*
+   * What one row of the review list asks to save, or why it cannot be.
+   * Returns {entry} to send, {skip: true} when nothing was changed, or
+   * {error} with the words to show beside the row.
+   */
+  function reviewEntry(check, chosen, note, finalStatuses) {
+    var status = String(chosen || '');
+    var text = String(note || '').trim();
+    var unchanged = status === String(check.review_status || '') && text === String(check.review_note || '');
+    if (unchanged) { return {skip: true}; }
+    if (!status) {
+      if (check.review_status) { return {entry: {check: check.id, reset: true}}; }
+      return text ? {error: 'Choose a final status for this check.'} : {skip: true};
+    }
+    if ((finalStatuses || []).indexOf(status) < 0) { return {error: 'Choose a final status for this check.'}; }
+    if (!text) { return {error: 'Give the evidence or the reason for this status.'}; }
+    if (text.length > NOTE_MAX) { return {error: 'Keep the note to ' + NOTE_MAX + ' characters.'}; }
+    return {entry: {check: check.id, status: status, note: text}};
+  }
+
+  /* Every changed row as one request body, or the rows that cannot be sent. */
+  function reviewPayload(rows, finalStatuses) {
+    var reviews = [];
+    var errors = [];
+    (rows || []).forEach(function (row) {
+      var result = reviewEntry(row.check, row.status, row.note, finalStatuses);
+      if (result.error) { errors.push({check: row.check.id, error: result.error}); }
+      if (result.entry) { reviews.push(result.entry); }
+    });
+    return {reviews: reviews, errors: errors};
+  }
+
+  function queryString(params) {
+    var parts = [];
+    Object.keys(params || {}).forEach(function (key) {
+      var value = params[key];
+      if (value === undefined || value === null || value === '') { return; }
+      parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));
+    });
+    return parts.length ? '?' + parts.join('&') : '';
+  }
+
+  var logic = {
+    reviewEntry: reviewEntry,
+    reviewPayload: reviewPayload,
+    queryString: queryString,
+    statusBadge: statusBadge,
+    NOTE_MAX: NOTE_MAX
+  };
+  if (typeof module !== 'undefined' && module.exports) { module.exports = logic; }
+  if (typeof document === 'undefined') { return; }
+
+  /* ---- drawing ---- */
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function button(className, text, onClick) {
+    var node = el('button', className, text);
+    node.type = 'button';
+    if (onClick) { node.addEventListener('click', onClick); }
+    return node;
+  }
+
+  function preBlock(text, cut) {
+    var box = el('pre', 'small border rounded bg-light p-2 mb-1 text-left');
+    box.style.whiteSpace = 'pre-wrap';
+    box.style.wordBreak = 'break-word';
+    box.style.maxHeight = '14rem';
+    box.style.overflowY = 'auto';
+    box.textContent = String(text || '') +
+      (cut ? '\n[Longer than is shown here. The workbook, or a file beside it, holds all of it.]' : '');
+    return box;
+  }
+
+  /* One dialog node per id, built once and reused. */
+  function dialog(id, title) {
+    var modal = document.getElementById(id);
+    if (!modal) {
+      modal = el('div', 'modal fade');
+      modal.id = id;
+      modal.tabIndex = -1;
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-labelledby', id + '-label');
+      var shell = el('div', 'modal-dialog modal-xl modal-dialog-scrollable');
+      shell.setAttribute('role', 'document');
+      var content = el('div', 'modal-content');
+      var header = el('div', 'modal-header');
+      var heading = el('h5', 'modal-title');
+      heading.id = id + '-label';
+      var close = el('button', 'close');
+      close.type = 'button';
+      close.setAttribute('data-dismiss', 'modal');
+      close.setAttribute('aria-label', 'Close');
+      close.appendChild(el('span', null, '\u00d7'));
+      header.appendChild(heading);
+      header.appendChild(close);
+      var body = el('div', 'modal-body text-left');
+      var footer = el('div', 'modal-footer');
+      content.appendChild(header);
+      content.appendChild(body);
+      content.appendChild(footer);
+      shell.appendChild(content);
+      modal.appendChild(shell);
+      document.body.appendChild(modal);
+    }
+    modal.querySelector('.modal-title').textContent = title;
+    var parts = {
+      modal: modal,
+      body: modal.querySelector('.modal-body'),
+      footer: modal.querySelector('.modal-footer')
+    };
+    clear(parts.body);
+    clear(parts.footer);
+    return parts;
+  }
+
+  function show(modal, onClosed) {
+    var $ = root.jQuery;
+    $(modal).off('hidden.bs.modal.caBenchmark').one('hidden.bs.modal.caBenchmark', function () {
+      if (typeof onClosed === 'function') { onClosed(); }
+    });
+    $(modal).modal('show');
+  }
+
+  function readJson(response, fallback) {
+    return response.text().then(function (text) {
+      var data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
+      if (!response.ok || data === null) {
+        var failure = new Error((data && data.error) || fallback);
+        failure.data = data;
+        throw failure;
+      }
+      return data;
+    });
+  }
+
+  function getJson(url, params, fallback) {
+    return fetch(url + queryString(params), {headers: {'Accept': 'application/json'}, credentials: 'same-origin'})
+      .then(function (response) { return readJson(response, fallback); });
+  }
+
+  /* ---- review ---- */
+
+  /*
+   * options: {label, urls: {checks, reviews}, csrf(): string, onClose(data)}.
+   * onClose gets the last saved answer of the server, or null when nothing
+   * was saved, so the page can draw the card again.
+   */
+  function openReview(options) {
+    var parts = dialog('ca-benchmark-review-modal', options.label + ': review checks');
+    var state = {list: 'unresolved', page: 1, run: '', saved: null, rows: [], data: null};
+
+    var toolbar = el('div', 'd-flex flex-wrap align-items-center mb-2');
+    var tabs = el('div', 'btn-group btn-group-sm mr-3 mb-1');
+    var runSelect = el('select', 'form-control form-control-sm mb-1');
+    runSelect.style.maxWidth = '24rem';
+    runSelect.setAttribute('aria-label', 'Tenant or account');
+    var message = el('div', 'small mb-2');
+    var list = el('div');
+    var pager = el('div', 'd-flex align-items-center justify-content-between mt-2');
+    toolbar.appendChild(tabs);
+    toolbar.appendChild(runSelect);
+    parts.body.appendChild(el('p', 'small text-muted',
+      'Give each check the script left Unknown or Manual a final status and a note saying what it rests on. ' +
+      'The note is added to the check\u2019s Details in the client workbook. ' +
+      'A check the script decided cannot be changed.'));
+    parts.body.appendChild(toolbar);
+    parts.body.appendChild(message);
+    parts.body.appendChild(list);
+    parts.body.appendChild(pager);
+
+    var save = button('btn btn-primary', 'Save decisions', function () { submit(); });
+    parts.footer.appendChild(button('btn btn-secondary', 'Close', function () {
+      root.jQuery(parts.modal).modal('hide');
+    }));
+    parts.footer.appendChild(save);
+
+    function say(text, style) {
+      message.className = 'small mb-2 text-' + (style || 'muted');
+      message.textContent = text || '';
+    }
+
+    function drawTabs(counts) {
+      clear(tabs);
+      [['unresolved', 'To decide'], ['resolved', 'Decided here'], ['all', 'All checks']].forEach(function (pair) {
+        var count = counts ? counts[pair[0]] : null;
+        var tab = button('btn ' + (state.list === pair[0] ? 'btn-primary' : 'btn-outline-primary'),
+          pair[1] + (count === null || count === undefined ? '' : ' (' + count + ')'), function () {
+            move(function () {
+              state.list = pair[0];
+              state.page = 1;
+            });
+          });
+        tabs.appendChild(tab);
+      });
+    }
+
+    function drawRuns(runs) {
+      var chosen = state.run;
+      clear(runSelect);
+      var every = el('option', null, 'Every tenant or account');
+      every.value = '';
+      runSelect.appendChild(every);
+      (runs || []).forEach(function (run) {
+        var option = el('option', null, run);
+        option.value = run;
+        runSelect.appendChild(option);
+      });
+      runSelect.value = chosen;
+      runSelect.style.display = (runs || []).length > 1 ? '' : 'none';
+    }
+
+    runSelect.addEventListener('change', function () {
+      var chosen = runSelect.value;
+      if (!move(function () {
+        state.run = chosen;
+        state.page = 1;
+      })) {
+        runSelect.value = state.run;
+      }
+    });
+
+    function drawCheck(check, data) {
+      var card = el('div', 'border rounded p-2 mb-2');
+      card.setAttribute('data-check', check.id);
+      var head = el('div', 'd-flex flex-wrap justify-content-between align-items-start');
+      var title = el('div', 'font-weight-bold text-break pr-2', check.item);
+      title.style.flex = '1 1 20rem';
+      var badges = el('div', 'mb-1');
+      badges.appendChild(
+        el('span', 'badge mr-1 ' + statusBadge(check.script_status), 'Script: ' + check.script_status));
+      if (check.review_status) {
+        badges.appendChild(el('span', 'badge ' + statusBadge(check.final_status), 'Final: ' + check.final_status));
+      }
+      head.appendChild(title);
+      head.appendChild(badges);
+      card.appendChild(head);
+      card.appendChild(el('div', 'small text-muted mb-1',
+        [check.run, check.benchmark, check.area].filter(Boolean).join(' \u2014 ')));
+      card.appendChild(preBlock(check.details, check.details_cut));
+      if (check.external_file_name) {
+        card.appendChild(el('div', 'small text-muted', 'From ' + check.external_file_name + ':'));
+        card.appendChild(preBlock(check.external_details, check.external_cut));
+      }
+      if (check.cis_controls) {
+        var controls = el('div', 'small text-muted mb-1', check.cis_controls);
+        controls.style.whiteSpace = 'pre-wrap';
+        card.appendChild(controls);
+      }
+      if (!check.reviewable) { return card; }
+
+      var form = el('div', 'form-row align-items-start mt-2');
+      var statusCol = el('div', 'col-12 col-md-3 mb-1');
+      var select = el('select', 'form-control form-control-sm');
+      select.setAttribute('aria-label', 'Final status');
+      var blank = el('option', null, check.review_status ? 'Back to ' + check.script_status : 'Not decided');
+      blank.value = '';
+      select.appendChild(blank);
+      (data.final_statuses || []).forEach(function (status) {
+        var option = el('option', null, status);
+        option.value = status;
+        select.appendChild(option);
+      });
+      select.value = check.review_status || '';
+      statusCol.appendChild(select);
+      var noteCol = el('div', 'col-12 col-md-9 mb-1');
+      var note = el('textarea', 'form-control form-control-sm');
+      note.rows = 2;
+      note.maxLength = NOTE_MAX;
+      note.placeholder = 'Evidence or reason (required)';
+      note.setAttribute('aria-label', 'Evidence or reason');
+      note.value = check.review_note || '';
+      noteCol.appendChild(note);
+      var problem = el('div', 'small text-danger');
+      noteCol.appendChild(problem);
+      if (check.reviewed_by) {
+        noteCol.appendChild(el('div', 'small text-muted',
+          'Decided by ' + check.reviewed_by +
+          (check.reviewed_at ? ' on ' + String(check.reviewed_at).slice(0, 10) : '')));
+      }
+      if (!data.can_edit) {
+        select.disabled = true;
+        note.disabled = true;
+      }
+      form.appendChild(statusCol);
+      form.appendChild(noteCol);
+      card.appendChild(form);
+      state.rows.push({check: check, select: select, note: note, problem: problem});
+      return card;
+    }
+
+    function drawPager(data) {
+      clear(pager);
+      pager.appendChild(el('span', 'small text-muted',
+        data.total ? 'Page ' + data.page + ' of ' + data.pages + ' (' + data.total + ' checks)' : ''));
+      var buttons = el('div');
+      var previous = button('btn btn-sm btn-outline-secondary mr-1', 'Previous', function () {
+        move(function () { state.page = Math.max(1, state.page - 1); });
+      });
+      previous.disabled = data.page <= 1;
+      var next = button('btn btn-sm btn-outline-secondary', 'Next', function () {
+        move(function () { state.page = state.page + 1; });
+      });
+      next.disabled = data.page >= data.pages;
+      buttons.appendChild(previous);
+      buttons.appendChild(next);
+      if (data.pages > 1) { pager.appendChild(buttons); }
+    }
+
+    function draw(data) {
+      state.data = data;
+      state.rows = [];
+      drawTabs(data.counts);
+      drawRuns(data.runs);
+      clear(list);
+      if (!data.checks.length) {
+        list.appendChild(el('p', 'text-muted mb-0',
+          state.list === 'unresolved' ? 'Nothing is left to decide.' : 'No check to show.'));
+      }
+      data.checks.forEach(function (check) { list.appendChild(drawCheck(check, data)); });
+      drawPager(data);
+      save.style.display = data.can_edit && state.rows.length ? '' : 'none';
+    }
+
+    function unsaved() {
+      return reviewPayload(state.rows.map(function (row) {
+        return {check: row.check, status: row.select.value, note: row.note.value};
+      }), state.data ? state.data.final_statuses : []);
+    }
+
+    function dirty() {
+      var pending = state.data ? unsaved() : {reviews: [], errors: []};
+      return pending.reviews.length > 0 || pending.errors.length > 0;
+    }
+
+    /*
+     * Go to another list, page or tenant. Asked first, and only then is
+     * anything changed: a refusal leaves the dialog exactly where it was.
+     * Returns whether it went.
+     */
+    function move(change) {
+      if (dirty() && !root.confirm('The decisions on this page are not saved. Leave them?')) {
+        return false;
+      }
+      change();
+      load();
+      return true;
+    }
+
+    function load() {
+      say('Loading\u2026');
+      return getJson(options.urls.checks, {state: state.list, page: state.page, run: state.run},
+        'Unable to load the checks.').then(function (data) {
+        say('');
+        state.page = data.page;
+        draw(data);
+      }).catch(function (error) {
+        say(error.message || 'Unable to load the checks.', 'danger');
+      });
+    }
+
+    function submit() {
+      state.rows.forEach(function (row) { row.problem.textContent = ''; });
+      var payload = unsaved();
+      if (payload.errors.length) {
+        payload.errors.forEach(function (problem) {
+          state.rows.forEach(function (row) {
+            if (row.check.id === problem.check) { row.problem.textContent = problem.error; }
+          });
+        });
+        say('Some decisions cannot be saved yet. Nothing was saved.', 'danger');
+        return;
+      }
+      if (!payload.reviews.length) {
+        say('Nothing was changed.');
+        return;
+      }
+      save.disabled = true;
+      fetch(options.urls.reviews, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'X-CSRFToken': options.csrf() || ''},
+        body: JSON.stringify({reviews: payload.reviews})
+      }).then(function (response) {
+        return readJson(response, 'Unable to save the decisions.');
+      }).then(function (data) {
+        save.disabled = false;
+        if (data.workbook_data) { state.saved = data; }
+        return load().then(function () { say((data.saved || 0) + ' decision(s) saved.', 'success'); });
+      }).catch(function (error) {
+        save.disabled = false;
+        var failed = error.data && error.data.check;
+        state.rows.forEach(function (row) {
+          if (row.check.id === failed) { row.problem.textContent = error.message; }
+        });
+        say((error.message || 'Unable to save the decisions.') + ' Nothing was saved.', 'danger');
+      });
+    }
+
+    drawTabs(null);
+    // Closing by the button, the cross, the Escape key or a click outside
+    // all pass through here: decisions not saved are not dropped unasked.
+    root.jQuery(parts.modal).off('hide.bs.modal.caBenchmark').on('hide.bs.modal.caBenchmark', function (event) {
+      if (event.target === parts.modal && dirty() &&
+          !root.confirm('The decisions on this page are not saved. Close without saving them?')) {
+        event.preventDefault();
+      }
+    });
+    show(parts.modal, function () {
+      root.jQuery(parts.modal).off('hide.bs.modal.caBenchmark');
+      if (typeof options.onClose === 'function') { options.onClose(state.saved); }
+    });
+    load();
+  }
+
+  /* ---- preview ---- */
+
+  function countCells(row, counts) {
+    counts = counts || {};
+    ['compliant', 'not_compliant', 'na'].forEach(function (key) {
+      row.appendChild(el('td', 'text-right', counts[key] || 0));
+    });
+    row.appendChild(el('td', 'text-right', (counts.unknown || 0) + (counts.manual || 0)));
+  }
+
+  /* options: {label, urls: {preview}, workbook(run), onClose()}. */
+  function openPreview(options) {
+    var parts = dialog('ca-benchmark-preview-modal', options.label + ': preview of the workbook');
+    var state = {run: ''};
+    var message = el('div', 'small text-muted mb-2');
+    var holder = el('div');
+    parts.body.appendChild(message);
+    parts.body.appendChild(holder);
+    var download = button('btn btn-primary', 'Download workbook', function () {
+      if (typeof options.workbook === 'function') { options.workbook(state.run); }
+    });
+    parts.footer.appendChild(button('btn btn-secondary', 'Close', function () {
+      root.jQuery(parts.modal).modal('hide');
+    }));
+    parts.footer.appendChild(download);
+
+    function drawSummary(data) {
+      var several = data.layout === 'benchmarks';
+      var table = el('table', 'table table-sm table-bordered');
+      var head = el('tr');
+      (several ? ['Benchmark', 'Area'] : ['Area']).concat(['Compliant', 'Not-Compliant', 'N/A', 'To decide'])
+        .forEach(function (label) { head.appendChild(el('th', null, label)); });
+      var thead = el('thead', 'thead-light');
+      thead.appendChild(head);
+      table.appendChild(thead);
+      var body = el('tbody');
+      data.benchmarks.forEach(function (benchmark) {
+        benchmark.areas.forEach(function (area) {
+          var row = el('tr');
+          if (several) { row.appendChild(el('td', null, benchmark.short + ' ' + benchmark.version)); }
+          row.appendChild(el('td', null, area.label));
+          countCells(row, area.counts);
+          body.appendChild(row);
+        });
+      });
+      var total = el('tr', 'font-weight-bold');
+      var label = el('td', null, 'Total');
+      if (several) { label.colSpan = 2; }
+      total.appendChild(label);
+      countCells(total, data.counts);
+      body.appendChild(total);
+      table.appendChild(body);
+      return table;
+    }
+
+    function drawTab(area) {
+      var block = el('details', 'mb-2');
+      var summary = el('summary', 'font-weight-bold', area.tab + ' (' + area.rows_total + ' checks)');
+      block.appendChild(summary);
+      var scroll = el('div', 'table-responsive mt-1');
+      var table = el('table', 'table table-sm table-bordered small');
+      var head = el('tr');
+      ['Item', 'Status', 'Details', 'CIS Controls'].forEach(function (label) {
+        head.appendChild(el('th', null, label));
+      });
+      var thead = el('thead', 'thead-light');
+      thead.appendChild(head);
+      table.appendChild(thead);
+      var body = el('tbody');
+      area.rows.forEach(function (entry) {
+        var row = el('tr');
+        row.appendChild(el('td', 'text-break', entry.item));
+        var status = el('td', 'text-nowrap');
+        status.appendChild(el('span', 'badge ' + statusBadge(entry.status), entry.status));
+        row.appendChild(status);
+        var details = el('td', 'text-break',
+          entry.details + (entry.details_cut ? '\n[Longer than is shown here.]' : ''));
+        details.style.whiteSpace = 'pre-wrap';
+        row.appendChild(details);
+        var controls = el('td', 'text-break', entry.cis_controls);
+        controls.style.whiteSpace = 'pre-wrap';
+        row.appendChild(controls);
+        body.appendChild(row);
+      });
+      table.appendChild(body);
+      scroll.appendChild(table);
+      block.appendChild(scroll);
+      if (area.rows.length < area.rows_total) {
+        block.appendChild(el('div', 'small text-muted',
+          'The first ' + area.rows.length + ' checks are shown. The workbook holds all ' + area.rows_total + '.'));
+      }
+      return block;
+    }
+
+    function draw(data) {
+      state.run = data.run;
+      clear(holder);
+      if ((data.runs || []).length > 1) {
+        var select = el('select', 'form-control form-control-sm mb-2');
+        select.style.maxWidth = '28rem';
+        select.setAttribute('aria-label', data.run_label);
+        data.runs.forEach(function (run) {
+          var option = el('option', null, run);
+          option.value = run;
+          select.appendChild(option);
+        });
+        select.value = data.run;
+        select.addEventListener('change', function () { load(select.value); });
+        holder.appendChild(select);
+      }
+      holder.appendChild(el('h6', 'font-weight-bold', data.file_name));
+      holder.appendChild(el('div', 'small text-muted mb-2', data.run_label + ': ' + data.run));
+      if (data.unresolved) {
+        holder.appendChild(el('div', 'alert alert-warning py-2',
+          data.unresolved + ' check(s) are still Unknown or Manual and are written as the script left them.'));
+      }
+      holder.appendChild(drawSummary(data));
+      if ((data.external_files || []).length) {
+        holder.appendChild(el('div', 'small text-muted mb-2',
+          'Delivered beside the workbook: ' + data.external_files.join(', ')));
+      }
+      data.benchmarks.forEach(function (benchmark) {
+        if (data.benchmarks.length > 1) {
+          holder.appendChild(el('h6', 'mt-3', benchmark.name + ' v' + benchmark.version));
+        }
+        benchmark.areas.forEach(function (area) { holder.appendChild(drawTab(area)); });
+      });
+    }
+
+    function load(run) {
+      message.textContent = 'Loading\u2026';
+      download.disabled = true;
+      return getJson(options.urls.preview, {run: run}, 'Unable to build the preview.').then(function (data) {
+        message.textContent = '';
+        download.disabled = false;
+        draw(data);
+      }).catch(function (error) {
+        message.textContent = error.message || 'Unable to build the preview.';
+      });
+    }
+
+    show(parts.modal, options.onClose);
+    load('');
+  }
+
+  root.caBenchmarkReview = {
+    openReview: openReview,
+    openPreview: openPreview,
+    reviewEntry: reviewEntry,
+    reviewPayload: reviewPayload,
+    queryString: queryString
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

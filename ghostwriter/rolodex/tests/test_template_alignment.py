@@ -11,12 +11,14 @@ required file to say so.
 # Standard Libraries
 import importlib
 import io
+import shutil
+import tempfile
 from types import SimpleNamespace
-from unittest import mock
 
 # Django Imports
 from django.apps import apps as django_apps
-from django.test import SimpleTestCase, TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import SimpleTestCase, TestCase, override_settings
 
 # 3rd Party Libraries
 from openpyxl import load_workbook
@@ -29,8 +31,9 @@ from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilde
 from ghostwriter.rolodex import option_cards
 from ghostwriter.rolodex.ca_report_context import build_ca_report_context
 from ghostwriter.rolodex.data_parsers import DEFAULT_GENERAL_CAP_MAP, build_workbook_ad_response
-from ghostwriter.rolodex.models import GeneralCapMapping, Project
+from ghostwriter.rolodex.models import GeneralCapMapping, Project, ProjectDataFile
 from ghostwriter.rolodex.scoring import benchmarks, database, entra_identity, registry, typed_fields, wireless_extra
+from ghostwriter.rolodex.scoring.apply import definitions_in_scope
 from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
 from ghostwriter.rolodex.tests.test_scoring_registry import ca_project
 from ghostwriter.rolodex.tests.test_section7_uploads import INVENTORY_HQ, context, database_artifacts
@@ -69,41 +72,53 @@ class ExportNameTests(SimpleTestCase):
                     self.assertEqual(definition.export_label, definition.label)
 
 
-def _data_files(*slugs):
-    rows = [SimpleNamespace(requirement_slug=slug, file=io.BytesIO(b"workbook")) for slug in slugs]
-    return SimpleNamespace(all=lambda: rows)
+class LegacyBenchmarkWorkbookTests(TestCase):
+    """The three workbooks an analyst uploads whole, through the real builder on saved projects."""
 
-
-class LegacyBenchmarkWorkbookTests(SimpleTestCase):
     SLUGS = (
         CLOUD_MANAGEMENT_REQUIREMENT_SLUG,
         IAM_MANAGEMENT_REQUIREMENT_SLUG,
         SYSTEM_CONFIGURATION_REQUIREMENT_SLUG,
     )
+    CLOUD = "Detailed Cloud Management Benchmark Assessment.xlsx"
+    IAM = "Detailed IAM Management Benchmark Assessment.xlsx"
+    SYSTEM = "Detailed System Configuration Benchmark Assessment.xlsx"
 
-    def names(self, is_ca_model):
-        project = SimpleNamespace(
-            data_artifacts={},
-            client=SimpleNamespace(name="Example"),
-            data_files=_data_files(*self.SLUGS),
-            is_ca_model=is_ca_model,
-            id=1,
-        )
-        with mock.patch.object(SupplementalDocumentBuilder, "_append_option_uploads"):
-            return [name for name, _content in SupplementalDocumentBuilder(project).build()]
+    def setUp(self):
+        self.media = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.media, ignore_errors=True)
+        override = override_settings(MEDIA_ROOT=self.media)
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def names(self, project):
+        for slug in self.SLUGS:
+            ProjectDataFile.objects.create(
+                project=project,
+                requirement_slug=slug,
+                requirement_label=slug,
+                file=SimpleUploadedFile(f"{slug}.xlsx", b"workbook"),
+            )
+        project = Project.objects.get(pk=project.pk)
+        client = project.client.name
+        built = [name for name, _content in SupplementalDocumentBuilder(project).build()]
+        return [name[len(client) + 1 :] for name in built if "Benchmark Assessment" in name]
+
+    def in_scope(self, project):
+        return {definition.option_id for definition in definitions_in_scope(project)}
 
     def test_a_tier_project_still_gets_all_three(self):
-        self.assertEqual(
-            self.names(False),
-            [
-                "Example Detailed Cloud Management Benchmark Assessment.xlsx",
-                "Example Detailed IAM Management Benchmark Assessment.xlsx",
-                "Example Detailed System Configuration Benchmark Assessment.xlsx",
-            ],
-        )
+        self.assertEqual(self.names(ProjectFactory()), [self.CLOUD, self.IAM, self.SYSTEM])
 
-    def test_a_new_model_project_gets_only_the_one_its_appendix_names(self):
-        self.assertEqual(self.names(True), ["Example Detailed System Configuration Benchmark Assessment.xlsx"])
+    def test_a_new_model_project_gets_only_the_one_its_scope_names(self):
+        project = ca_project()
+        self.assertIn("internal.system_configuration", self.in_scope(project))
+        self.assertEqual(self.names(project), [self.SYSTEM])
+
+    def test_a_file_kept_for_an_option_no_longer_in_scope_is_not_delivered(self):
+        project = ca_project(depth="express")
+        self.assertNotIn("internal.system_configuration", self.in_scope(project))
+        self.assertEqual(self.names(project), [])
 
 
 class ConfidenceColumnTests(SimpleTestCase):
@@ -203,7 +218,7 @@ class PskReportValueTests(SimpleTestCase):
 
     def test_a_network_the_client_excluded_is_marked_and_the_others_are_not(self):
         capture = [
-            {"SSID": "clinic-staff", "Capture": "none", "Method": "listen", "Note": "Client  Excluded; no device seen"},
+            {"SSID": " Clinic-Staff ", "Capture": "none", "Method": "listen", "Note": "Client  Excluded; no device seen"},
             {"SSID": "Clinic-Lab", "Capture": "handshake", "Method": "disconnect", "Note": "protected management frames"},
         ]
         networks = self.networks(capture)

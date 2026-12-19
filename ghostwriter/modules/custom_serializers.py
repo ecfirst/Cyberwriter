@@ -68,6 +68,12 @@ from ghostwriter.rolodex.models import (
     ProjectTarget,
     WhiteCard,
 )
+from ghostwriter.rolodex.password_scope import (
+    password_cracking_in_scope,
+    scope_password_cap,
+    scope_password_summary,
+    scope_password_workbook,
+)
 from ghostwriter.rolodex.report_card_grades import has_provenance, sync_grade_aliases
 from ghostwriter.rolodex.workbook import AD_DOMAIN_METRICS
 from ghostwriter.shepherd.models import (
@@ -767,7 +773,19 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             data["data_artifacts"] = normalize_nexpose_artifacts_map(data["data_artifacts"])
         raw_responses = instance.data_responses or {}
         workbook_data = instance.workbook_data or {}
+        # Hash cracking out of scope: its stored answers are not results of
+        # this assessment, whether or not the project was rebuilt since.
+        cracking_in_scope = password_cracking_in_scope(instance)
+        if not cracking_in_scope:
+            workbook_data = scope_password_workbook(workbook_data, False)
+            data["workbook_data"] = workbook_data
+            if "cap" in data:
+                data["cap"] = scope_password_cap(data.get("cap"), False)
         data["data_responses"] = self._format_data_responses(raw_responses, workbook_data)
+        if not cracking_in_scope and isinstance(data["data_responses"], dict):
+            password_section = data["data_responses"].get("password")
+            if isinstance(password_section, dict):
+                data["data_responses"]["password"] = scope_password_summary(password_section, False)
         self._apply_share_path_masking(data)
         self._apply_dns_report_values(data)
         self._apply_sample_buckets(data)
@@ -1860,6 +1878,8 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
 
     @staticmethod
     def _collect_endpoint_responses(raw_responses, workbook_data):
+        from ghostwriter.rolodex.scoring.endpoint_cloud import scope_endpoint_summary
+
         endpoint_data = (workbook_data or {}).get("endpoint", {})
         domains = endpoint_data.get("domains", []) if isinstance(endpoint_data, dict) else []
         entries = {}
@@ -1872,7 +1892,7 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         if isinstance(existing_summary, dict):
             entry_list = existing_summary.get("entries") if isinstance(existing_summary, dict) else None
             if isinstance(entry_list, list) and entry_list:
-                return existing_summary
+                return scope_endpoint_summary(existing_summary, workbook_data)
 
         for record in domains:
             if not isinstance(record, dict):
@@ -1960,20 +1980,19 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             ood_risk_parts.append(_format_risk_value(entry.get("av_gap")))
             wifi_risk_parts.append(_format_risk_value(entry.get("open_wifi")))
 
-        if isinstance(endpoint_data, dict) and endpoint_data.get("endpoint_mode") == "cloud":
-            # Open wireless network history is not collected from
-            # cloud-managed devices: a "0" here would read as "none found".
-            wifi_count_parts = []
-            wifi_risk_parts = []
-
-        return {
-            "entries": ordered_entries,
-            "domains_str": "/".join(domains_str_parts),
-            "ood_count_str": "/".join(ood_count_parts),
-            "wifi_count_str": "/".join(wifi_count_parts),
-            "ood_risk_string": "/".join(ood_risk_parts),
-            "wifi_risk_string": "/".join(wifi_risk_parts),
-        }
+        # Open wireless network history is not collected from cloud-managed
+        # devices: a "0" there would read as "none found".
+        return scope_endpoint_summary(
+            {
+                "entries": ordered_entries,
+                "domains_str": "/".join(domains_str_parts),
+                "ood_count_str": "/".join(ood_count_parts),
+                "wifi_count_str": "/".join(wifi_count_parts),
+                "ood_risk_string": "/".join(ood_risk_parts),
+                "wifi_risk_string": "/".join(wifi_risk_parts),
+            },
+            workbook_data,
+        )
 
     @staticmethod
     def _build_slug(prefix, value):

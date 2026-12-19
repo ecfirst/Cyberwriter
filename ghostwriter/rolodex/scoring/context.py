@@ -50,6 +50,18 @@ def build_scoring_context(project: Any, workbook: Any, artifacts: Any) -> Dict[s
     entra_flags = dict(_mapping(context["option_flags"].get("iam.entra_identity")))
     entra_flags["account_hygiene"] = bool(is_ca_model and iam.get("entra_identity") and not iam.get("ad"))
     context["option_flags"]["iam.entra_identity"] = entra_flags
+    # Whether a cloud platform's benchmark results were uploaded as the
+    # scripts' own files. With them the counts are worked out, not typed.
+    if is_ca_model:
+        from ghostwriter.rolodex.benchmark_catalog import PLATFORMS as BENCHMARK_PLATFORMS
+        from ghostwriter.rolodex.benchmark_catalog import platform_summary
+
+        for platform in BENCHMARK_PLATFORMS:
+            flags = dict(_mapping(context["option_flags"].get(f"cloud.{platform}")))
+            uploaded = platform_summary(artifacts, platform) is not None
+            flags["results_uploaded"] = uploaded
+            flags["results_typed"] = not uploaded
+            context["option_flags"][f"cloud.{platform}"] = flags
     refresh_cross_option_facts(context, workbook, artifacts)
     return context
 

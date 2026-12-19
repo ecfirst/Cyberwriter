@@ -613,6 +613,9 @@ def build_data_configuration(
             widget=forms.RadioSelect,
         )
 
+        # ``hashes_cracked`` is written on every rebuild from the project's
+        # scope. It is ``False`` only where hash cracking is out of scope.
+        password_cracking_out_of_scope = _get_nested(data, ("password", "hashes_cracked"), None) is False
         if isinstance(password_policies, list):
             for policy in password_policies:
                 domain_name = None
@@ -620,6 +623,9 @@ def build_data_configuration(
                     domain_name = policy.get("domain_name") or policy.get("domain")
                 domain_name = _as_str(domain_name) or "Unnamed Domain"
                 slug = _slugify_identifier("password", domain_name)
+                if password_cracking_out_of_scope:
+                    # Nothing was cracked on this assessment to put a risk on.
+                    continue
                 add_question(
                     key=f"{slug}_risk",
                     label=(

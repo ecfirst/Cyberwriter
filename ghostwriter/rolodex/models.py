@@ -2046,6 +2046,17 @@ class Project(models.Model):
         from ghostwriter.rolodex.scoring import registry as option_registry
         from ghostwriter.rolodex.scoring.apply import apply_option_scorers, derive_option_data
         from ghostwriter.rolodex.scoring.context import set_attack_path_cap_facts
+        from ghostwriter.rolodex.scoring.endpoint_cloud import endpoint_wifi_assessed
+        from ghostwriter.rolodex.password_scope import (
+            blank_cracking_summary,
+            password_cracking_in_scope,
+            scoped_response as scoped_password_response,
+        )
+
+        # Hash cracking is its own scope item on a Profile, Depth and Size
+        # project. Out of scope, its stored answers reach no report value
+        # and raise no corrective action.
+        cracking_in_scope = password_cracking_in_scope(self)
         from ghostwriter.rolodex.ad_hygiene_scoring import (
             AD_HYGIENE_METRICS,
             inactive_days as ad_inactive_days,
@@ -2073,6 +2084,16 @@ class Project(models.Model):
         for preserved_key in ("dns_records", "password"):
             if preserved_key in existing_artifacts and preserved_key not in artifacts:
                 artifacts[preserved_key] = existing_artifacts[preserved_key]
+
+        # The cloud benchmark results are kept in tables of their own. Their
+        # counts are worked out again here each time, for the cards and the
+        # scores: nothing of a check's text is put in the artifacts.
+        if self.is_ca_model and self.pk:
+            from ghostwriter.rolodex import benchmark_results
+
+            benchmark_summary = benchmark_results.summary(self)
+            if benchmark_summary:
+                artifacts[benchmark_results.SUMMARY_KEY] = benchmark_summary
 
         for key in (
             "osint",
@@ -2843,7 +2864,9 @@ class Project(models.Model):
             workbook_password_response,
             workbook_password_domain_values,
             workbook_password_domains,
-        ) = build_workbook_password_response(workbook_payload)
+        ) = scoped_password_response(
+            build_workbook_password_response(workbook_payload), cracking_in_scope
+        )
         existing_password_section = (
             existing_responses.get("password")
             if isinstance(existing_responses.get("password"), dict)
@@ -2858,6 +2881,10 @@ class Project(models.Model):
 
             if isinstance(workbook_password_response, dict):
                 combined_password_section.update(workbook_password_response)
+            if not cracking_in_scope:
+                # A summary stored while cracking was in scope is not kept.
+                # Each domain's risk answer stays where the analyst left it.
+                blank_cracking_summary(combined_password_section)
 
             existing_additional_controls = existing_password_section.get(
                 "password_additional_controls"
@@ -3543,6 +3570,9 @@ class Project(models.Model):
         else:
             endpoint_domains = None
 
+        # Open wireless history is not collected in cloud mode, so a count
+        # kept from an earlier mode raises nothing.
+        wifi_assessed = endpoint_wifi_assessed(workbook_payload)
         if isinstance(endpoint_domains, list):
             for domain_entry in endpoint_domains:
                 if not isinstance(domain_entry, dict):
@@ -3564,7 +3594,7 @@ class Project(models.Model):
                             "Systems without active up-to-date security software"
                         ] = entry
 
-                if _safe_int(domain_entry.get("open_wifi")) > 0:
+                if wifi_assessed and _safe_int(domain_entry.get("open_wifi")) > 0:
                     entry = _clone_cap_entry("Systems connecting to Open WiFi networks")
                     if entry:
                         domain_cap_entries[
@@ -4689,3 +4719,11 @@ class WhiteCard(models.Model):
 
     def __str__(self):
         return f"{self.project}: {self.title}"
+
+
+# Cloud CIS benchmark results: tables of their own, registered with the app here.
+from ghostwriter.rolodex.models_benchmarks import (  # noqa: E402,F401  pylint: disable=wrong-import-position
+    BenchmarkCheck,
+    BenchmarkCheckEvent,
+    BenchmarkResultFile,
+)

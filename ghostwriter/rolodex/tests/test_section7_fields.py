@@ -341,8 +341,12 @@ class CloudBenchmarkTests(SimpleTestCase):
                 "fail": 20,
                 "manual": 6,
                 "not_assessed": 2,
+                "not_applicable": None,
                 "checked": 100,
                 "failed_cis_refs": ["1.1.3", "5.2.2.1", "6.1.2 (L1)"],
+                # Typed on the card: no result file is uploaded.
+                "source": "typed",
+                "unresolved": None,
             },
         )
         azure = values["benchmarks"][1]
@@ -1014,8 +1018,8 @@ class TypedSumTests(SimpleTestCase):
 
     def test_every_cloud_card_shows_the_platforms_left_out(self):
         for definition in benchmarks.CLOUD_DEFINITIONS:
-            paths = [item["path"] for item in definition.card["sections"][1]["items"]]
-            self.assertIn("incomplete_platforms", paths)
+            worked_out = next(s for s in definition.card["sections"] if s.get("title") == "Worked out")
+            self.assertIn("incomplete_platforms", [item["path"] for item in worked_out["items"]])
 
     def test_a_database_instance_with_one_count_is_not_added_to_a_checked_total(self):
         area = {

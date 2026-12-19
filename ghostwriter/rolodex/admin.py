@@ -8,6 +8,7 @@ from import_export.admin import ImportExportMixin
 
 # Ghostwriter Libraries
 from ghostwriter.rolodex.models import (
+    BenchmarkCheckEvent,
     Client,
     ClientContact,
     ClientInvite,
@@ -364,6 +365,39 @@ class ShareFindingsExportLogAdmin(admin.ModelAdmin):
     list_filter = ("created",)
     search_fields = ("username", "project__codename")
     readonly_fields = ("project", "user", "username", "created", "row_count")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(BenchmarkCheckEvent)
+class BenchmarkCheckEventAdmin(admin.ModelAdmin):
+    """Each final status given to, changed on or taken off a cloud benchmark check. Read-only."""
+
+    list_display = ("at", "project", "platform", "run", "item_number", "action", "from_status", "to_status", "by")
+    list_filter = ("platform", "action", "at")
+    search_fields = ("by", "project__codename", "run", "item_number", "item")
+    readonly_fields = (
+        "project",
+        "platform",
+        "benchmark",
+        "area",
+        "run",
+        "item_number",
+        "item",
+        "action",
+        "from_status",
+        "to_status",
+        "note",
+        "by",
+        "at",
+    )
 
     def has_add_permission(self, request):
         return False

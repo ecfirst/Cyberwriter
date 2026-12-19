@@ -172,16 +172,82 @@ class SupplementalDocumentBuilder:
         # The two older benchmark workbooks belong to options a project of the
         # Profile, Depth and Size model does not have, and its report's
         # appendix names one workbook per platform in their place.
-        if not getattr(self.project, "is_ca_model", False):
+        is_ca_model = bool(getattr(self.project, "is_ca_model", False))
+        if not is_ca_model:
             self._append_cloud_management_upload(files)
             self._append_iam_management_upload(files)
-        self._append_system_configuration_upload(files)
+        # The system benchmark's workbook is the file the analyst uploaded.
+        # On a Profile, Depth and Size project it is delivered only while
+        # that option is in scope: a file kept from an earlier scope is not.
+        if not is_ca_model or "internal.system_configuration" in self._options_in_scope():
+            self._append_system_configuration_upload(files)
         self._append_wireless_upload(files)
         self._append_sql_upload(files)
         self._append_uploaded_nexpose(files)
         self._append_option_uploads(files)
+        if is_ca_model:
+            self._append_benchmark_workbooks(files)
 
         return files
+
+    def _options_in_scope(self) -> set:
+        from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+
+        if not hasattr(self, "_in_scope_ids"):
+            try:
+                self._in_scope_ids = {definition.option_id for definition in definitions_in_scope(self.project)}
+            except Exception:  # pragma: no cover - a project with no readable scope has none
+                logger.exception("Could not read the scope of project %s", getattr(self.project, "id", None))
+                self._in_scope_ids = set()
+        return self._in_scope_ids
+
+    def _append_benchmark_workbooks(self, files: List[Tuple[str, bytes]]) -> None:
+        """Build the workbook of each cloud benchmark run from the result files uploaded for it.
+
+        One workbook per run of each platform in scope, under the name the
+        report's appendix gives the benchmark, followed by that run's
+        long-details files. A platform with typed counts and no result file
+        has no detailed results to deliver, so it gets no workbook.
+        """
+
+        from ghostwriter.reporting.benchmark_workbook import (
+            build_benchmark_workbook,
+            external_file_names,
+            unique_name,
+            workbook_stem,
+        )
+        from ghostwriter.rolodex import benchmark_catalog, benchmark_results
+        from ghostwriter.rolodex.scoring import registry
+
+        if not getattr(self.project, "pk", None):
+            return
+        in_scope = self._options_in_scope()
+        # Two tenants whose names differ only by case, or by a character a
+        # file name cannot hold, still get a workbook each.
+        taken = {name.lower() for name, _content in files}
+        for platform_key in benchmark_catalog.PLATFORMS:
+            option_id = f"cloud.{platform_key}"
+            definition = registry.definition_by_id(option_id)
+            if definition is None or option_id not in in_scope:
+                continue
+            runs = benchmark_results.runs_of(self.project, platform_key)
+            for run in runs:
+                model = benchmark_results.report_model(self.project, platform_key, run)
+                if model is None or not model["benchmarks"]:
+                    continue
+                stem = workbook_stem(self.project, definition, run, several=len(runs) > 1)
+                try:
+                    content = build_benchmark_workbook(self.project, model)
+                except Exception:
+                    logger.exception(
+                        "Could not build the %s benchmark workbook for project %s",
+                        platform_key,
+                        getattr(self.project, "id", None),
+                    )
+                    continue
+                filename = unique_name(f"{stem}.xlsx", taken)
+                files.append((filename, content))
+                files.extend(external_file_names(filename[: -len(".xlsx")], model, taken))
 
     def _append_option_uploads(self, files: List[Tuple[str, bytes]]) -> None:
         """Add one workbook per scoping option holding the files uploaded on its card.
