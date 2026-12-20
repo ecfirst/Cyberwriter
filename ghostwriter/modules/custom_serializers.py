@@ -77,6 +77,7 @@ from ghostwriter.rolodex.password_scope import (
     scope_password_workbook,
 )
 from ghostwriter.rolodex.report_card_grades import has_provenance, sync_grade_aliases
+from ghostwriter.rolodex import benchmark_results
 from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMARY_KEY
 from ghostwriter.rolodex.scoring.benchmarks import (
     platforms_of_project,
@@ -784,9 +785,16 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         return obj.end_date.year
 
     def to_representation(self, instance):
+        # The counts of the cloud benchmark results are kept with the
+        # project and worked out from rows kept elsewhere. Where the rows
+        # have moved on since (an upgrade, most of all), they are worked
+        # out again before anything here reads them.
+        benchmark_counts_stale = not benchmark_results.refresh_projection(instance)
         data = super().to_representation(instance)
         if isinstance(data.get("data_artifacts"), dict):
             data["data_artifacts"] = normalize_nexpose_artifacts_map(data["data_artifacts"])
+            # A mark for the application, of no use to a report.
+            data["data_artifacts"].pop(benchmark_results.STAMP_KEY, None)
         raw_responses = instance.data_responses or {}
         workbook_data = instance.workbook_data or {}
         # Hash cracking out of scope: its stored answers are not results of
@@ -820,12 +828,17 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             cloud_platforms = platforms_of_project(instance)
             if isinstance(workbook_data, dict) and isinstance(workbook_data.get("cloud_config"), dict):
                 workbook_data = dict(workbook_data)
-                workbook_data["cloud_config"] = scope_cloud_config(workbook_data["cloud_config"], cloud_platforms)
+                workbook_data["cloud_config"] = scope_cloud_config(
+                    workbook_data["cloud_config"], cloud_platforms, stale=benchmark_counts_stale
+                )
                 data["workbook_data"] = workbook_data
             artifacts = data.get("data_artifacts")
             if isinstance(artifacts, dict) and BENCHMARK_SUMMARY_KEY in artifacts:
                 artifacts = dict(artifacts)
                 held = scope_benchmark_summary(artifacts[BENCHMARK_SUMMARY_KEY], cloud_platforms)
+                if benchmark_counts_stale:
+                    # Counted before the rows last changed, and not brought up to date: not a result.
+                    held = None
                 if held:
                     artifacts[BENCHMARK_SUMMARY_KEY] = held
                 else:

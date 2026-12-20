@@ -177,6 +177,8 @@ def _apply_result_files(entry: Dict[str, Any], results: Any, platform: Optional[
     # it, nobody has typed another, and it follows the files.
     filled = benchmark_name(entry.get("benchmark_filled"))
     untouched = entry.get("benchmark") is None or entry.get("benchmark") == filled
+    # Counts are worked out here: whatever was said of them while they could not be is over.
+    entry.pop("stale", None)
     if not isinstance(results, Mapping):
         if entry.get("source") == SOURCE_FILES:
             for key in COUNT_KEYS:
@@ -459,7 +461,82 @@ def scope_benchmark_summary(summary: Any, in_scope: Any) -> Any:
     return {key: _without_analyst_keys(value) for key, value in summary.items() if key in wanted}
 
 
-def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False) -> Any:
+# The counts a platform's result files give, and what is said in their place
+# when they could not be brought up to date with the rows.
+_FILE_COUNT_KEYS = ("pass", "fail", "manual", "not_assessed", "not_applicable", "checked", "unresolved")
+STALE_COUNTS_WARNING = (
+    "These counts were worked out before the stored benchmark results last changed, and could not be worked "
+    "out again just now. They are left out until they can be. Load the page again."
+)
+
+
+def withhold_file_counts(area: Any) -> Any:
+    """Return the cloud benchmark area without the counts taken from result files, on a copy.
+
+    For when those counts could not be brought up to date with the rows
+    (``benchmark_results.refresh_projection``): a count worked out before a
+    decision was taken off a check, or before a file stopped being relied
+    on, is not shown as the count. Counts that were typed stay: no row
+    stands behind them. Each platform left without counts says so, is
+    marked provisional, and the area's sums are worked out without it.
+    """
+
+    if not isinstance(area, Mapping):
+        return area
+    held: Dict[str, Any] = dict(area)
+    withheld: List[str] = []
+
+    def blank(entry: Mapping[str, Any]) -> Dict[str, Any]:
+        entry = dict(entry)
+        for key in _FILE_COUNT_KEYS:
+            if key in entry:
+                entry[key] = None
+        entry["provisional"] = True
+        entry["stale"] = True
+        if "failed_cis_refs" in entry:
+            entry["failed_cis_refs"] = None
+        if "failed_cis_refs_list" in entry:
+            entry["failed_cis_refs_list"] = []
+        return entry
+
+    stored = area.get("platforms")
+    if isinstance(stored, Mapping):
+        platforms: Dict[str, Any] = {}
+        for key, entry in stored.items():
+            if isinstance(entry, Mapping) and entry.get("source") == SOURCE_FILES:
+                entry = blank(entry)
+                entry["result_warnings"] = [STALE_COUNTS_WARNING]
+                if "runs" in entry:
+                    entry["runs"] = []
+                withheld.append(key)
+            platforms[key] = entry
+        held["platforms"] = platforms
+    listed = area.get("benchmarks")
+    if isinstance(listed, list):
+        held["benchmarks"] = [
+            blank(entry) if isinstance(entry, Mapping) and entry.get("source") == SOURCE_FILES else entry
+            for entry in listed
+        ]
+        withheld.extend(
+            entry.get("platform")
+            for entry in listed
+            if isinstance(entry, Mapping) and entry.get("source") == SOURCE_FILES and entry.get("platform")
+        )
+    if not withheld:
+        return area
+    benchmarks = [entry for entry in held.get("benchmarks") or [] if isinstance(entry, Mapping)]
+    for key in ("pass", "fail"):
+        counts = [entry[key] for entry in benchmarks if entry.get(key) is not None]
+        held[key] = sum(counts) if counts else None
+    held["checked"] = checked_total(held["pass"], held["fail"])
+    held["stale_platforms"] = [
+        PLATFORM_LABELS[key] for key in PLATFORMS if key in set(withheld) and key in PLATFORM_LABELS
+    ]
+    held["provisional_platforms"] = list(held["stale_platforms"])
+    return held
+
+
+def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False, stale: bool = False) -> Any:
     """Return the cloud benchmark area as a report may read it, on a copy.
 
     Only the platforms in scope are in it. The list of benchmarks and the
@@ -470,10 +547,16 @@ def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False) -
 
     ``counts_only`` also leaves out each platform's tenants and accounts,
     their files and the notes for the analyst: what an AI request is given.
+
+    ``stale`` says the stored counts could not be brought up to date with
+    the result rows: the counts taken from result files are then left out
+    (:func:`withhold_file_counts`).
     """
 
     if not isinstance(area, Mapping):
         return area
+    if stale:
+        area = withhold_file_counts(area)
     wanted = [platform for platform in PLATFORMS if platform in set(in_scope or ())]
     scoped: Dict[str, Any] = dict(area)
     stored = area.get("platforms")
@@ -504,6 +587,9 @@ def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False) -
             for entry in benchmarks
             if entry.get("provisional") and entry.get("platform") in PLATFORM_LABELS
         ]
+    if isinstance(area.get("stale_platforms"), list):
+        labels = {PLATFORM_LABELS[platform] for platform in wanted if platform in PLATFORM_LABELS}
+        scoped["stale_platforms"] = [label for label in area["stale_platforms"] if label in labels]
     if removed:
         # The sums the area holds were added up over platforms that are no
         # longer all in scope.

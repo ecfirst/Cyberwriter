@@ -217,7 +217,13 @@ from ghostwriter.rolodex.scoring.apply import (
     ensure_report_card_provenance,
 )
 from ghostwriter.rolodex.scoring.context import build_scoring_context
-from ghostwriter.rolodex.scoring.benchmarks import platforms_of_project, scope_cloud_config
+from ghostwriter.rolodex import benchmark_results
+from ghostwriter.rolodex.scoring.benchmarks import (
+    STALE_COUNTS_WARNING,
+    platforms_of_project,
+    scope_cloud_config,
+    withhold_file_counts,
+)
 from ghostwriter.rolodex.scoring.endpoint_cloud import (
     endpoint_wifi_assessed,
     WIFI_ASSESSED,
@@ -694,7 +700,12 @@ def _build_ai_review_prompt(
         if getattr(project, "is_ca_model", False) and isinstance(cloud_config, Mapping):
             # Counts of the platforms in scope only: no platform that was
             # taken out of scope, no tenant's or file's name, no analyst's.
-            cloud_config = scope_cloud_config(cloud_config, platforms_of_project(project), counts_only=True)
+            cloud_config = scope_cloud_config(
+                cloud_config,
+                platforms_of_project(project),
+                counts_only=True,
+                stale=bool(getattr(project, "benchmark_counts_stale", False)),
+            )
         grades = workbook.get("external_internal_grades") if isinstance(workbook, Mapping) else {}
         cloud_section = grades.get("cloud") if isinstance(grades, Mapping) else {}
         cloud_grade = cloud_section.get("cloud_management") if isinstance(cloud_section, Mapping) else {}
@@ -2169,6 +2180,9 @@ class ProjectAiReviewGenerate(RoleBasedAccessControlMixin, SingleObjectMixin, Vi
                     {"result": "warning", "message": "No in-scope AI review sections are available."}
                 )
 
+            # The benchmark counts are brought up to date with the result
+            # rows first. Where that fails they are left out of the prompt.
+            project.benchmark_counts_stale = not benchmark_results.refresh_projection(project)
             workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
             artifacts = normalize_nexpose_artifacts_map(
                 getattr(project, "data_artifacts", {}) or {}
@@ -3630,6 +3644,9 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
 
     def get_context_data(self, object: Project, **kwargs):
         _log_memory_checkpoint("start")
+        # The counts of the cloud benchmark results, worked out again where
+        # the result rows have moved on since they were stored.
+        benchmark_counts_stale = not benchmark_results.refresh_projection(object)
         ctx = super().get_context_data(object=object, **kwargs)
         ctx["project_extra_fields_spec"] = ExtraFieldSpec.objects.filter(target_model=Project._meta.label)
         ctx["export_templates"] = ReportTemplate.objects.filter(
@@ -3741,6 +3758,11 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             "overall_exponent": float(scoring_settings.overall_score_exponent),
             "wireless_overall_weight": float(scoring_settings.wireless_overall_weight),
         }
+        if benchmark_counts_stale and isinstance(normalized_workbook.get("cloud_config"), Mapping):
+            # Shown without the counts that could not be brought up to date. Nothing stored is changed.
+            normalized_workbook = dict(normalized_workbook)
+            normalized_workbook["cloud_config"] = withhold_file_counts(normalized_workbook["cloud_config"])
+            messages.warning(self.request, STALE_COUNTS_WARNING)
         ctx["workbook_data_json"] = normalized_workbook
         ctx["ad_threshold_map_json"] = load_ad_threshold_map()
         ctx["password_compliance_matrix_json"] = load_password_compliance_matrix()

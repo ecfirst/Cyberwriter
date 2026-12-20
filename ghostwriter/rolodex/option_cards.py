@@ -81,6 +81,7 @@ BENCHMARK_ACTIONS = {
     "benchmark_files": "rolodex:project_benchmark_files",
     "benchmark_files_remove": "rolodex:project_benchmark_files_remove",
     "benchmark_file_records": "rolodex:project_benchmark_file_records",
+    "benchmark_file_rows": "rolodex:project_benchmark_file_rows",
     "benchmark_checks": "rolodex:project_benchmark_checks",
     "benchmark_reviews": "rolodex:project_benchmark_reviews",
     "benchmark_records": "rolodex:project_benchmark_records",

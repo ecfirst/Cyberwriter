@@ -2099,6 +2099,10 @@ class Project(models.Model):
             benchmark_summary = benchmark_results.summary(self, platforms=platforms_of_project(self))
             if benchmark_summary:
                 artifacts[benchmark_results.SUMMARY_KEY] = benchmark_summary
+            # Which rows those counts were worked out from. A reader that
+            # finds the rows have moved on works the counts out again first
+            # (``benchmark_results.refresh_projection``).
+            artifacts[benchmark_results.STAMP_KEY] = benchmark_results.projection_stamp(self)
 
         for key in (
             "osint",
@@ -4732,5 +4736,6 @@ from ghostwriter.rolodex.models_benchmarks import (  # noqa: E402,F401  pylint: 
     BenchmarkCheck,
     BenchmarkCheckEvent,
     BenchmarkCoverageNote,
+    BenchmarkCoverageRevision,
     BenchmarkResultFile,
 )

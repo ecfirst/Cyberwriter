@@ -144,6 +144,7 @@ def page_body(project, platform, body):
             reconcile["token"] = results.file_token(stored)
         if reconcile.get("reset") is not True:
             reconcile.setdefault("compared", True)
+            reconcile.setdefault("contract", results.RECONCILE_CONTRACT)
         return dict(body, reconcile=reconcile)
     if isinstance(coverage, dict) and "token" not in coverage and isinstance(coverage.get("run"), str):
         coverage = dict(coverage)
@@ -159,7 +160,8 @@ def page_body(project, platform, body):
                 area=area,
                 run_generation=files[0].run_generation,
             ).first()
-            coverage["token"] = results.coverage_token(files, benchmark, area, record)
+            counted = results.coverage_revisions(project, platform, run)
+            coverage["token"] = results.coverage_token(files, benchmark, area, record, counted)
         elif isinstance(benchmark, str) and isinstance(area, str):
             coverage["token"] = results.coverage_token([], benchmark, area, None)
         return dict(body, coverage=coverage)
@@ -184,7 +186,7 @@ def compare_files(project, user=None, platform=None, skip=()):
     if platform:
         files = files.filter(platform=platform)
     for stored in files.exclude(pk__in=list(skip)):
-        if results.needs_record(stored) and not stored.reconciled_at:
+        if results.needs_record(stored) and not results.record_stands(stored):
             results.reconcile_file(
                 project,
                 stored.platform,
@@ -192,6 +194,7 @@ def compare_files(project, user=None, platform=None, skip=()):
                 "Compared with the script's file, row by row.",
                 rows=results.kept_rows(stored),
                 compared=True,
+                contract=results.RECONCILE_CONTRACT,
                 user=user,
             )
 

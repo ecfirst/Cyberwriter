@@ -251,6 +251,9 @@ class ChecklistTests(SimpleTestCase):
         self.assertEqual(parsed.notes, {})
 
 
+NO_CHECK = "A row of the script's file that is no check"
+
+
 class ListedRowsTests(RecordsHttpCase):
     """A file is relied on only where every row is a check of its script, or a person compared it."""
 
@@ -268,6 +271,10 @@ class ListedRowsTests(RecordsHttpCase):
         entry = dict({"check": check.pk, "status": status, "note": note}, **more)
         if "evidence" not in entry:
             entry["evidence"] = results.check_token(of(self.project, check.item_number, platform))
+        if status == "Not a check":
+            # What these tests set aside is a row the script's file holds as a row. A row that is
+            # text of another check is the fifth and sixth rounds' subject (test_benchmark_round6).
+            entry.setdefault("separate", True)
         return self.http.post(
             self.url("reviews", platform), json.dumps({"reviews": [entry]}), content_type="application/json"
         )
@@ -341,7 +348,7 @@ class ListedRowsTests(RecordsHttpCase):
         self.assertEqual(self.listed()["set_aside_status"], "Not a check")
         # Set aside with a note, like any decision.
         self.assertEqual(self.review(made_up, "Not a check", note="").status_code, 400)
-        self.assertEqual(self.review(made_up, "Not a check", note="Text of 1.1.1's details").status_code, 200)
+        self.assertEqual(self.review(made_up, "Not a check", note=NO_CHECK).status_code, 200)
         made_up = of(self.project, "1.1.4")
         self.assertEqual((made_up.final_status, made_up.review_status), ("Not a check", "Not a check"))
         # It is in no count and on no tab, and the row is kept.
@@ -375,7 +382,7 @@ class ListedRowsTests(RecordsHttpCase):
     def test_a_later_change_to_a_row_in_doubt_takes_the_record_back(self):
         stored = self.store(row(CLOUD_ONLY, "Compliant", embedded(MADE_UP)))
         made_up = of(self.project, "1.1.4")
-        self.review(made_up, "Not a check", note="Text of 1.1.1's details")
+        self.review(made_up, "Not a check", note=NO_CHECK)
         self.assertEqual(self.reconcile(stored, 1).status_code, 200)
         # The check beside it is no row in doubt of the list: deciding it leaves the record.
         self.assertEqual(self.review(of(self.project, "1.1.1"), "Compliant").status_code, 200)
@@ -401,7 +408,7 @@ class ListedRowsTests(RecordsHttpCase):
         self.assertEqual(refused.status_code, 400)
         self.assertEqual(actions(self.project), [])
         # Saying a row is no check is another thing: it takes the row out, with who and why.
-        answer = self.review(of(self.project, "1.1.1"), "Not a check", note="Text of 1.2.1")
+        answer = self.review(of(self.project, "1.1.1"), "Not a check", note=NO_CHECK)
         self.assertEqual(answer.status_code, 200)
         self.assertEqual(of(self.project, "1.1.1").final_status, "Not a check")
         self.assertEqual(self.summary()["compliant"], 0)
@@ -419,7 +426,7 @@ class ListedRowsTests(RecordsHttpCase):
         self.assertEqual(
             self.send(upload("evidence.txt", "app one\n"), check=str(of(self.project, "5.1.5.1").pk)).status_code, 200
         )
-        self.review(of(self.project, "1.1.4"), "Not a check", note="Text of the row before it")
+        self.review(of(self.project, "1.1.4"), "Not a check", note=NO_CHECK)
         content = self.workbook("m365")
         rows = sheet_text(content, "Entra")
         self.assertEqual([cells[0] for cells in rows[1:]], [M365["5.1.2.1"], CONSENT])
@@ -446,14 +453,16 @@ class ListedRowsTests(RecordsHttpCase):
         self.assertTrue(any("holds no list of the checks" in line for line in results.file_note_lines(stored)))
         first, second = rows_of(self.project, "gcp")
         self.assertTrue(results.can_set_aside(first))
-        # One row turns out to be text of the other: set aside, and the count agrees with what is left.
-        results.apply_reviews(
-            self.project, "gcp", [{"check": second.pk, "status": "Not a check", "note": "Text of 1.1"}], self.user
-        )
+        # One row turns out to be no check, though the script wrote it: set aside, and the count
+        # agrees with what is left.
+        aside = {"check": second.pk, "status": "Not a check", "note": "Written by the script, no check"}
+        results.apply_reviews(self.project, "gcp", [dict(aside, separate=True)], self.user)
         with self.assertRaises(results.ResultFileError):
-            results.reconcile_file(self.project, "gcp", stored.pk, "Counted", rows=2, compared=True, user=self.user)
+            results.reconcile_file(
+                self.project, "gcp", stored.pk, "Counted", rows=2, compared=True, contract=2, user=self.user
+            )
         results.reconcile_file(
-            self.project, "gcp", stored.pk, "Counted 1 check", rows=1, compared=True, user=self.user
+            self.project, "gcp", stored.pk, "Counted 1 check", rows=1, compared=True, contract=2, user=self.user
         )
         self.assertEqual(states(self.project, "gcp", GCP_RUN)["source"], "reconciled")
         held = results.summary(self.project)["gcp"]
@@ -464,7 +473,7 @@ class ListedRowsTests(RecordsHttpCase):
     def test_the_same_bytes_again_keep_the_record_and_what_was_set_aside(self):
         rows = (row(CLOUD_ONLY, "Compliant", embedded(MADE_UP)),)
         stored = self.store(*rows)
-        self.review(of(self.project, "1.1.4"), "Not a check", note="Text of 1.1.1's details")
+        self.review(of(self.project, "1.1.4"), "Not a check", note=NO_CHECK)
         self.assertEqual(self.reconcile(stored, 1).status_code, 200)
         again = self.store(*rows)
         self.assertEqual((again.reconciled_rows, again.carry["carried"]), (1, 1))
@@ -481,7 +490,7 @@ class ListedRowsTests(RecordsHttpCase):
         )
         self.assertEqual(first.parse_notes.get("repeated_checks"), 2)
         inner, outer = [check for check in rows_of(self.project) if check.item_number == "1.1.2"]
-        self.review(inner, "Not a check", note="Text of 1.1.1's details", evidence=results.check_token(inner))
+        self.review(inner, "Not a check", note=NO_CHECK, evidence=results.check_token(inner))
         # The run again, without the line: 1.1.2 is the script's own row, with its own status.
         self.store(row(CLOUD_ONLY, "Compliant", "ok"), row(EMERGENCY, "Compliant", "two defined"))
         left = of(self.project, "1.1.2")
@@ -1083,11 +1092,13 @@ class CoverageLifecycleTests(RecordsHttpCase):
         results.apply_reviews(
             self.project,
             "aws",
-            [{"check": of(self.project, "5.99", "aws").pk, "status": "Not a check", "note": "n"}],
+            [{"check": of(self.project, "5.99", "aws").pk, "status": "Not a check", "note": "n", "separate": True}],
             self.user,
         )
         before = results.stored_bytes(self.project)
-        results.reconcile_file(self.project, "aws", stored.pk, "y" * 300, rows=0, compared=True, user=self.user)
+        results.reconcile_file(
+            self.project, "aws", stored.pk, "y" * 300, rows=0, compared=True, contract=2, user=self.user
+        )
         self.assertEqual(results.stored_bytes(self.project), before + 300)
 
     def test_a_note_that_does_not_fit_is_refused_and_nothing_is_saved(self):
@@ -1110,14 +1121,16 @@ class CoverageLifecycleTests(RecordsHttpCase):
         results.apply_reviews(
             self.project,
             "aws",
-            [{"check": of(self.project, "5.99", "aws").pk, "status": "Not a check", "note": "n"}],
+            [{"check": of(self.project, "5.99", "aws").pk, "status": "Not a check", "note": "n", "separate": True}],
             self.user,
         )
         with mock.patch.object(
             results, "MAX_RUN_TEXT_BYTES", results.stored_bytes(self.project, platform="aws", run=AWS_RUN) + 3
         ):
             with self.assertRaises(results.ResultFileError) as raised:
-                results.reconcile_file(self.project, "aws", stored.pk, "four", rows=0, compared=True, user=self.user)
+                results.reconcile_file(
+                    self.project, "aws", stored.pk, "four", rows=0, compared=True, contract=2, user=self.user
+                )
             self.assertEqual(raised.exception.status, 413)
         self.assertIsNone(BenchmarkResultFile.objects.get(pk=stored.pk).reconciled_at)
 

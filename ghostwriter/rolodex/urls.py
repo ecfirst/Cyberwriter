@@ -311,6 +311,11 @@ urlpatterns += [
         name="project_benchmark_files_remove",
     ),
     path(
+        "projects/<int:pk>/benchmarks/<str:platform>/files/rows/",
+        views_benchmarks.BenchmarkFileRows.as_view(),
+        name="project_benchmark_file_rows",
+    ),
+    path(
         "projects/<int:pk>/benchmarks/<str:platform>/files/records/",
         views_benchmarks.BenchmarkFileRecords.as_view(),
         name="project_benchmark_file_records",

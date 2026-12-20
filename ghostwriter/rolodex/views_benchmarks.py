@@ -34,6 +34,7 @@ from ghostwriter.rolodex.models import Project
 from ghostwriter.rolodex.models_benchmarks import (
     DECISION_STATUSES,
     FINAL_STATUSES,
+    RECONCILE_CONTRACT,
     REVIEWABLE_STATUSES,
     STATUS_SET_ASIDE,
     BenchmarkCheck,
@@ -101,6 +102,25 @@ def checks_for_list(checks):
     )
 
 
+def refusal(name, exc):
+    """One refused file of an upload. ``conflict`` marks one refused for what is held now, not for what it is."""
+
+    entry = {"file": name, "reason": str(exc)}
+    if getattr(exc, "status", 400) == 409:
+        # A correction written from a stored file that has since been replaced.
+        entry["conflict"] = True
+    return entry
+
+
+def none_used(refused, skipped):
+    """The answer to an upload nothing of which was kept: 409 where a file was refused as out of date."""
+
+    status = 409 if any(entry.get("conflict") for entry in refused) else 400
+    return JsonResponse(
+        {"error": "None of the files could be used.", "refused": refused, "skipped": skipped}, status=status
+    )
+
+
 def check_payload(check, platform, unverified=frozenset()):
     """One check as the review list shows it. ``check`` comes from :func:`checks_for_list`.
 
@@ -133,6 +153,11 @@ def check_payload(check, platform, unverified=frozenset()):
         # whether it may be recorded as not being a check at all.
         "list_doubt": check.list_doubt,
         "can_set_aside": results.can_set_aside(check),
+        # In a file of the scripts' own layout, setting a row aside says what
+        # the row is: a row of its own in the script's file, or text of
+        # another check. What was said for a row already set aside.
+        "aside_asks_kind": stored.source_format != results.FORMAT_RECORDS,
+        "aside_separate": bool(check.aside_separate),
         "details": details,
         "details_cut": details_cut,
         "text_cut": check.text_cut,
@@ -294,7 +319,7 @@ class BenchmarkFilesUpload(BenchmarkView):
             except catalog.UnknownResultFile as exc:
                 refused.append({"file": name, "reason": str(exc)})
             except (results.ResultFileError, UploadError) as exc:
-                refused.append({"file": name, "reason": str(exc)})
+                refused.append(refusal(name, exc))
         # The same results sent in both layouts: the counted records are the ones kept.
         as_records = {match for _name, match, parsed, _digest in parsed_files if parsed.source_format}
         for entry in list(parsed_files):
@@ -305,9 +330,7 @@ class BenchmarkFilesUpload(BenchmarkView):
                     {"file": name, "reason": "The same results were sent as counted records, which are the ones kept."}
                 )
         if not parsed_files and not external_files:
-            return JsonResponse(
-                {"error": "None of the files could be used.", "refused": refused, "skipped": skipped}, status=400
-            )
+            return none_used(refused, skipped)
 
         error = self.lock(project)
         if error:
@@ -319,7 +342,7 @@ class BenchmarkFilesUpload(BenchmarkView):
                     project, match, parsed, file_name=name, sha256=digest, user=request.user
                 )
             except results.ResultFileError as exc:
-                refused.append({"file": name, "reason": str(exc)})
+                refused.append(refusal(name, exc))
                 continue
             accepted.append(
                 {
@@ -358,9 +381,7 @@ class BenchmarkFilesUpload(BenchmarkView):
                 )
             accepted.append({"file": name, "run": kept.result_file.run, "checks": 0, "notes": notes})
         if not accepted:
-            return JsonResponse(
-                {"error": "None of the files could be used.", "refused": refused, "skipped": skipped}, status=400
-            )
+            return none_used(refused, skipped)
         logger.info(
             "Benchmark results uploaded for project %s (%s): %s accepted, %s refused",
             project.pk,
@@ -518,6 +539,8 @@ class BenchmarkChecks(BenchmarkView):
                     }
                     for record in results.leftover_coverage(project, platform.key)
                 ],
+                # What a comparison of a file with the script's covers: sent back with one.
+                "comparison_contract": RECONCILE_CONTRACT,
                 "final_statuses": list(FINAL_STATUSES),
                 # What a row that is no check is recorded as, where a row allows it.
                 "set_aside_status": STATUS_SET_ASIDE,
@@ -555,17 +578,26 @@ class BenchmarkReviews(BenchmarkView):
 
 
 def file_rows(files):
-    """The rows of each given file, as (number, status as read, set aside), in the file's order."""
+    """The rows of each given file, in the file's order: number, status as read, and whether set aside and as what."""
 
     rows = {}
     listed = (
         BenchmarkCheck.objects.filter(result_file__in=[stored.pk for stored in files])
         .order_by("result_file_id", "position")
-        .values_list("result_file_id", "item_number", "script_status", "status_as_read", "review_status")
+        .values_list(
+            "result_file_id", "item_number", "script_status", "status_as_read", "review_status", "aside_separate"
+        )
     )
-    for file_id, number, script_status, as_read, review_status in listed.iterator(chunk_size=1000):
+    for file_id, number, script_status, as_read, review_status, separate in listed.iterator(chunk_size=1000):
+        aside = review_status == STATUS_SET_ASIDE
         rows.setdefault(file_id, []).append(
-            {"number": number, "status": as_read or script_status, "set_aside": review_status == STATUS_SET_ASIDE}
+            {
+                "number": number,
+                "status": as_read or script_status,
+                "set_aside": aside,
+                # Set aside as a row of its own in the script's file. Otherwise as text of another check.
+                "separate": aside and bool(separate),
+            }
         )
     return rows
 
@@ -575,21 +607,29 @@ def file_payload(stored, rows=None):
 
     unchecked = stored.list_state == results.LIST_UNCHECKED
     rows = rows or []
+    stands = results.record_stands(stored)
+    text_layout = stored.source_format != results.FORMAT_RECORDS
     return {
         "id": stored.pk,
         "run": stored.run,
         "file_name": stored.file_name,
+        # Which file this is, for the analyst to tell that the script's file they hold is the one uploaded.
+        "sha256": stored.sha256,
+        # Rows set aside as text of another check: that check is kept without it, and no
+        # comparison is recorded until a corrected file takes this file's place.
+        "misplaced": sum(1 for row in rows if text_layout and row["set_aside"] and not row["separate"]),
         "notes": results.file_note_lines(stored),
         "list_state": stored.list_state,
         "records": stored.source_format == results.FORMAT_RECORDS,
         "correction": bool(stored.corrected_from),
         # A file stored before rows were checked against a list is uploaded again, not compared.
         "can_reconcile": not unchecked,
-        "reconciled": bool(stored.reconciled_at) and not unchecked,
-        "reconciled_by": stored.reconciled_by,
-        "reconciled_at": stored.reconciled_at.isoformat() if stored.reconciled_at else None,
-        "reconciled_note": stored.reconciled_note,
-        "reconciled_rows": stored.reconciled_rows,
+        # Only a comparison that covers what one covers now (``results.record_stands``).
+        "reconciled": stands,
+        "reconciled_by": stored.reconciled_by if stands else "",
+        "reconciled_at": stored.reconciled_at.isoformat() if stands and stored.reconciled_at else None,
+        "reconciled_note": stored.reconciled_note if stands else "",
+        "reconciled_rows": stored.reconciled_rows if stands else None,
         # What the file's rows and its record are now. A comparison is recorded or taken back only with this.
         "token": results.file_token(stored),
         # The rows as they were read, for the analyst to hold against the script's file.
@@ -601,9 +641,11 @@ def file_payload(stored, rows=None):
 class BenchmarkRecords(BenchmarkView):
     """Record what the result files cannot say for themselves, or take a record back.
 
-    ``{"reconcile": {"file": id, "note": ..., "rows": n, "compared": true, "token": ...}}``:
-    a file that cannot be relied on as read was compared, row by row, with
-    the file the script wrote, which holds ``n`` checks.
+    ``{"reconcile": {"file": id, "note": ..., "rows": n, "compared": true, "contract": c, "token": ...}}``:
+    a file that cannot be relied on as read was compared, row by row and
+    in every field of a check, with the file the script wrote, which holds
+    ``n`` checks. ``contract`` is which statement the page put to the
+    analyst (``RECONCILE_CONTRACT``).
     ``{"coverage": {"run": ..., "benchmark": ..., "area": ..., "note": ..., "token": ...}}``:
     an area or a benchmark with no result file was not part of the
     assessment. Either with ``"reset": true`` takes the record back.
@@ -662,6 +704,7 @@ class BenchmarkRecords(BenchmarkView):
                     reconcile.get("note"),
                     rows=reconcile.get("rows"),
                     compared=reconcile.get("compared"),
+                    contract=reconcile.get("contract"),
                     token=token,
                     require_token=True,
                     reset=reconcile.get("reset") is True,
@@ -685,6 +728,55 @@ class BenchmarkRecords(BenchmarkView):
         except results.ResultFileError as exc:
             return JsonResponse({"error": str(exc)}, status=exc.status)
         return self.changed_response(project, recorded=True)
+
+
+class BenchmarkFileRows(BenchmarkView):
+    """One stored result file's rows in full, for comparing them with the file the script wrote.
+
+    Every row with its number, title, status, and the whole of its Details
+    and CIS Controls as they are kept, which rows are set aside and as
+    what, and the file's SHA-256, so the analyst can tell that the script's
+    file in front of them is the one that was uploaded. The comparison is
+    then recorded with the ``token`` given here: a row that changes in
+    between makes that record a refused one.
+    """
+
+    changes_data = False
+
+    def get(self, request, *args, **kwargs):
+        project = self.get_object()
+        platform, _definition, error = self.platform_or_error(project)
+        if error:
+            return error
+        try:
+            file_id = int(request.GET.get("file") or 0)
+        except (TypeError, ValueError):
+            file_id = 0
+        stored = None
+        if 0 < file_id < 2**62:
+            stored = BenchmarkResultFile.objects.filter(project=project, platform=platform.key, pk=file_id).first()
+        if stored is None:
+            return JsonResponse({"error": "That file is no longer held. Load the page again."}, status=404)
+        rows = []
+        for check in stored.checks.order_by("position").iterator(chunk_size=500):
+            aside = check.review_status == STATUS_SET_ASIDE
+            rows.append(
+                {
+                    "position": check.position,
+                    "number": check.item_number,
+                    "title": check.item,
+                    "status": check.status_as_read or check.script_status,
+                    "details": check.details,
+                    "cis_controls": check.cis_controls,
+                    # Longer in the script's file than is kept here: cut where the text says so.
+                    "cut": check.text_cut,
+                    "set_aside": aside,
+                    "separate": aside and bool(check.aside_separate),
+                }
+            )
+        payload = file_payload(stored, file_rows([stored]).get(stored.pk))
+        payload.pop("rows", None)
+        return JsonResponse({"file": payload, "rows": rows, "comparison_contract": RECONCILE_CONTRACT})
 
 
 class BenchmarkFileRecords(BenchmarkView):

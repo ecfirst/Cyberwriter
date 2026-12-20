@@ -51,6 +51,14 @@ DOUBT_REPEATED = "repeated"
 # Its title is a check of the benchmark, of another area than the file's.
 DOUBT_AREA = "other area"
 
+# What an analyst's comparison of a stored file with the script's file covers,
+# as a number that goes up whenever it covers more. A comparison recorded
+# under an earlier one says less than is asked now, and is not relied on.
+#   1: each kept row's number, title and status, and the analyst's own count.
+#   2: as 1, and the whole of each kept row's Details and CIS Controls; no
+#      row may stand set aside whose text is part of another check.
+RECONCILE_CONTRACT = 2
+
 # How a result file is written.
 # The scripts' own layout: tab-separated text whose Details are not escaped.
 # Nothing in such a file says for certain where one check ends and the next
@@ -129,6 +137,12 @@ class BenchmarkResultFile(models.Model):
     # How many checks the analyst counted in the script's file when that was
     # recorded. It has to be the number of rows kept here as checks.
     reconciled_rows = models.PositiveIntegerField(null=True, blank=True)
+    # What the comparison covered (``RECONCILE_CONTRACT`` when it was made;
+    # 0 with no record), and the digest of the rows it was about
+    # (``benchmark_results.rows_identity``). The record is relied on only
+    # while it covers what a comparison covers now.
+    reconciled_contract = models.PositiveSmallIntegerField(default=0)
+    reconciled_digest = models.CharField(max_length=64, blank=True)
     # How the rows stand against the list of checks the benchmark's script
     # can write (``LIST_*``). Empty on a file stored before that was looked
     # at: nothing is known about such a file's rows, and it says so.
@@ -140,6 +154,10 @@ class BenchmarkResultFile(models.Model):
     # file it corrects. Such a file says what its author read, so it is
     # relied on only once an analyst has recorded the comparison.
     corrected_from = models.CharField(max_length=64, blank=True)
+    # For a correction: the digest of the stored file it took the place of,
+    # which is the file it was written from. ``corrected_from`` is where the
+    # line of corrections started; this is the step before this one.
+    corrected_base = models.CharField(max_length=64, blank=True)
     # This stored file, and no other: a new value every time a file is
     # stored, also when the same bytes are stored again. Never used twice.
     generation = models.UUIDField(default=uuid.uuid4, editable=False)
@@ -159,6 +177,12 @@ class BenchmarkResultFile(models.Model):
 
     def __str__(self):
         return f"{self.project_id}: {self.file_name}"
+
+    @property
+    def record_in_effect(self) -> bool:
+        """An analyst's comparison is held for this file, and it covers what a comparison covers now."""
+
+        return bool(self.reconciled_at) and self.reconciled_contract == RECONCILE_CONTRACT
 
 
 class BenchmarkCheck(models.Model):
@@ -214,6 +238,12 @@ class BenchmarkCheck(models.Model):
     # The decision was made, and said to be made, without the check's
     # long-details file: it rests on other evidence, named in its note.
     review_without_details = models.BooleanField(default=False)
+    # For a row set aside as no check: the script's file holds it as a row
+    # of its own (the same check written twice, say), so no other check's
+    # text is in it. Without this the row's text is taken to belong to
+    # another check, which is then kept here without it: such a file is put
+    # right with a corrected file, not by a comparison.
+    aside_separate = models.BooleanField(default=False)
     # Counts every change to the row: a decision set, changed or taken off,
     # an earlier decision offered, a long-details file kept. It only goes
     # up, so a value seen once never comes back for the same row.
@@ -351,3 +381,39 @@ class BenchmarkCoverageNote(models.Model):
 
     def __str__(self):
         return f"{self.project_id}: {self.platform} {self.run} {self.benchmark} {self.area}".strip()
+
+
+class BenchmarkCoverageRevision(models.Model):
+    """How often what is held about one area or benchmark of a tenant's or account's results has changed.
+
+    A coverage record is deleted when it is taken back, and a result file
+    when it is removed, so neither can say that something was there in
+    between. This counts every such change and only goes up: a coverage
+    record written, changed or taken back for the area or benchmark
+    (``area`` empty for a whole benchmark), and, on the benchmark's own
+    row, every result file of the benchmark stored or removed. A value a
+    page was shown for an area or benchmark is therefore never its value
+    again after a change. The rows of a tenant or account go when its last
+    result file does: the results uploaded after that are other results.
+
+    One row at most for each area and benchmark of a tenant or account,
+    and no text: it counts against nothing a project keeps.
+    """
+
+    project = models.ForeignKey(
+        "rolodex.Project", on_delete=models.CASCADE, related_name="benchmark_coverage_revisions"
+    )
+    platform = models.CharField(max_length=16)
+    run = models.CharField(max_length=255)
+    benchmark = models.CharField(max_length=32)
+    area = models.CharField(max_length=64, blank=True)
+    revision = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["platform", "run", "benchmark", "area"]
+        unique_together = (("project", "platform", "run", "benchmark", "area"),)
+        verbose_name = "Benchmark coverage revision"
+        verbose_name_plural = "Benchmark coverage revisions"
+
+    def __str__(self):
+        return f"{self.project_id}: {self.platform} {self.run} {self.benchmark} {self.area} #{self.revision}".strip()

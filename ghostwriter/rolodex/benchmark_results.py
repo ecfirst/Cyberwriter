@@ -96,6 +96,7 @@ from __future__ import annotations
 import codecs
 import hashlib
 import json
+import logging
 import re
 import unicodedata
 import uuid
@@ -113,6 +114,7 @@ from django.utils import timezone
 from ghostwriter.rolodex import benchmark_catalog as catalog
 from ghostwriter.rolodex import benchmark_checklists as checklists
 from ghostwriter.rolodex.models_benchmarks import (
+    RECONCILE_CONTRACT,
     DECISION_STATUSES,
     DOUBT_AREA,
     DOUBT_REPEATED,
@@ -147,10 +149,13 @@ from ghostwriter.rolodex.models_benchmarks import (
     BenchmarkCheck,
     BenchmarkCheckEvent,
     BenchmarkCoverageNote,
+    BenchmarkCoverageRevision,
     BenchmarkResultFile,
 )
 from ghostwriter.rolodex.option_uploads import MAX_TEXT_CHARS, MAX_UPLOAD_BYTES
 from ghostwriter.rolodex.scoring.overrides import user_label
+
+logger = logging.getLogger(__name__)
 
 SUMMARY_KEY = catalog.SUMMARY_KEY
 platform_summary = catalog.platform_summary
@@ -302,6 +307,10 @@ class ParsedResult:
     source_format: str = FORMAT_TEXT
     producer: str = ""
     corrected_from: str = ""
+    # For a correction: the stored file it was written from, by its digest
+    # and by the ``generation`` of that stored file.
+    corrected_base: str = ""
+    base_generation: str = ""
 
 
 # What ``parse_notes`` of a stored file can hold, and how each is said.
@@ -542,12 +551,29 @@ def needs_record(stored: Any) -> bool:
     )
 
 
+def record_stands(stored: Any) -> bool:
+    """Whether an analyst's comparison of this file with the script's file is held, and says enough.
+
+    A comparison recorded before it covered what one covers now
+    (``RECONCILE_CONTRACT``) does not, whoever made it and however
+    carefully: what it covered is all that is known of it. Nor does any
+    record for a file stored before rows were checked against a list.
+    """
+
+    return stored.list_state != LIST_UNCHECKED and bool(stored.record_in_effect)
+
+
 def file_settled(stored: Any) -> bool:
-    """Whether a stored file can be relied on: counted records, or compared with the script's by an analyst."""
+    """Whether a stored file can be relied on: counted records, or compared with the script's by an analyst.
+
+    The one answer every reader of the results goes by: the summary and so
+    the cards and the scores, the list of checks, the preview, the workbook
+    and the bundle.
+    """
 
     if stored.list_state == LIST_UNCHECKED:
         return False
-    return not needs_record(stored) or bool(stored.reconciled_at)
+    return not needs_record(stored) or record_stands(stored)
 
 
 def file_note_lines(stored: Any) -> List[str]:
@@ -1063,7 +1089,13 @@ RECORDS_VERSION = 1
 SOURCE_SCRIPT = "script"
 SOURCE_CORRECTION = "correction"
 _HEADER_KEYS = frozenset({RECORDS_MARKER, "platform", "benchmark", "area", "run", "source", "checks"})
-_HEADER_OPTIONAL = frozenset({"benchmark_version", "producer", "corrected_from"})
+_HEADER_OPTIONAL = frozenset({"benchmark_version", "producer", "corrected_from", "base", "base_generation"})
+_GENERATION_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+STALE_CORRECTION_MESSAGE = (
+    "This correction was not written from the result file held now for this area of this tenant or account: "
+    "that file was replaced, or corrected by someone else, after the rows were downloaded. Nothing was kept. "
+    "Download the rows again and make the correction in that file."
+)
 _RECORD_KEYS = frozenset({"id", "title", "status", "details", "cis_controls"})
 _RECORD_ID_RE = re.compile(r"\d+(?:\.\d+)*")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -1123,8 +1155,18 @@ def parse_records_text(text: str, match: catalog.FileMatch) -> ParsedResult:
     scripts already write, ``run`` the part before them, and all four have
     to agree with the name. ``checks`` is how many records follow.
     ``benchmark_version`` and ``producer`` may be left out. ``source`` is
-    ``script``, or ``correction`` for a file a person wrote, which then
-    names the file it corrects in ``corrected_from`` (its SHA-256).
+    ``script``, or ``correction`` for a file a person wrote. A correction
+    names three things and a script's file none of them: ``corrected_from``,
+    the SHA-256 of the script's file the line of corrections started from;
+    ``base``, the SHA-256 of the stored file this one was written from;
+    and ``base_generation``, which stored file that was. The download of a
+    stored file's rows (:func:`records_text`) fills in all three. A
+    correction takes the place of its base and of nothing else, so one
+    written from a file that has since been replaced is refused: a
+    correction written outside Cyberwriter starts from a fresh download.
+
+    Who wrote a file is what its header says. Nothing in the file proves
+    it: this is a layout, not a signature.
 
     Every other line is one check, with these five fields and no other::
 
@@ -1189,15 +1231,25 @@ def parse_records_text(text: str, match: catalog.FileMatch) -> ParsedResult:
         )
     source = header.get("source")
     corrected_from = header.get("corrected_from", "")
+    base, base_generation = header.get("base", ""), header.get("base_generation", "")
     if source == SOURCE_CORRECTION:
         if not isinstance(corrected_from, str) or not _SHA256_RE.fullmatch(corrected_from):
             raise ResultFileError('A correction names the file it corrects in "corrected_from", by its SHA-256.')
-    elif source != SOURCE_SCRIPT or "corrected_from" in header:
+        if "base" not in header and "base_generation" not in header:
+            # Written from a download that did not say which stored file it was of.
+            raise ResultFileError(STALE_CORRECTION_MESSAGE, status=409)
+        if not isinstance(base, str) or not _SHA256_RE.fullmatch(base):
+            raise ResultFileError('A correction names the stored file it was written from in "base", by its SHA-256.')
+        if not isinstance(base_generation, str) or not _GENERATION_RE.fullmatch(base_generation):
+            raise ResultFileError('A correction says which stored file it was written from in "base_generation".')
+    elif source != SOURCE_SCRIPT or any(key in header for key in ("corrected_from", "base", "base_generation")):
         raise ResultFileError(f'The header\'s "source" has to be "{SOURCE_SCRIPT}" or "{SOURCE_CORRECTION}".')
     producer = _record_text(header, "producer", 1, one_line=True) if "producer" in header else ""
     result = ParsedResult(source_format=FORMAT_RECORDS)
     result.producer = " ".join(producer.split())[:MAX_PRODUCER_CHARS]
     result.corrected_from = corrected_from if source == SOURCE_CORRECTION else ""
+    result.corrected_base = base if source == SOURCE_CORRECTION else ""
+    result.base_generation = base_generation if source == SOURCE_CORRECTION else ""
     seen: set = set()
     cut_rows = 0
     for position, line in enumerate(lines[1:]):
@@ -1293,11 +1345,14 @@ def records_text(stored: BenchmarkResultFile) -> Tuple[str, str]:
 
     For a file in the scripts' layout whose rows are not the script's
     checks: one that holds a line of some check's details as a row, or two
-    checks run together. Setting a row aside covers the first; nothing done
-    to the stored rows covers the second. The analyst puts the rows right
-    in this file against the script's own, and uploads it in the stored
-    file's place. Its header says it is a correction of the stored file,
-    so the upload is recorded as one and is not relied on unread.
+    checks run together. Either way a check is kept here without part of
+    its own text, and nothing done to the stored rows puts that back. The
+    analyst puts the rows right in this file against the script's own, and
+    uploads it in the stored file's place. Its header says it is a
+    correction, of which script's file (``corrected_from``) and written
+    from which stored file (``base``, ``base_generation``): the upload is
+    recorded as one, is not relied on unread, and is kept only while that
+    stored file is still the one held.
 
     Every row is in it as it was read, the ones set aside too, with the
     status the row itself carried. Text that was cut when it was stored is
@@ -1319,7 +1374,10 @@ def records_text(stored: BenchmarkResultFile) -> Tuple[str, str]:
         "area": area.suffix if area else stored.area,
         "run": stored.run,
         "source": SOURCE_CORRECTION,
+        # Where the line of corrections started, and the stored file this download is of.
         "corrected_from": stored.corrected_from or stored.sha256,
+        "base": stored.sha256,
+        "base_generation": str(stored.generation),
         "checks": len(rows),
         "benchmark_version": benchmark.version if benchmark else "",
         "producer": f"Cyberwriter, from {stored.file_name}"[:MAX_PRODUCER_CHARS],
@@ -1791,15 +1849,30 @@ def store_result_file(
         previous = BenchmarkResultFile.objects.filter(
             project=project, platform=match.platform, benchmark=match.benchmark, area=match.area, run=match.run
         ).first()
+        corrected_base = ""
         if parsed.corrected_from:
-            # A correction takes the place of the file it corrects, or of an
-            # earlier correction of that same file, and of nothing else.
-            corrects = previous is not None and parsed.corrected_from in (previous.sha256, previous.corrected_from)
-            if not corrects and not (previous is not None and previous.sha256 == sha256):
+            # A correction takes the place of the stored file it was written
+            # from, and of nothing else. Two things are asked of it, and they
+            # are not the same thing. Its line of corrections has to be the
+            # held file's: both go back to one script's file. And the held
+            # file has to be the very one it was written from, by digest and
+            # by which stored file that was: a correction written from a
+            # file since replaced, by a later correction of the same
+            # script's file too, would put older rows over newer ones.
+            # The file held, sent again byte for byte, replaces nothing.
+            same_again = previous is not None and previous.sha256 == sha256
+            if previous is None or (
+                not same_again and parsed.corrected_from != (previous.corrected_from or previous.sha256)
+            ):
                 raise ResultFileError(
                     "This file says it corrects a result file that is not the one held for this area of this "
                     "tenant or account. A correction replaces the file it was written from. Nothing was kept."
                 )
+            if not same_again and (
+                parsed.corrected_base != previous.sha256 or parsed.base_generation != str(previous.generation)
+            ):
+                raise ResultFileError(STALE_CORRECTION_MESSAGE, status=409)
+            corrected_base = previous.corrected_base if same_again else previous.sha256
         _check_limits(project, match.platform, match, len(parsed.checks), previous)
         old_checks: List[BenchmarkCheck] = list(previous.checks.order_by("position")) if previous else []
         previous_sha = previous.sha256 if previous else ""
@@ -1819,6 +1892,7 @@ def store_result_file(
             source_format=parsed.source_format,
             producer=parsed.producer,
             corrected_from=parsed.corrected_from,
+            corrected_base=corrected_base,
             uploaded_by=by,
         )
         # The results this tenant or account holds: the ones its other files
@@ -1838,11 +1912,6 @@ def store_result_file(
             and previous.source_format == stored.source_format
             and previous.corrected_from == stored.corrected_from
         )
-        if read_alike and previous.reconciled_at:
-            stored.reconciled_note = previous.reconciled_note
-            stored.reconciled_by = previous.reconciled_by
-            stored.reconciled_at = previous.reconciled_at
-            stored.reconciled_rows = previous.reconciled_rows
         held_before = _held_keys(project, match.platform)
         fresh_runs = () if any(run == match.run for run, _benchmark, _area in held_before) else (match.run,)
         withdrawn = _stale_coverage(
@@ -1884,6 +1953,9 @@ def store_result_file(
                 if was_applied:
                     new.review_status, new.review_note, new.reviewed_by, new.reviewed_at = status, note, who, when
                     new.review_without_details = old.review_without_details
+                    new.aside_separate = status == STATUS_SET_ASIDE and (
+                        old.aside_separate or stored.source_format == FORMAT_RECORDS
+                    )
                     carry["carried"] += 1
                     events.append(
                         dict(
@@ -1948,6 +2020,22 @@ def store_result_file(
                         old=old,
                     )
                 )
+        # A comparison stays with the same bytes read the same way, and
+        # only one that covers what a comparison covers now and was about
+        # exactly these rows, the ones set aside included. An earlier
+        # kind of record is not carried on to a new file.
+        if (
+            read_alike
+            and record_stands(previous)
+            and previous.reconciled_digest
+            and previous.reconciled_digest == _rows_digest(_identity_row(check) for check in checks)
+        ):
+            stored.reconciled_note = previous.reconciled_note
+            stored.reconciled_by = previous.reconciled_by
+            stored.reconciled_at = previous.reconciled_at
+            stored.reconciled_rows = previous.reconciled_rows
+            stored.reconciled_contract = previous.reconciled_contract
+            stored.reconciled_digest = previous.reconciled_digest
         _check_event_room(project, len(events) + len(withdrawn) + (1 if stored.corrected_from else 0))
         added = sum(check_bytes(check) for check in checks)
         _check_text_room(project, match.platform, match.run, added, without_file=previous)
@@ -1956,6 +2044,11 @@ def store_result_file(
         stored.save()
         BenchmarkCheck.objects.bulk_create(checks, batch_size=500)
         _retire_coverage(withdrawn, by)
+        if fresh_runs:
+            # Counts left under this name by results that are gone say nothing of these.
+            BenchmarkCoverageRevision.objects.filter(project=project, platform=match.platform, run=match.run).delete()
+        # The benchmark's files are not what a page loaded before this showed.
+        _count_coverage_change(project, match.platform, match.run, match.benchmark)
         if stored.corrected_from:
             _log(
                 stored,
@@ -1965,7 +2058,8 @@ def store_result_file(
                 after="",
                 note=(
                     f"A result file written by a person was stored as a correction of the file with sha256 "
-                    f"{stored.corrected_from}: {len(checks)} record(s); sha256 {sha256}; said to be written "
+                    f"{stored.corrected_from}, in the place of the stored file with sha256 {previous_sha} "
+                    f"that it was written from: {len(checks)} record(s); sha256 {sha256}; said to be written "
                     f"by: {stored.producer or 'not said'}."
                 ),
                 by=by,
@@ -2080,24 +2174,59 @@ def file_token(stored: Any) -> str:
     return _token("file", stored.generation, stored.revision)
 
 
-def coverage_token(files: Iterable[Any], benchmark: str, area: str, record: Any = None) -> str:
+def coverage_revisions(project: Any, platform: str, run: str) -> Dict[Tuple[str, str], int]:
+    """How often what is held about each area and benchmark of a tenant or account has changed.
+
+    Keyed by (benchmark, area), the area empty for the benchmark itself.
+    See :class:`BenchmarkCoverageRevision`: the counts only go up.
+    """
+
+    rows = BenchmarkCoverageRevision.objects.filter(project=project, platform=platform, run=run)
+    counted = rows.values_list("benchmark", "area", "revision")
+    return {(benchmark, area): revision for benchmark, area, revision in counted}
+
+
+def _count_coverage_change(project: Any, platform: str, run: str, benchmark: str, area: str = "") -> None:
+    """Count one change to what is held about an area or benchmark. Called with the change, in its transaction."""
+
+    row, _created = BenchmarkCoverageRevision.objects.select_for_update().get_or_create(
+        project=project, platform=platform, run=run, benchmark=benchmark, area=area
+    )
+    BenchmarkCoverageRevision.objects.filter(pk=row.pk).update(revision=F("revision") + 1)
+
+
+def coverage_token(
+    files: Iterable[Any],
+    benchmark: str,
+    area: str,
+    record: Any = None,
+    revisions: Optional[Mapping[Tuple[str, str], int]] = None,
+) -> str:
     """What is held about one area or benchmark with no result file, as one short value.
 
     ``files`` are the result files of the tenant or account. The value
     names the results they are (``run_generation``: new whenever results
     are uploaded after all were removed, the same name or not), the stored
-    files of the benchmark, and the record held with how often it was
-    written. A record is made, changed or taken back only by a request
-    that hands back the value its page showed: one sent from a page that
-    was loaded for results since removed, or before someone else wrote the
-    record, is refused.
+    files of the benchmark, the record held with how often it was written,
+    and ``revisions`` (:func:`coverage_revisions`): how often the area's
+    record and the benchmark's files have changed. A record is made,
+    changed or taken back only by a request that hands back the value its
+    page showed: one sent from a page that was loaded for results since
+    removed, or before someone else wrote the record, is refused.
+
+    The counts are what makes a value unusable for good. A record taken
+    back is deleted and a file removed is gone, so without them the area
+    would look as it did before the record or the file: a request drafted
+    back then would be taken for one made on what is held now.
     """
 
     files = list(files)
     results_held = next((stored.run_generation for stored in files), "")
     own = ",".join(sorted(str(stored.generation) for stored in files if stored.benchmark == benchmark))
     state = f"{record.pk}:{record.revision}" if record is not None else ""
-    return _token("coverage", results_held, benchmark, area, own, state)
+    revisions = revisions or {}
+    changes = f"{revisions.get((benchmark, area), 0)}:{revisions.get((benchmark, ''), 0)}"
+    return _token("coverage", results_held, benchmark, area, own, state, changes)
 
 
 def run_token(files: Iterable[Any]) -> str:
@@ -2376,6 +2505,16 @@ def remove_result_files(
             stored.delete()
             removed += 1
         _retire_coverage(retired, by)
+        # A benchmark whose files changed is not what a page loaded before this showed. A tenant or
+        # account left with no file has no results: what was counted for it goes with them.
+        left = {run for run, _benchmark, _area in _held_keys(project, platform)}
+        for run_name, benchmark_key in sorted({(stored.run, stored.benchmark) for stored in targets}):
+            if run_name in left:
+                _count_coverage_change(project, platform, run_name, benchmark_key)
+        if targets:
+            BenchmarkCoverageRevision.objects.filter(project=project, platform=platform).exclude(
+                run__in=left
+            ).delete()
     return removed
 
 
@@ -2395,6 +2534,12 @@ COVERAGE_NOT_ASSESSED = "not assessed"
 FILE_RECONCILED = "reconciled"
 # What the history says of a decision made without the check's long-details file.
 WITHOUT_DETAILS_NOTE = "[Decided without the check's long-details file.]"
+# What the history says a row of a file in the scripts' layout was set aside as.
+ASIDE_SEPARATE_NOTE = "[Set aside as a row of its own in the script's file: no other check's text is in it.]"
+ASIDE_TEXT_NOTE = (
+    "[Set aside as text of another check's Details or CIS Controls. That check is kept without it until a "
+    "corrected file takes this file's place.]"
+)
 
 
 def _record_note(value: Any) -> str:
@@ -2417,15 +2562,47 @@ def rows_identity(stored: Any) -> str:
 
     Each row's place, CIS number, the digest of its whole text and the
     status it carried. A record that the file was compared with the
-    script's is about exactly these rows: the history keeps this with it.
+    script's is about exactly these rows: the file keeps this with the
+    record, and so does the history.
+    """
+
+    rows = stored.checks.order_by("position").values_list(
+        "position",
+        "item_number",
+        "evidence_sha256",
+        "status_as_read",
+        "script_status",
+        "review_status",
+        "aside_separate",
+    )
+    return _rows_digest(rows.iterator(chunk_size=500))
+
+
+def _identity_row(check: Any) -> Tuple[Any, ...]:
+    return (
+        check.position,
+        check.item_number,
+        check.evidence_sha256,
+        check.status_as_read,
+        check.script_status,
+        check.review_status,
+        check.aside_separate,
+    )
+
+
+def _rows_digest(rows: Iterable[Tuple[Any, ...]]) -> str:
+    """One digest of rows given as :func:`_identity_row` gives them, in the file's order.
+
+    ``evidence_sha256`` is the digest of a row's whole text (title, status,
+    Details and CIS Controls), so this stands for everything a comparison
+    covers, and for which rows are set aside and as what.
     """
 
     digest = hashlib.sha256()
-    rows = stored.checks.order_by("position").values_list(
-        "position", "item_number", "evidence_sha256", "status_as_read", "script_status", "review_status"
-    )
-    for position, number, evidence, as_read, script_status, review_status in rows.iterator(chunk_size=500):
-        kept = "aside" if review_status == STATUS_SET_ASIDE else "kept"
+    for position, number, evidence, as_read, script_status, review_status, separate in rows:
+        kept = "kept"
+        if review_status == STATUS_SET_ASIDE:
+            kept = "aside, a row of its own" if separate else "aside, text of another check"
         for part in (position, number, evidence, as_read or script_status, kept):
             data = str(part).encode("utf-8", errors="replace")
             digest.update(len(data).to_bytes(8, "big"))
@@ -2433,12 +2610,40 @@ def rows_identity(stored: Any) -> str:
     return digest.hexdigest()
 
 
+def misplaced_text_rows(stored: Any) -> int:
+    """How many rows of a file in the scripts' layout are set aside as text of another check.
+
+    Such a row is no check, and the check its text belongs to is kept here
+    without it. Setting the row aside mends the count and nothing else:
+    the file is put right with a corrected file (:func:`records_text`).
+    """
+
+    if stored.source_format == FORMAT_RECORDS:
+        return 0
+    return stored.checks.filter(review_status=STATUS_SET_ASIDE, aside_separate=False).count()
+
+
+_RECORD_FIELDS: Tuple[str, ...] = (
+    "reconciled_note",
+    "reconciled_by",
+    "reconciled_at",
+    "reconciled_rows",
+    "reconciled_contract",
+    "reconciled_digest",
+)
+
+
+def _clear_record(stored: Any) -> None:
+    stored.reconciled_note, stored.reconciled_by, stored.reconciled_at, stored.reconciled_rows = "", "", None, None
+    stored.reconciled_contract, stored.reconciled_digest = 0, ""
+
+
 def _take_back_record(stored: Any, by: str, reason: str) -> None:
     """Take a file's comparison record back because what it was about has changed. Logged."""
 
     text = f"{stored.reconciled_note}\n[The record was taken back: {reason}.]"
-    stored.reconciled_note, stored.reconciled_by, stored.reconciled_at, stored.reconciled_rows = "", "", None, None
-    stored.save(update_fields=["reconciled_note", "reconciled_by", "reconciled_at", "reconciled_rows"])
+    _clear_record(stored)
+    stored.save(update_fields=list(_RECORD_FIELDS))
     _log(stored, None, EVENT_RECONCILED, before=FILE_RECONCILED, after="", note=text, by=by)
 
 
@@ -2450,6 +2655,7 @@ def reconcile_file(
     *,
     rows: Any = None,
     compared: Any = None,
+    contract: Any = None,
     token: Any = None,
     require_token: bool = False,
     reset: bool = False,
@@ -2468,9 +2674,18 @@ def reconcile_file(
     * unless ``rows``, the number of checks the analyst counted in the
       script's file, is the number of rows kept here as checks. Where the
       two differ the reading is wrong somewhere, and no record says otherwise;
-    * unless ``compared`` is ``True``: the analyst says each row kept here,
-      its number, title and status, was compared with the script's file.
-      A count that agrees does not say which rows they are.
+    * while a row is set aside as text of another check
+      (:func:`misplaced_text_rows`): the check that text belongs to is
+      kept here without it, in Details or CIS Controls that no comparison
+      can find equal to the script's. The file is corrected first;
+    * unless ``compared`` is ``True`` and ``contract`` is
+      ``RECONCILE_CONTRACT``: the analyst says each row kept here was
+      compared with the script's file in everything a check has, its
+      number, title and status and the whole of its Details and CIS
+      Controls. ``contract`` says which statement the page put to them: a
+      page that asked for less (an earlier version of it, still open) is
+      told so. A count that agrees does not say which rows they are, and
+      rows that agree in number and status can still hold the wrong text.
 
     ``token`` is what the page showed for the file (:func:`file_token`).
     With ``require_token`` a request without it, or with one that is not
@@ -2479,10 +2694,13 @@ def reconcile_file(
     is changed.
 
     What the reader noted stays with the file and goes on being shown: the
-    record says it was looked into, by whom, when, and what was found, and
-    the history keeps a digest of the rows it was about
-    (:func:`rows_identity`). A later change to a row in doubt, or to what
-    is set aside, takes the record back.
+    record says it was looked into, by whom, when, and what was found. The
+    file keeps what the comparison covered (``reconciled_contract``) and a
+    digest of the rows it was about (``reconciled_digest``,
+    :func:`rows_identity`), and the history has both. A later change to a
+    row in doubt, or to what is set aside, takes the record back. So does
+    time: a record that covered less than a comparison covers now is not
+    relied on (:func:`record_stands`).
     """
 
     by = user_label(user)
@@ -2500,8 +2718,7 @@ def reconcile_file(
             if not stored.reconciled_at:
                 return stored
             before, after, text = FILE_RECONCILED, "", f"{stored.reconciled_note}\n[The record was taken back.]"
-            stored.reconciled_note, stored.reconciled_by, stored.reconciled_at = "", "", None
-            stored.reconciled_rows = None
+            _clear_record(stored)
         else:
             if not needs_record(stored):
                 raise ResultFileError(
@@ -2517,14 +2734,30 @@ def reconcile_file(
                 )
             if compared is not True:
                 raise ResultFileError(
-                    "Confirm that each row kept here (its number, title and status) was compared with the "
-                    "script's file. A count that agrees does not say which rows they are. Nothing was saved."
+                    "Confirm that each row kept here was compared with the script's file: its number, title "
+                    "and status, and the whole of its Details and CIS Controls. A count that agrees does not "
+                    "say which rows they are. Nothing was saved."
+                )
+            if isinstance(contract, bool) or contract != RECONCILE_CONTRACT:
+                raise ResultFileError(
+                    "The page this was sent from asks for less than a comparison covers now: each row's "
+                    "Details and CIS Controls are compared as well as its number, title and status. Load "
+                    "the page again and record the comparison there. Nothing was saved."
                 )
             open_rows = stored.checks.exclude(list_doubt="").filter(review_status="").count()
             if open_rows:
                 raise ResultFileError(
                     f"{open_rows} row(s) of this file are not checks of the benchmark's list and have neither "
                     "been decided nor set aside. Settle each in the list of checks first. Nothing was saved."
+                )
+            misplaced = misplaced_text_rows(stored)
+            if misplaced:
+                raise ResultFileError(
+                    f"{misplaced} row(s) of this file are set aside as text of another check. That check is "
+                    "kept here without it, so its Details or CIS Controls are not what the script wrote, and "
+                    "setting the row aside does not put them back. Download the rows as counted records, "
+                    "put the text back where it belongs, and upload that file in this one's place. A row "
+                    "that the script's file holds as a row of its own is set aside as that. Nothing was saved."
                 )
             kept = kept_rows(stored)
             if rows != kept:
@@ -2539,16 +2772,18 @@ def reconcile_file(
             before, after = (FILE_RECONCILED if stored.reconciled_at else ""), FILE_RECONCILED
             stored.reconciled_note, stored.reconciled_by, stored.reconciled_at = text, by, timezone.now()
             stored.reconciled_rows = rows
+            stored.reconciled_contract = RECONCILE_CONTRACT
+            stored.reconciled_digest = rows_identity(stored)
             aside = stored.row_count - kept
             text = (
                 f"{text}\n[{rows} check(s) counted in the script's file; {kept} row(s) kept here as checks, "
-                f"{aside} set aside; each kept row said to be compared; rows sha256 {rows_identity(stored)}.]"
+                f"{aside} set aside as rows of their own; each kept row said to be compared in its number, "
+                f"title, status, Details and CIS Controls (comparison rule {RECONCILE_CONTRACT}); rows "
+                f"sha256 {stored.reconciled_digest}.]"
             )
         _check_event_room(project, 1)
         stored.revision += 1
-        stored.save(
-            update_fields=["reconciled_note", "reconciled_by", "reconciled_at", "reconciled_rows", "revision"]
-        )
+        stored.save(update_fields=list(_RECORD_FIELDS) + ["revision"])
         _log(stored, None, EVENT_RECONCILED, before=before, after=after, note=text, by=by)
     return stored
 
@@ -2583,7 +2818,10 @@ def record_coverage(
     or with one that is not the value now, is refused with 409 and nothing
     is changed: the results were removed and others uploaded under the
     same name since the page was loaded, the benchmark's files changed, or
-    someone else wrote or took back the record.
+    someone else wrote or took back the record. Every record written and
+    every record taken back is counted (:func:`coverage_revisions`), so
+    the value an area had before a record was made is not its value after
+    the record is taken back.
 
     A record left by results that are gone is not this one: writing a new
     record retires it, with an entry in the history. To remove such a
@@ -2609,8 +2847,9 @@ def record_coverage(
         results_held = own[0].run_generation if own else None
         # The record for the results held now. One left by other results is not it.
         current = existing if existing is not None and existing.run_generation == results_held and own else None
+        revisions = coverage_revisions(project, platform.key, run)
         if (token is None and require_token) or (
-            token is not None and token != coverage_token(own, benchmark.key, area_key, current)
+            token is not None and token != coverage_token(own, benchmark.key, area_key, current, revisions)
         ):
             raise ResultFileError(STALE_PAGE_MESSAGE, status=409)
         if not own:
@@ -2630,6 +2869,8 @@ def record_coverage(
                 current=False,
             )
             current.delete()
+            # The area has no record again, and is still not what it was before it had one.
+            _count_coverage_change(project, platform.key, run, benchmark.key, area_key)
             return None
         if area_key and held.filter(area=area_key).exists():
             raise ResultFileError("A result file is held for that area, so it was assessed.")
@@ -2656,6 +2897,7 @@ def record_coverage(
         current.run_generation = results_held
         current.revision = (current.revision or 0) + 1
         current.save()
+        _count_coverage_change(project, platform.key, run, benchmark.key, area_key)
         _log(
             current, None, EVENT_COVERAGE, before=before, after=COVERAGE_NOT_ASSESSED, note=text, by=by, current=False
         )
@@ -2746,6 +2988,12 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
     A row that is not a check of the script's list (:func:`can_set_aside`)
     can instead be set aside with ``STATUS_SET_ASIDE`` and a note: the
     analyst says it is no check. It then is on no tab and in no count.
+    In a file of the scripts' own layout the entry also says what the row
+    is, with ``"separate"``: ``true`` when the script's file holds it as a
+    row of its own (the same check written twice), anything else when its
+    text is part of another check's Details or CIS Controls. That check is
+    then kept here without it, and its file cannot be recorded as compared
+    until a corrected file takes its place (:func:`misplaced_text_rows`).
 
     Every entry, a reset included, can carry ``"evidence"``, the value the
     review list gave for the check (:func:`check_token`). Where it is not
@@ -2788,7 +3036,7 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
     )
     by = user_label(user)
     now = timezone.now()
-    planned: List[Tuple[BenchmarkCheck, str, str, str, str, bool]] = []
+    planned: List[Tuple[BenchmarkCheck, str, str, str, str, bool, bool]] = []
     for entry, check_id in zip(entries, ids):
         check = checks.get(check_id)
         if check is None:
@@ -2821,7 +3069,7 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
             if not check.reviewable and not set_aside:
                 raise not_reviewable
             if check.review_status:
-                planned.append((check, EVENT_RESET, "", "", "", False))
+                planned.append((check, EVENT_RESET, "", "", "", False, False))
             continue
         status = entry.get("status")
         if status == STATUS_SET_ASIDE:
@@ -2840,8 +3088,17 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
         note = _clean_note(entry.get("note"), check)
         logged = note
         without = False
+        separate = False
         if status == STATUS_SET_ASIDE:
-            pass
+            said = entry.get("separate")
+            if said not in (None, True, False):
+                raise ReviewError("The request is not in the form the page sends.", check=check_id)
+            if check.result_file.source_format == FORMAT_RECORDS:
+                # A record is a row of its own: nothing of another check is in it.
+                separate = True
+            else:
+                separate = said is True
+                logged = f"{note}\n{ASIDE_SEPARATE_NOTE if separate else ASIDE_TEXT_NOTE}"
         elif check.details == EXTERNAL_MARKER and (not check.external_usable or check.pk in unverified):
             if entry.get("without_details") is not True:
                 raise ReviewError(
@@ -2855,16 +3112,17 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
             status == check.review_status
             and note == check.review_note
             and without == bool(check.review_without_details)
+            and separate == bool(check.aside_separate)
         ):
             # Nothing would change: the row keeps its revision.
             continue
         planned.append(
-            (check, EVENT_CHANGED if check.review_status else EVENT_SET, status, note, logged, without)
+            (check, EVENT_CHANGED if check.review_status else EVENT_SET, status, note, logged, without, separate)
         )
     # A file's comparison with the script's was about its rows as they stood.
     # A change to a row in doubt, or to what is set aside, takes it back.
     reopened: Dict[int, Any] = {}
-    for check, _action, status, _note, _logged, _without in planned:
+    for check, _action, status, _note, _logged, _without, _separate in planned:
         stored = check.result_file
         touched = check.list_doubt or STATUS_SET_ASIDE in (status, check.review_status)
         if touched and stored.reconciled_at:
@@ -2874,23 +3132,32 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
     # the new note, less the note it replaces and the earlier decision's
     # note it clears. Checked once for all of it, before anything is saved.
     grown: Dict[str, int] = {}
-    for check, _action, status, note, _logged, _without in planned:
+    for check, _action, status, note, _logged, _without, _separate in planned:
         run = check.result_file.run
         change = _text_bytes(note) - _text_bytes(check.review_note)
         if status and check.prior_status:
             change -= _text_bytes(check.prior_note)
         grown[run] = grown.get(run, 0) + change
     _check_text_growth(project, platform, grown, error=ReviewError)
-    for check, action, status, note, logged, without in planned:
+    for check, action, status, note, logged, without, separate in planned:
         before = check.review_status or check.script_status
         check.review_status = status
         check.review_note = note
         check.reviewed_by = by if status else ""
         check.reviewed_at = now if status else None
         check.review_without_details = without
+        check.aside_separate = separate
         # Counted on, under the row's lock: what a page was shown before this is not the row any more.
         check.revision += 1
-        fields = ["review_status", "review_note", "reviewed_by", "reviewed_at", "review_without_details", "revision"]
+        fields = [
+            "review_status",
+            "review_note",
+            "reviewed_by",
+            "reviewed_at",
+            "review_without_details",
+            "aside_separate",
+            "revision",
+        ]
         if status and check.prior_status:
             # Decided again: the earlier decision is no longer an offer. The history keeps it.
             check.prior_status, check.prior_note, check.prior_by, check.prior_at = "", "", "", None
@@ -3101,7 +3368,7 @@ def summary(project: Any, platforms: Optional[Iterable[str]] = None) -> Dict[str
                             rows=stored.row_count,
                             unread_statuses=stored.unread_statuses,
                             parse_notes=clean_parse_notes(stored.parse_notes),
-                            reconciled=bool(stored.reconciled_at),
+                            reconciled=record_stands(stored),
                             list_state=stored.list_state,
                             # Counted records, or the scripts' own layout.
                             records=stored.source_format == FORMAT_RECORDS,
@@ -3144,6 +3411,89 @@ def summary(project: Any, platforms: Optional[Iterable[str]] = None) -> Dict[str
         entry["missing_benchmarks"] = sum(len(run_entry["benchmarks_without_files"]) for run_entry in entry["runs"])
         out[key] = entry
     return out
+
+
+# --- the counts a project keeps ------------------------------------------------
+
+# Where the rebuild keeps which rows the counts it stored were worked out from.
+STAMP_KEY = "cloud_benchmark_stamp"
+# Goes up whenever the same rows would be counted differently: a change to
+# which decisions, comparisons or coverage records are relied on.
+PROJECTION_SCHEMA = 2
+
+
+def projection_stamp(project: Any) -> str:
+    """Everything the counts a project keeps of its results depend on, as one short value.
+
+    The rebuild works the counts out from the rows and stores them in
+    ``Project.data_artifacts`` and ``Project.workbook_data``, where the
+    cards, the scores, the report and the AI review read them. It stores
+    this beside them. Whatever changes a row afterwards without a rebuild
+    (a migration, a new rule for what is relied on, a change made by hand)
+    leaves a stored value that is not this one, and the counts are then
+    not used as they stand (:func:`refresh_projection`).
+    """
+
+    files = BenchmarkResultFile.objects.filter(project=project).order_by("id")
+    held = list(files.values_list("id", "generation", "revision", "list_state", "reconciled_contract"))
+    checks = BenchmarkCheck.objects.filter(result_file__project=project)
+    rows = checks.aggregate(rows=Count("id"), changes=Sum("revision"))
+    records = BenchmarkCoverageNote.objects.filter(project=project).order_by("id")
+    recorded = list(records.values_list("id", "revision", "run_generation"))
+    return _token(
+        "projection",
+        PROJECTION_SCHEMA,
+        RECONCILE_CONTRACT,
+        repr(held),
+        rows["rows"] or 0,
+        rows["changes"] or 0,
+        repr(recorded),
+    )
+
+
+def projection_current(project: Any) -> bool:
+    """Whether the counts the project keeps were worked out from the rows as they are now."""
+
+    if not getattr(project, "is_ca_model", False) or not getattr(project, "pk", None):
+        return True
+    artifacts = project.data_artifacts if isinstance(project.data_artifacts, Mapping) else {}
+    stored = artifacts.get(STAMP_KEY)
+    if stored is None and not artifacts.get(SUMMARY_KEY):
+        # Nothing was ever counted. Nothing has to be, unless results are held.
+        if not BenchmarkResultFile.objects.filter(project=project).exists():
+            return True
+    return isinstance(stored, str) and stored == projection_stamp(project)
+
+
+def refresh_projection(project: Any) -> bool:
+    """Work the project's stored counts out again where the rows have moved on. Returns whether they are current.
+
+    Called before the stored counts are read for a person or a report: by
+    the project page, the report's data, the AI review and the list of
+    missing evidence. Where the counts are current this is three small
+    queries. Where they are not, the project's data lock is taken, the
+    counts are worked out from the rows as every change to the rows does
+    it, and ``project`` holds them afterwards. Nothing an analyst typed or
+    decided is changed by that: it is the same rebuild.
+
+    ``False`` means the counts could not be brought up to date (the lock
+    was not free in time, or the rebuild failed). The caller then leaves
+    them out and says so (``scope_cloud_config(..., stale=True)``): a count
+    worked out before the rows changed is not shown as the count.
+    """
+
+    if projection_current(project):
+        return True
+    try:
+        with transaction.atomic():
+            project.lock_for_data_update()
+            if not projection_current(project):
+                project.rebuild_data_artifacts(changed_file_ids=set())
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: an error's text can hold a row's text.
+        logger.error("Benchmark counts of project %s could not be refreshed: %s", project.pk, type(exc).__name__)
+        return False
+    return projection_current(project)
 
 
 def runs_of(project: Any, platform: str) -> List[str]:
@@ -3463,6 +3813,7 @@ def report_model(
         set_aside_by_file[row["result_file_id"]] = row["total"]
     # Only a record made for the results held now is read. One left by other results is not.
     results_held = files[0].run_generation
+    revisions = coverage_revisions(project, platform.key, run)
     recorded = {
         (record.benchmark, record.area): record
         for record in BenchmarkCoverageNote.objects.filter(project=project, platform=platform.key, run=run)
@@ -3491,7 +3842,7 @@ def report_model(
             "area": area.key if area else "",
             "label": label,
             # What is held about it now. A record is made or taken back only with this.
-            "token": coverage_token(files, benchmark.key, area.key if area else "", record),
+            "token": coverage_token(files, benchmark.key, area.key if area else "", record, revisions),
         }
         if record is None:
             model["coverage_gaps"].append(entry)
@@ -3519,8 +3870,9 @@ def report_model(
                 stored, area, model, stem=stem, taken=taken, preview_chars=preview_chars, max_rows=max_rows
             )
             file_notes = clean_parse_notes(stored.parse_notes)
-            # A file stored before rows were checked against a list is never settled by a record.
-            reconciled = bool(stored.reconciled_at) and stored.list_state != LIST_UNCHECKED
+            # Only a comparison that says what one says now. A file stored before rows were
+            # checked against a list is never settled by a record.
+            reconciled = record_stands(stored)
             for note, value in file_notes.items():
                 notes[note] = notes.get(note, 0) + value
                 if not reconciled:
@@ -3541,10 +3893,12 @@ def report_model(
                         # Whether a comparison can be recorded for it, or it has to be uploaded again.
                         "can_reconcile": stored.list_state != LIST_UNCHECKED,
                         "reconciled": reconciled,
-                        "reconciled_by": stored.reconciled_by,
-                        "reconciled_at": stored.reconciled_at.isoformat() if stored.reconciled_at else None,
-                        "reconciled_note": stored.reconciled_note,
-                        "reconciled_rows": stored.reconciled_rows,
+                        "reconciled_by": stored.reconciled_by if reconciled else "",
+                        "reconciled_at": (
+                            stored.reconciled_at.isoformat() if reconciled and stored.reconciled_at else None
+                        ),
+                        "reconciled_note": stored.reconciled_note if reconciled else "",
+                        "reconciled_rows": stored.reconciled_rows if reconciled else None,
                     }
                 )
             areas.append(

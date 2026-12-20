@@ -244,8 +244,46 @@ test('a comparison is sent with the tick, the count and what the page showed for
   const file = {id: 7, token: 'abc'};
   assert.match(review.reconcileBody(file, 'Compared', 3, false).error, /A count alone is not that/);
   assert.deepEqual(review.reconcileBody(file, 'Compared', 3, true), {
-    body: {reconcile: {file: 7, note: 'Compared', rows: 3, compared: true, token: 'abc'}},
+    body: {reconcile: {file: 7, note: 'Compared', rows: 3, compared: true, contract: 2, token: 'abc'}},
   });
+  assert.deepEqual(review.reconcileBody(file, 'Compared', 3, true, 2).body.reconcile.contract, 2);
+});
+
+test('the comparison says it covers every field of a check, and an older page cannot record one', () => {
+  assert.equal(review.COMPARISON_CONTRACT, 2);
+  assert.match(review.COMPARED_LABEL, /number, title and status, and the whole of its Details and CIS Controls/);
+  // The server asks for more than this page knows to ask the analyst.
+  assert.match(review.reconcileBody({id: 7, token: 'abc'}, 'Compared', 3, true, 3).error, /Load the page again/);
+});
+
+test('a file with a row set aside as text of another check is corrected, not compared', () => {
+  const file = {id: 7, token: 'abc', misplaced: 1, reconciled: false};
+  assert.match(review.misplacedLine(file), /^1 row\(s\) set aside here are text of another check/);
+  assert.match(review.misplacedLine(file), /upload that file in this one\u2019s place\.$/);
+  assert.equal(review.reconcileBody(file, 'Compared', 2, true, 2).error, review.misplacedLine(file));
+  assert.equal(review.fileLine(file), 'Not verified: a check of this file is kept without part of its own text.');
+  assert.equal(review.misplacedLine({misplaced: 0}), '');
+  assert.equal(review.misplacedLine(null), '');
+});
+
+test('setting a row of a script-layout file aside says what the row is', () => {
+  const check = {
+    id: 5, can_set_aside: true, aside_asks_kind: true, evidence: 'e1', review_status: '', review_note: '',
+  };
+  const aside = review.SET_ASIDE;
+  assert.deepEqual(review.reviewEntry(check, aside, 'A line of 1.1.1', [], false, false).entry, {
+    check: 5, status: aside, note: 'A line of 1.1.1', evidence: 'e1', separate: false,
+  });
+  assert.equal(review.reviewEntry(check, aside, 'Written twice', [], false, true).entry.separate, true);
+  // Changing only what the row is said to be is a change.
+  const held = Object.assign({}, check, {review_status: aside, review_note: 'Written twice', aside_separate: true});
+  assert.deepEqual(review.reviewEntry(held, aside, 'Written twice', [], false, true), {skip: true});
+  assert.equal(review.reviewEntry(held, aside, 'Written twice', [], false, false).entry.separate, false);
+  // A record of a counted-records file is a row of its own: nothing is asked or sent.
+  const record = Object.assign({}, check, {aside_asks_kind: false});
+  assert.equal('separate' in review.reviewEntry(record, aside, 'Not a check', [], false, true).entry, false);
+  const payload = review.reviewPayload([{check: check, status: aside, note: 'x', separate: true}], []);
+  assert.equal(payload.reviews[0].separate, true);
 });
 
 test('a coverage record is sent with what the preview showed for the area', () => {
@@ -264,16 +302,19 @@ test('the rows a file was read as are listed for the comparison', () => {
   const file = {
     rows: [
       {number: '1.1.1', status: 'Not-Compliant', set_aside: false},
-      {number: '1.1.2', status: 'Compliant', set_aside: true},
+      {number: '1.1.2', status: 'Compliant', set_aside: true, separate: false},
+      {number: '1.1.2', status: 'Compliant', set_aside: true, separate: true},
       {number: '', status: 'Unknown', set_aside: false},
     ],
-    rows_total: 5,
+    rows_total: 6,
   };
   assert.equal(
     review.rowsLine(file),
-    'Rows read from this file (1 set aside): 1.1.1 Not-Compliant; 1.1.2 Compliant [set aside]; ' +
+    'Rows read from this file (2 set aside): 1.1.1 Not-Compliant; ' +
+      '1.1.2 Compliant [set aside: text of another check]; 1.1.2 Compliant [set aside: a row of its own]; ' +
       '(no number) Unknown \u2026 and 2 more, in All checks.'
   );
+  assert.equal(review.asideMark({set_aside: false}), '');
 });
 
 test('a decision held on a file of unknown attribution is said to be held, and is never unchanged', () => {

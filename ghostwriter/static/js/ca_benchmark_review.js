@@ -38,12 +38,16 @@
    * Returns {entry} to send, {skip: true} when nothing was changed, or
    * {error} with the words to show beside the row.
    */
-  function reviewEntry(check, chosen, note, finalStatuses, withoutDetails) {
+  function reviewEntry(check, chosen, note, finalStatuses, withoutDetails, separate) {
     var status = String(chosen || '');
     var text = String(note || '').trim();
+    // In a file of the scripts' own layout a row is set aside as one of two
+    // things: a row of its own in the script's file, or text of another check.
+    var asksKind = status === SET_ASIDE && Boolean(check.aside_asks_kind);
+    var kindChanged = asksKind && Boolean(separate) !== Boolean(check.aside_separate);
     // A decision that is held, not the check's status, is never "unchanged": it has to be made again.
     var unchanged = status === String(check.review_status || '') && text === String(check.review_note || '') &&
-      !check.decision_untrusted;
+      !check.decision_untrusted && !kindChanged;
     if (unchanged) { return {skip: true}; }
     if (!status) {
       // Taking a decision off is a change like any other: it says what the
@@ -62,7 +66,10 @@
     // since, or someone else has decided it.
     var entry = {check: check.id, status: status, note: text, evidence: check.evidence};
     // A row set aside as no check is not a decision on its details.
-    if (setAside) { return {entry: entry}; }
+    if (setAside) {
+      if (asksKind) { entry.separate = Boolean(separate); }
+      return {entry: entry};
+    }
     if (detailsOwed(check)) {
       if (!withoutDetails) {
         return {error: 'Attach the long-details file, or tick that the decision rests on other evidence.'};
@@ -82,7 +89,7 @@
     var reviews = [];
     var errors = [];
     (rows || []).forEach(function (row) {
-      var result = reviewEntry(row.check, row.status, row.note, finalStatuses, row.withoutDetails);
+      var result = reviewEntry(row.check, row.status, row.note, finalStatuses, row.withoutDetails, row.separate);
       if (result.error) { errors.push({check: row.check.id, error: result.error}); }
       if (result.entry) { reviews.push(result.entry); }
     });
@@ -162,6 +169,21 @@
       'decision rests on other evidence and save it.';
   }
 
+  /* How a row that is set aside is marked in a list of rows, or '' for a row kept as a check. */
+  function asideMark(row) {
+    if (!row || !row.set_aside) { return ''; }
+    return row.separate ? ' [set aside: a row of its own]' : ' [set aside: text of another check]';
+  }
+
+  /* Why a file's rows have to be put right in a corrected file before anything is recorded, or ''. */
+  function misplacedLine(file) {
+    var count = file && typeof file.misplaced === 'number' ? file.misplaced : 0;
+    if (!count) { return ''; }
+    return count + ' row(s) set aside here are text of another check. That check is kept without it, so its ' +
+      'Details or CIS Controls are not what the script wrote. Download the rows as counted records, put the ' +
+      'text back where it belongs, and upload that file in this one\u2019s place.';
+  }
+
   /* The rows a file was read as, for holding against the script's file: "1.1.1 Compliant; 1.1.2 ...". */
   function rowsLine(file) {
     var rows = (file && file.rows) || [];
@@ -169,19 +191,40 @@
     var kept = rows.filter(function (row) { return !row.set_aside; });
     var total = typeof file.rows_total === 'number' ? file.rows_total : rows.length;
     var text = rows.map(function (row) {
-      return (row.number || '(no number)') + ' ' + row.status + (row.set_aside ? ' [set aside]' : '');
+      return (row.number || '(no number)') + ' ' + row.status + asideMark(row);
     }).join('; ');
     var more = total > rows.length ? ' \u2026 and ' + (total - rows.length) + ' more, in All checks.' : '';
     var aside = rows.length - kept.length;
     return 'Rows read from this file' + (aside ? ' (' + aside + ' set aside)' : '') + ': ' + text + more;
   }
 
+  /*
+   * What a comparison of a file with the script's file covers. The server
+   * names the one it asks for; a page that knows only an older one cannot
+   * record a comparison, and is told to load again.
+   */
+  var COMPARISON_CONTRACT = 2;
+  var COMPARED_LABEL = 'Each row kept here was compared with the script\u2019s file: its number, title and ' +
+    'status, and the whole of its Details and CIS Controls.';
+
   /* What recording a comparison sends, or why it cannot be sent. */
-  function reconcileBody(file, note, rows, compared) {
-    if (!compared) {
-      return {error: 'Tick that each row was compared with the script\u2019s file. A count alone is not that.'};
+  function reconcileBody(file, note, rows, compared, contract) {
+    var misplaced = misplacedLine(file);
+    if (misplaced) { return {error: misplaced}; }
+    if (typeof contract === 'number' && contract !== COMPARISON_CONTRACT) {
+      return {error: 'This page is older than the server it talks to. Load the page again, then compare the file.'};
     }
-    return {body: {reconcile: {file: file.id, note: note, rows: rows, compared: true, token: file.token}}};
+    if (!compared) {
+      return {error: 'Tick that each row was compared with the script\u2019s file, in every field. ' +
+        'A count alone is not that.'};
+    }
+    return {
+      body: {
+        reconcile: {
+          file: file.id, note: note, rows: rows, compared: true, contract: COMPARISON_CONTRACT, token: file.token
+        }
+      }
+    };
   }
 
   /* What a coverage record sends for an area or benchmark the preview lists. */
@@ -195,7 +238,10 @@
   function fileLine(file) {
     if (!file) { return ''; }
     if (file.can_reconcile === false) { return 'Not verified.'; }
-    if (!file.reconciled) { return 'Not verified: not yet compared with the file the script wrote.'; }
+    if (!file.reconciled) {
+      return misplacedLine(file) ? 'Not verified: a check of this file is kept without part of its own text.' :
+        'Not verified: not yet compared with the file the script wrote.';
+    }
     var counted = typeof file.reconciled_rows === 'number' ? ' (' + file.reconciled_rows + ' checks counted)' : '';
     return 'Compared with the file the script wrote' +
       (file.reconciled_by ? ' by ' + file.reconciled_by : '') +
@@ -241,6 +287,10 @@
     listLine: listLine,
     heldLine: heldLine,
     rowsLine: rowsLine,
+    asideMark: asideMark,
+    misplacedLine: misplacedLine,
+    COMPARISON_CONTRACT: COMPARISON_CONTRACT,
+    COMPARED_LABEL: COMPARED_LABEL,
     reconcileBody: reconcileBody,
     coverageBody: coverageBody,
     recordCount: recordCount,
@@ -364,17 +414,22 @@
    * A button that opens a note box. Nothing is recorded without a note
    * saying what the record rests on. With countLabel a number is asked
    * for as well, and with confirmLabel a tick. send(note, rows, ticked)
-   * returns a promise.
+   * returns a promise. onOpen(node) is called when the form is opened, to
+   * draw what the record is about above it.
    */
-  function recordControl(label, placeholder, send, countLabel, confirmLabel) {
+  function recordControl(label, placeholder, send, countLabel, confirmLabel, onOpen) {
     var holder = el('div', 'mt-1');
+    var shown = el('div');
     var open = button('btn btn-sm btn-outline-secondary', label, function () {
       open.style.display = 'none';
       form.style.display = '';
+      // What the record is about, fetched when it is asked for.
+      if (onOpen) { onOpen(shown); }
       note.focus();
     });
     var form = el('div');
     form.style.display = 'none';
+    form.appendChild(shown);
     var note = el('textarea', 'form-control form-control-sm mb-1');
     note.rows = 2;
     note.maxLength = NOTE_MAX;
@@ -627,10 +682,32 @@
         tick.appendChild(tickLabel);
         noteCol.appendChild(tick);
       }
+      var separate = null;
+      if (check.aside_asks_kind && (check.can_set_aside || check.review_status === aside)) {
+        // Setting a row aside mends the count. Whether the check before it
+        // is whole is another question, asked here.
+        var kind = el('div', 'form-check small');
+        separate = el('input', 'form-check-input');
+        separate.type = 'checkbox';
+        separate.id = 'ca-benchmark-separate-' + check.id;
+        separate.checked = Boolean(check.aside_separate) && check.review_status === aside;
+        var kindLabel = el('label', 'form-check-label',
+          'The script\u2019s file holds this as a row of its own (the same check written twice, for example). ' +
+          'Leave this unticked when the row is text of another check\u2019s Details or CIS Controls: that ' +
+          'check is then kept without it, and its file has to be corrected before it can be verified.');
+        kindLabel.setAttribute('for', separate.id);
+        kind.appendChild(separate);
+        kind.appendChild(kindLabel);
+        var showKind = function () { kind.style.display = select.value === aside ? '' : 'none'; };
+        select.addEventListener('change', showKind);
+        showKind();
+        noteCol.appendChild(kind);
+      }
       if (!data.can_edit) {
         select.disabled = true;
         note.disabled = true;
         if (without) { without.disabled = true; }
+        if (separate) { separate.disabled = true; }
       }
       var prior = priorLine(check);
       if (prior) {
@@ -650,7 +727,8 @@
       form.appendChild(statusCol);
       form.appendChild(noteCol);
       card.appendChild(form);
-      state.rows.push({check: check, select: select, note: note, problem: problem, without: without});
+      state.rows.push(
+        {check: check, select: select, note: note, problem: problem, without: without, separate: separate});
       return card;
     }
 
@@ -715,6 +793,51 @@
       reading.appendChild(box);
     }
 
+    /*
+     * Every row of one file in full, for holding against the script's
+     * file: what the comparison is of. The record then names the file as
+     * it stood when these rows were fetched.
+     */
+    function drawComparison(node, file, compared) {
+      clear(node);
+      if (!options.urls.fileRows) {
+        node.appendChild(el('div', 'text-muted mb-1',
+          'Each row\u2019s Details and CIS Controls are under All checks.'));
+        return;
+      }
+      node.appendChild(el('div', 'text-muted', 'Loading the rows\u2026'));
+      getJson(options.urls.fileRows, {file: file.id}, 'Unable to load the rows.').then(function (data) {
+        clear(node);
+        compared.file = data.file || file;
+        node.appendChild(el('div', 'mb-1',
+          'Open the file the script wrote beside this list. It is the file that was uploaded when its ' +
+          'SHA-256 is ' + (compared.file.sha256 || 'the one shown on upload') + '.'));
+        var box = el('div', 'border rounded bg-white p-1 mb-1');
+        box.style.maxHeight = '24rem';
+        box.style.overflowY = 'auto';
+        (data.rows || []).forEach(function (entry) {
+          var item = el('div', 'border-bottom py-1' + (entry.set_aside ? ' text-muted' : ''));
+          item.appendChild(el('div', 'font-weight-bold text-break',
+            'Row ' + (Number(entry.position) + 1) + ': ' + entry.title));
+          item.appendChild(el('div', null, 'Status: ' + entry.status + asideMark(entry)));
+          item.appendChild(el('div', 'text-muted', 'Details'));
+          item.appendChild(preBlock(entry.details, false));
+          item.appendChild(el('div', 'text-muted', 'CIS Controls'));
+          item.appendChild(preBlock(entry.cis_controls, false));
+          if (entry.cut) {
+            item.appendChild(el('div', 'text-danger',
+              'Part of this row is longer in the script\u2019s file than is kept here: it is cut where the ' +
+              'text says so, and the workbook says so too.'));
+          }
+          box.appendChild(item);
+        });
+        node.appendChild(box);
+      }, function (error) {
+        clear(node);
+        node.appendChild(el('div', 'text-danger', error.message || 'Unable to load the rows.'));
+      });
+    }
+
     function drawReading(lines, files, canEdit) {
       clear(reading);
       if (!(lines || []).length && !(files || []).length) { return; }
@@ -733,6 +856,8 @@
         var where = el('div', file.reconciled ? 'text-success' : 'text-danger', fileLine(file));
         where.style.whiteSpace = 'pre-wrap';
         row.appendChild(where);
+        var misplaced = file.reconciled ? '' : misplacedLine(file);
+        if (misplaced) { row.appendChild(el('div', 'text-danger', misplaced)); }
         var read = rowsLine(file);
         if (read && !file.reconciled) {
           var rowsBox = el('div', 'text-muted text-break', read);
@@ -747,20 +872,25 @@
               record({reconcile: {file: file.id, reset: true, token: file.token}}, 'The record was taken back.')
                 .catch(function (error) { say(error.message || 'Unable to record that.', 'danger'); });
             }));
-          } else if (file.can_reconcile !== false) {
+          } else if (file.can_reconcile !== false && !misplaced) {
             // The count is the analyst's own, from the script's file. It is
             // not offered here: it has to agree with the rows kept as checks.
-            row.appendChild(recordControl('Record that it was compared with the script\u2019s file',
-              'What was compared, and what was found (required)', function (note, rows, compared) {
-                var sending = reconcileBody(file, note, rows, compared);
+            // What is compared is every row in full, fetched when the form
+            // is opened; the record is of the file as it stood then.
+            var compared = {file: file};
+            row.appendChild(recordControl('Compare it with the script\u2019s file',
+              'What was compared, and what was found (required)', function (note, rows, ticked) {
+                var sending = reconcileBody(compared.file, note, rows, ticked, state.data.comparison_contract);
                 if (sending.error) { return Promise.reject(new Error(sending.error)); }
                 if (dirty() && !root.confirm(LEAVE_QUESTION)) { return Promise.reject(new Error('Not recorded.')); }
                 return record(sending.body, 'The comparison was recorded.');
-              }, 'Checks in the script\u2019s file (count them there)',
-              'Each row kept here (its number, title and status) was compared with the script\u2019s file.'));
+              }, 'Checks in the script\u2019s file (count them there)', COMPARED_LABEL,
+              function (node) { drawComparison(node, file, compared); }));
           }
           if (!file.reconciled && !file.records && options.urls.fileRecords) {
-            // For rows that are wrong in a way setting one aside does not mend: two checks read as one.
+            // For rows that setting one aside does not mend: a check kept without
+            // part of its own text, or two checks read as one. The download names
+            // this stored file, and is kept only while this is still the file held.
             var link = el('a', 'btn btn-sm btn-link p-0 mt-1',
               'Download these rows as counted records, to correct by hand and upload in this file\u2019s place');
             link.href = options.urls.fileRecords + queryString({file: file.id});
@@ -824,6 +954,7 @@
           status: row.select.value,
           note: row.note.value,
           withoutDetails: Boolean(row.without && row.without.checked),
+          separate: Boolean(row.separate && row.separate.checked),
         };
       }), state.data ? state.data.final_statuses : []);
     }
@@ -1159,6 +1290,10 @@
     listLine: listLine,
     heldLine: heldLine,
     rowsLine: rowsLine,
+    asideMark: asideMark,
+    misplacedLine: misplacedLine,
+    COMPARISON_CONTRACT: COMPARISON_CONTRACT,
+    COMPARED_LABEL: COMPARED_LABEL,
     reconcileBody: reconcileBody,
     coverageBody: coverageBody,
     recordCount: recordCount,

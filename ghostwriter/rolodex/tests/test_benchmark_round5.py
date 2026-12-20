@@ -134,8 +134,9 @@ class ScriptLayoutTests(RecordsHttpCase):
     def listed(self, **params):
         return self.http.get(self.url("checks"), dict({"state": "all"}, **params)).json()
 
-    def review(self, check, status, note="Compared with the script's file", client=None):
+    def review(self, check, status, note="Compared with the script's file", client=None, **more):
         entry = {"check": check.pk, "status": status, "note": note, "evidence": results.check_token(check)}
+        entry.update(more)
         return (client or self.http).post(
             self.url("reviews"), json.dumps({"reviews": [entry]}), content_type="application/json"
         )
@@ -184,7 +185,7 @@ class ScriptLayoutTests(RecordsHttpCase):
         missing = option_cards.missing_benchmark_evidence(project.data_artifacts, {"cloud.m365"})
         self.assertTrue(any("1 result file(s) not compared with the script's file" in line for line in missing))
 
-    def test_the_row_that_is_no_check_is_set_aside_and_the_two_checks_stand(self):
+    def test_the_row_that_is_no_check_is_set_aside_and_the_file_is_still_not_verified(self):
         stored = self.store()
         files = self.listed()["files"]
         self.assertEqual(len(files), 1)
@@ -205,19 +206,19 @@ class ScriptLayoutTests(RecordsHttpCase):
         self.assertEqual(self.review(phantom, "Not-Compliant").status_code, 400)
         self.assertEqual(self.review(phantom, "Not a check", "A line of 1.1.1's details").status_code, 200)
         self.assertEqual(self.reconcile(stored, 3).status_code, 400)
-        self.assertEqual(self.reconcile(stored, 2).status_code, 200)
+        # The count agrees now, and the two rows left are the script's two checks. The first of
+        # them is still kept without the text that was set aside: nothing is recorded
+        # (test_benchmark_round6 puts the file right with a corrected one).
+        refused = self.reconcile(stored, 2)
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("1 row(s) of this file are set aside as text of another check", refused.json()["error"])
         held = self.summary()
-        self.assertEqual((held["compliant"], held["not_compliant"], held["provisional"]), (0, 2, False))
-        self.assertEqual(states(self.project, "m365", TENANT)["source"], "reconciled")
-        model = results.report_model(self.project, "m365", TENANT)
-        (tab,) = model["benchmarks"][0]["areas"]
-        self.assertEqual([entry["status"] for entry in tab["rows"]], ["Not-Compliant", "Not-Compliant"])
-        self.assertTrue(any("1 row(s) of the result files were set aside" in line for line in model["remarks"]))
-        event = actions(self.project, "reconciled")[-1]
-        self.assertIn("2 row(s) kept here as checks, 1 set aside", event.note)
-        self.assertIn(f"rows sha256 {results.rows_identity(stored)}", event.note)
+        self.assertEqual((held["compliant"], held["not_compliant"], held["provisional"]), (0, 2, True))
+        self.assertEqual(states(self.project, "m365", TENANT)["source"], "unreconciled")
+        self.assertEqual(actions(self.project, "reconciled"), [])
+        self.assertIn("[Set aside as text of another check", actions(self.project, "set")[-1].note)
         card = rebuilt(self.project).workbook_data["cloud_config"]["platforms"]["m365"]
-        self.assertEqual((card["pass"], card["fail"], card["provisional"]), (0, 2, False))
+        self.assertEqual((card["pass"], card["fail"], card["provisional"]), (0, 2, True))
 
     def test_a_count_that_agrees_is_not_a_comparison(self):
         stored = self.store()
@@ -234,12 +235,13 @@ class ScriptLayoutTests(RecordsHttpCase):
     def test_a_comparison_sent_from_a_page_loaded_before_a_row_changed_is_refused(self):
         stored = self.store()
         (shown,) = self.listed()["files"]
-        body = {"file": stored.pk, "note": "Compared", "rows": 3, "compared": True}
+        body = {"file": stored.pk, "note": "Compared", "rows": 3, "compared": True, "contract": 2}
         # No value at all, and the value of a page loaded before someone set a row aside.
         self.assertEqual(self.record({"reconcile": body}, "m365", as_sent=True).status_code, 409)
         other = Client()
         self.assertTrue(other.login(username=MgrFactory(password=PASSWORD).username, password=PASSWORD))
-        self.assertEqual(self.review(of(self.project, "1.1.2"), "Not a check", "Not a row", other).status_code, 200)
+        aside = self.review(of(self.project, "1.1.2"), "Not a check", "Written twice", other, separate=True)
+        self.assertEqual(aside.status_code, 200)
         stale = self.record({"reconcile": dict(body, token=shown["token"])}, "m365", as_sent=True)
         self.assertEqual(stale.status_code, 409)
         self.assertNotIn("workbook_data", stale.json())
@@ -570,9 +572,10 @@ class CorrectionTests(RecordsHttpCase):
         self.assertEqual(states(self.project, "m365", TENANT)["source"], "reconciled")
         self.assertFalse(results.summary(self.project)["m365"]["provisional"])
         # The same correction again keeps the record; a later version of it is compared again.
-        text = self.download(stored).content.decode("utf-8")
+        held = keep(self.project, "m365", ADMIN_RECORDS, same, self.user)
+        self.assertIsNotNone(held.reconciled_at)
+        text = self.download(held).content.decode("utf-8")
         self.assertEqual(json.loads(text.splitlines()[0])["corrected_from"], self.original.sha256)
-        self.assertIsNotNone(keep(self.project, "m365", ADMIN_RECORDS, same, self.user).reconciled_at)
         again = keep(self.project, "m365", ADMIN_RECORDS, self.corrected(text, " and one more line"), self.user)
         self.assertIsNone(again.reconciled_at)
         self.assertEqual(again.corrected_from, self.original.sha256)
