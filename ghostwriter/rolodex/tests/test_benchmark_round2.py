@@ -46,6 +46,7 @@ from ghostwriter.rolodex.models_benchmarks import BenchmarkCheck, BenchmarkCheck
 from ghostwriter.rolodex.scoring import benchmarks
 from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_benchmark_results import (
+    compare_files,
     made_up_titles,
     ADMIN_ROWS,
     AWS_RUN,
@@ -771,6 +772,8 @@ class CompanionFileNameTests(BenchmarkHttpCase):
             self.assertIn(f"IAM row {index + 1}", name)
 
     def test_two_tenants_whose_names_differ_by_case_each_get_their_own_files(self):
+        # A name of known length: a long one is cut to fit, and the cut is another test's subject.
+        type(self.project.client).objects.filter(pk=self.project.client_id).update(name="Example Health")
         for tenant, text in (("Contoso.test", "upper\n"), ("contoso.test", "lower\n")):
             keep(self.project, "m365", m365_name("5Entra", tenant), result_text(*ENTRA_ROWS))
             results.attach_external_details(self.project, "m365", DETAILS_NAME, text, run=tenant)
@@ -1069,13 +1072,24 @@ class SummaryCompletenessTests(TestCase):
             )
         check = BenchmarkCheck.objects.get(result_file__project=project, item_number="1.6")
         decide(project, check, "Compliant", "Verified in the console", platform="aws")
+        # Every check decided and every area held is still a draft: nobody has compared the files.
+        draft = [str(cell) for cell in summary_cells(self.workbook(project, "Amazon"))]
+        self.assertTrue(any(cell.startswith("Status: DRAFT") for cell in draft))
+        self.assertIn(
+            "Result files: Not verified: 5 result file(s) not compared with the script's file; their counts are "
+            "provisional",
+            draft,
+        )
+        compare_files(project)
         content = self.workbook(project, "Amazon")
         self.assertEqual(completeness(content)["Checks with a final status"], 7)
         cells = [str(cell) for cell in summary_cells(content)]
         self.assertIn("Status: FINAL", cells)
         self.assertIn("Checks decided: Yes: all 7", cells)
         self.assertIn("Coverage: Every area has its result file", cells)
-        self.assertIn("Result files: Every row is a check the benchmark's script writes, read with no doubt", cells)
+        self.assertIn(
+            "Result files: 5 result file(s) compared with the script's file by an assessor, row by row", cells
+        )
         self.assertFalse(any(cell.startswith("DRAFT") or "No result file" in cell for cell in cells))
         self.assertEqual(chart_titles(content), ["Compliance Status", "Compliance by Area"])
         sheet = load_workbook(io.BytesIO(content))["ExecSummary"]

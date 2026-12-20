@@ -30,7 +30,12 @@ from ghostwriter.rolodex import benchmark_catalog as catalog
 from ghostwriter.rolodex import benchmark_results as results
 from ghostwriter.rolodex import option_cards, views_benchmarks
 from ghostwriter.rolodex.models import Project
-from ghostwriter.rolodex.models_benchmarks import BenchmarkCheck, BenchmarkCheckEvent, BenchmarkResultFile
+from ghostwriter.rolodex.models_benchmarks import (
+    BenchmarkCheck,
+    BenchmarkCheckEvent,
+    BenchmarkCoverageNote,
+    BenchmarkResultFile,
+)
 from ghostwriter.rolodex.scoring import benchmarks
 from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_ca_remediation import answers_for
@@ -98,10 +103,97 @@ class AnyTitle(dict):
         return _OnAnyList()
 
 
-def made_up_titles():
-    """Patch the scripts' lists so that every numbered title is on them. Returns the patcher."""
+class _Patches:
+    """Several patchers started and stopped as one."""
 
-    return mock.patch.object(results, "known_checks", lambda platform, benchmark: AnyTitle())
+    def __init__(self, *patchers):
+        self.patchers = patchers
+
+    def start(self):
+        for patcher in self.patchers:
+            patcher.start()
+
+    def stop(self):
+        for patcher in reversed(self.patchers):
+            patcher.stop()
+
+
+def made_up_titles():
+    """Patch the scripts' lists so that every numbered title is on them, in any area. Returns the patcher."""
+
+    return _Patches(
+        mock.patch.object(results, "known_checks", lambda platform, benchmark: AnyTitle()),
+        mock.patch.object(results, "area_section", lambda platform, benchmark, area: ""),
+    )
+
+
+def page_body(project, platform, body):
+    """A request to the records view as a page just loaded would send it.
+
+    The page hands back the value it was shown for the file, the area or
+    the benchmark, and says the rows were compared. Tests about stale pages
+    pass their own ``token``; a body that is not in the form the page sends
+    is left as it is.
+    """
+
+    reconcile, coverage = body.get("reconcile"), body.get("coverage")
+    if isinstance(reconcile, dict) and "token" not in reconcile and isinstance(reconcile.get("file"), int):
+        reconcile = dict(reconcile)
+        stored = BenchmarkResultFile.objects.filter(pk=reconcile["file"]).first()
+        if stored is not None:
+            reconcile["token"] = results.file_token(stored)
+        if reconcile.get("reset") is not True:
+            reconcile.setdefault("compared", True)
+        return dict(body, reconcile=reconcile)
+    if isinstance(coverage, dict) and "token" not in coverage and isinstance(coverage.get("run"), str):
+        coverage = dict(coverage)
+        run, benchmark, area = coverage.get("run"), coverage.get("benchmark"), coverage.get("area") or ""
+        files = list(BenchmarkResultFile.objects.filter(project=project, platform=platform, run=run))
+        record = None
+        if files and isinstance(benchmark, str) and isinstance(area, str):
+            record = BenchmarkCoverageNote.objects.filter(
+                project=project,
+                platform=platform,
+                run=run,
+                benchmark=benchmark,
+                area=area,
+                run_generation=files[0].run_generation,
+            ).first()
+            coverage["token"] = results.coverage_token(files, benchmark, area, record)
+        elif isinstance(benchmark, str) and isinstance(area, str):
+            coverage["token"] = results.coverage_token([], benchmark, area, None)
+        return dict(body, coverage=coverage)
+    return body
+
+
+def run_removal(project, platform, run):
+    """What the card sends to remove every file of a tenant or account, as it stands now."""
+
+    files = BenchmarkResultFile.objects.filter(project=project, platform=platform, run=run)
+    return {"run": run, "token": results.run_token(files)}
+
+
+def compare_files(project, user=None, platform=None, skip=()):
+    """Record, for every result file that needs it, that it was compared with the script's file.
+
+    What an analyst does before a workbook is final: each row in doubt is
+    settled first, so this is for files whose rows are all checks.
+    """
+
+    files = BenchmarkResultFile.objects.filter(project=project)
+    if platform:
+        files = files.filter(platform=platform)
+    for stored in files.exclude(pk__in=list(skip)):
+        if results.needs_record(stored) and not stored.reconciled_at:
+            results.reconcile_file(
+                project,
+                stored.platform,
+                stored.pk,
+                "Compared with the script's file, row by row.",
+                rows=results.kept_rows(stored),
+                compared=True,
+                user=user,
+            )
 
 
 _titles = made_up_titles()
@@ -138,9 +230,9 @@ def cloud_project(**scope):
 def keep(project, platform, name, text, user=None, encoding="utf-8"):
     raw = text if isinstance(text, bytes) else text.encode(encoding)
     match = catalog.match_file(catalog.get_platform(platform), name)
-    return results.store_result_file(
-        project, match, results.parse_result_file(raw), file_name=name, sha256=results.file_digest(raw), user=user
-    )
+    parsed = results.parse_upload(raw, name, match)
+    digest = results.file_digest(raw)
+    return results.store_result_file(project, match, parsed, file_name=name, sha256=digest, user=user)
 
 
 def rebuilt(project):

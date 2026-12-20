@@ -7,6 +7,9 @@ a summary of the counts in ``data_artifacts`` for the cards and the scores
 (:mod:`ghostwriter.rolodex.benchmark_results`).
 """
 
+# Standard Libraries
+import uuid
+
 # Django Imports
 from django.db import models
 from django.utils import timezone
@@ -27,6 +30,8 @@ FINAL_STATUSES = (STATUS_COMPLIANT, STATUS_NOT_COMPLIANT, STATUS_NA)
 # text of another check's details that the file's layout made look like a row.
 # The row is kept, with who set it aside and why, and is on no tab and in no count.
 STATUS_SET_ASIDE = "Not a check"
+# What a script writes in Details when it moved the text to a file of its own.
+EXTERNAL_MARKER = "See external results"
 # Everything an analyst can record against a row.
 DECISION_STATUSES = FINAL_STATUSES + (STATUS_SET_ASIDE,)
 
@@ -43,6 +48,18 @@ LIST_NONE = "none"
 # Why one row is not taken as a check of the list.
 DOUBT_UNLISTED = "unlisted"
 DOUBT_REPEATED = "repeated"
+# Its title is a check of the benchmark, of another area than the file's.
+DOUBT_AREA = "other area"
+
+# How a result file is written.
+# The scripts' own layout: tab-separated text whose Details are not escaped.
+# Nothing in such a file says for certain where one check ends and the next
+# begins, so it is never relied on as read: an analyst compares it with the
+# script's file and records that.
+FORMAT_TEXT = ""
+# One record a line, each a whole check, with a count of them in the header
+# (:func:`ghostwriter.rolodex.benchmark_results.parse_records_text`).
+FORMAT_RECORDS = "records"
 
 EVENT_SET = "set"
 EVENT_CHANGED = "changed"
@@ -65,6 +82,8 @@ EVENT_RECONCILED = "reconciled"
 EVENT_COVERAGE = "coverage"
 # Entries of the history were written to a file and removed, by an administrator.
 EVENT_ARCHIVED = "archived"
+# A result file written by a person, as a correction of one the scripts wrote, was stored.
+EVENT_CORRECTION = "correction"
 EVENT_ACTIONS = (
     EVENT_SET,
     EVENT_CHANGED,
@@ -77,6 +96,7 @@ EVENT_ACTIONS = (
     EVENT_RECONCILED,
     EVENT_COVERAGE,
     EVENT_ARCHIVED,
+    EVENT_CORRECTION,
 )
 
 
@@ -113,6 +133,23 @@ class BenchmarkResultFile(models.Model):
     # can write (``LIST_*``). Empty on a file stored before that was looked
     # at: nothing is known about such a file's rows, and it says so.
     list_state = models.CharField(max_length=16, blank=True)
+    # How the file is written (``FORMAT_*``), and what its header says wrote it.
+    source_format = models.CharField(max_length=16, blank=True)
+    producer = models.CharField(max_length=200, blank=True)
+    # For a file a person wrote as a correction: the digest of the result
+    # file it corrects. Such a file says what its author read, so it is
+    # relied on only once an analyst has recorded the comparison.
+    corrected_from = models.CharField(max_length=64, blank=True)
+    # This stored file, and no other: a new value every time a file is
+    # stored, also when the same bytes are stored again. Never used twice.
+    generation = models.UUIDField(default=uuid.uuid4, editable=False)
+    # The results a tenant or account holds, from its first file to the
+    # removal of its last. Every file of one tenant or account carries the
+    # same value; results uploaded after all were removed carry a new one.
+    run_generation = models.UUIDField(default=uuid.uuid4, editable=False)
+    # Counts every change to the file's rows or to what is recorded about
+    # it. What a page was shown is told from what is held by this.
+    revision = models.PositiveIntegerField(default=0)
 
     class Meta:
         ordering = ["platform", "run", "benchmark", "id"]
@@ -174,6 +211,13 @@ class BenchmarkCheck(models.Model):
     prior_note = models.TextField(blank=True)
     prior_by = models.CharField(max_length=150, blank=True)
     prior_at = models.DateTimeField(null=True, blank=True)
+    # The decision was made, and said to be made, without the check's
+    # long-details file: it rests on other evidence, named in its note.
+    review_without_details = models.BooleanField(default=False)
+    # Counts every change to the row: a decision set, changed or taken off,
+    # an earlier decision offered, a long-details file kept. It only goes
+    # up, so a value seen once never comes back for the same row.
+    revision = models.PositiveIntegerField(default=0)
 
     class Meta:
         ordering = ["result_file_id", "position"]
@@ -189,12 +233,35 @@ class BenchmarkCheck(models.Model):
         return self.script_status in REVIEWABLE_STATUSES
 
     @property
+    def details_unattributed(self) -> bool:
+        """A long-details file is held that was never tied to this check.
+
+        It was kept before files were tied to one check, on its name alone,
+        and has no digest. Whose file it is was never recorded.
+        """
+
+        return bool(self.external_usable) and not self.external_sha256 and self.details == EXTERNAL_MARKER
+
+    @property
+    def decision_untrusted(self) -> bool:
+        """The decision held was made while a file of unknown attribution stood for the check's details.
+
+        Nothing says the decision was made on this check's own evidence, so
+        it is not the check's status. One made expressly without the file
+        (``review_without_details``) rests on other evidence and stands.
+        """
+
+        return (
+            self.review_status in FINAL_STATUSES and self.details_unattributed and not self.review_without_details
+        )
+
+    @property
     def final_status(self) -> str:
         """The status the workbook shows: the analyst's where there is one, else the script's."""
 
         if self.review_status == STATUS_SET_ASIDE:
             return STATUS_SET_ASIDE
-        if self.reviewable and self.review_status in FINAL_STATUSES:
+        if self.reviewable and self.review_status in FINAL_STATUSES and not self.decision_untrusted:
             return self.review_status
         return self.script_status
 
@@ -268,6 +335,13 @@ class BenchmarkCoverageNote(models.Model):
     note = models.TextField()
     by = models.CharField(max_length=150, blank=True)
     at = models.DateTimeField(default=timezone.now)
+    # The results the record was made for (``BenchmarkResultFile.run_generation``).
+    # A record is read only for those: results uploaded under the same name
+    # after all were removed are other results. Empty on a record whose
+    # results were gone before this was kept.
+    run_generation = models.UUIDField(null=True, blank=True, editable=False)
+    # Counts every time the record is written.
+    revision = models.PositiveIntegerField(default=0)
 
     class Meta:
         ordering = ["platform", "run", "benchmark", "area"]

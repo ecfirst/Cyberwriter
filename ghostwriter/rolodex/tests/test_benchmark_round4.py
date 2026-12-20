@@ -61,6 +61,7 @@ from ghostwriter.rolodex.tests.test_benchmark_results import (
     rebuilt,
     result_text,
     row,
+    run_removal,
     upload,
 )
 from ghostwriter.rolodex.tests.test_benchmark_round2 import BenchmarkHttpCase, decide, sheet_text
@@ -274,15 +275,24 @@ class ListedRowsTests(RecordsHttpCase):
     def listed(self, platform="m365", **params):
         return self.http.get(self.url("checks", platform), dict({"state": "all"}, **params)).json()
 
-    def test_a_file_of_the_scripts_checks_needs_nobody(self):
+    def test_a_file_of_the_scripts_checks_is_still_not_verified_as_read(self):
         stored = self.store(row(CLOUD_ONLY, "Compliant", "ok"), row(GLOBAL_ADMINS, "Not-Compliant", "5 admins"))
         self.assertEqual((stored.list_state, stored.parse_notes), ("listed", {}))
-        self.assertTrue(results.file_settled(stored))
+        # Every row a check of the list, nothing noted: the layout still does not say where a row ends.
+        self.assertTrue(results.needs_record(stored))
+        self.assertFalse(results.file_settled(stored))
         held = self.summary()
-        self.assertEqual((held["compliant"], held["not_compliant"], held["unreconciled_files"]), (1, 1, 0))
-        self.assertEqual(states(self.project, "m365", TENANT)["source"], "clean")
-        self.assertEqual(self.reconcile(stored, 2).status_code, 400)
-        self.assertEqual(self.preview("m365")["files"], [])
+        self.assertEqual((held["compliant"], held["not_compliant"], held["unreconciled_files"]), (1, 1, 1))
+        self.assertTrue(held["provisional"])
+        self.assertEqual(states(self.project, "m365", TENANT)["source"], "unreconciled")
+        (entry,) = self.preview("m365")["files"]
+        self.assertEqual((entry["can_reconcile"], entry["reconciled"], entry["records"]), (True, False, False))
+        self.assertTrue(any("scripts' own layout" in line for line in entry["notes"]))
+        self.assertEqual(self.reconcile(stored, 2).status_code, 200)
+        stored = BenchmarkResultFile.objects.get(pk=stored.pk)
+        self.assertTrue(results.file_settled(stored))
+        self.assertEqual(states(self.project, "m365", TENANT)["source"], "reconciled")
+        self.assertFalse(self.summary()["provisional"])
 
     def test_the_made_up_check_of_the_review_counts_as_nothing_and_holds_the_workbook_back(self):
         stored = self.store(row(CLOUD_ONLY, "Compliant", embedded(MADE_UP)), row(SHARED_MAILBOXES, "Compliant", "ok"))
@@ -304,7 +314,7 @@ class ListedRowsTests(RecordsHttpCase):
         project = rebuilt(self.project)
         card = project.workbook_data["cloud_config"]["platforms"]["m365"]
         self.assertEqual((card["pass"], card["unresolved"]), (1, 2))
-        self.assertTrue(any("cannot be relied on as they were read" in line for line in card["result_warnings"]))
+        self.assertTrue(any("1 result file(s) are not verified" in line for line in card["result_warnings"]))
         self.assertTrue(any("do not carry the title of a check" in line for line in card["result_warnings"]))
 
     def test_deciding_every_row_does_not_settle_the_file(self):
@@ -382,15 +392,19 @@ class ListedRowsTests(RecordsHttpCase):
         self.assertIn("[The record was taken back: a row of the file that was in doubt", taken_back.note)
         self.assertIn("Counted the checks in the script's file.", taken_back.note)
 
-    def test_only_a_row_that_is_no_check_of_the_list_can_be_set_aside(self):
+    def test_any_row_of_a_file_in_the_scripts_layout_can_be_set_aside_and_none_can_be_restated(self):
         self.store(row(CLOUD_ONLY, "Compliant", "ok"), row(PUBLIC_GROUPS, "Unknown", "Evidence needed"))
-        for number in ("1.1.1", "1.2.1"):
-            refused = self.review(of(self.project, number), "Not a check", note="Not wanted")
-            self.assertEqual(refused.status_code, 400, number)
-            self.assertIn("carries the title of one", refused.json()["error"])
         payload = {check["item_number"]: check["can_set_aside"] for check in self.listed()["checks"]}
-        self.assertEqual(payload, {"1.1.1": False, "1.2.1": False})
+        self.assertEqual(payload, {"1.1.1": True, "1.2.1": True})
+        # A status the script decided is still not an analyst's to change.
+        refused = self.review(of(self.project, "1.1.1"), "Not-Compliant", note="Looked again")
+        self.assertEqual(refused.status_code, 400)
         self.assertEqual(actions(self.project), [])
+        # Saying a row is no check is another thing: it takes the row out, with who and why.
+        answer = self.review(of(self.project, "1.1.1"), "Not a check", note="Text of 1.2.1")
+        self.assertEqual(answer.status_code, 200)
+        self.assertEqual(of(self.project, "1.1.1").final_status, "Not a check")
+        self.assertEqual(self.summary()["compliant"], 0)
 
     def test_a_row_set_aside_is_not_written_to_the_workbook_and_takes_no_row_number(self):
         self.send(
@@ -437,8 +451,10 @@ class ListedRowsTests(RecordsHttpCase):
             self.project, "gcp", [{"check": second.pk, "status": "Not a check", "note": "Text of 1.1"}], self.user
         )
         with self.assertRaises(results.ResultFileError):
-            results.reconcile_file(self.project, "gcp", stored.pk, "Counted", rows=2, user=self.user)
-        results.reconcile_file(self.project, "gcp", stored.pk, "Counted 1 check", rows=1, user=self.user)
+            results.reconcile_file(self.project, "gcp", stored.pk, "Counted", rows=2, compared=True, user=self.user)
+        results.reconcile_file(
+            self.project, "gcp", stored.pk, "Counted 1 check", rows=1, compared=True, user=self.user
+        )
         self.assertEqual(states(self.project, "gcp", GCP_RUN)["source"], "reconciled")
         held = results.summary(self.project)["gcp"]
         self.assertEqual((held["compliant"], held["not_compliant"], held["unreconciled_files"]), (1, 0, 0))
@@ -790,7 +806,7 @@ class DecisionRevisionTests(BenchmarkHttpCase):
         token = results.check_token(of(self.project, "1.1.1"))
         self.decision(status="N/A", note="None in use")
         self.assertEqual(token, results.check_token(of(self.project, "1.1.1")))
-        self.assertEqual(len(results.decision_revision(self.check())), 64)
+        self.assertEqual(len(before), 32)
 
     def test_a_reset_with_no_token_is_refused_and_changes_nothing(self):
         self.assertEqual(self.decision().status_code, 200)
@@ -897,7 +913,7 @@ class CoverageLifecycleTests(RecordsHttpCase):
     def test_removing_the_whole_run_retires_its_record_and_the_same_name_starts_clean(self):
         self.assertEqual(self.cover().status_code, 200)
         self.assertEqual(self.states()["coverage"], "recorded")
-        body = json.dumps({"run": AWS_RUN})
+        body = json.dumps(run_removal(self.project, "aws", AWS_RUN))
         answer = self.http.post(self.url("files_remove", "aws"), body, content_type="application/json")
         self.assertEqual(answer.status_code, 200, answer.content)
         self.assertEqual(self.notes(), [])
@@ -1024,9 +1040,17 @@ class CoverageLifecycleTests(RecordsHttpCase):
             by="someone",
         )
         self.assertEqual(self.cover().status_code, 404)
-        self.assertEqual(self.cover(reset=True, note=None).status_code, 200)
+        # It is read for nothing, and there is no area to take it back from: it is removed as the
+        # record it is, by its id and as the page showed it.
+        (leftover,) = results.leftover_coverage(self.project, "aws")
+        self.assertEqual(self.cover(reset=True, note=None).status_code, 404)
+        stale = {"coverage": {"record": leftover.pk, "token": "0" * 32, "reset": True}}
+        self.assertEqual(self.record(stale, as_sent=True).status_code, 409)
+        self.assertEqual(len(self.notes()), 1)
+        fresh = {"coverage": {"record": leftover.pk, "token": results.record_token(leftover), "reset": True}}
+        self.assertEqual(self.record(fresh, as_sent=True).status_code, 200)
         self.assertEqual(self.notes(), [])
-        self.assertIn("[The record was taken back.]", actions(self.project, "coverage")[-1].note)
+        self.assertIn("[Record retired: it was recorded for results that are no longer held", self.retired()[-1].note)
 
     def test_a_removal_that_cannot_log_the_retired_record_removes_nothing(self):
         self.cover()
@@ -1034,9 +1058,8 @@ class CoverageLifecycleTests(RecordsHttpCase):
         with mock.patch.object(results, "MAX_PROJECT_EVENTS", events), mock.patch.object(
             results, "MAX_REMOVAL_EVENTS_RESERVE", 0
         ):
-            answer = self.http.post(
-                self.url("files_remove", "aws"), json.dumps({"run": AWS_RUN}), content_type="application/json"
-            )
+            body = json.dumps(run_removal(self.project, "aws", AWS_RUN))
+            answer = self.http.post(self.url("files_remove", "aws"), body, content_type="application/json")
         self.assertEqual(answer.status_code, 413)
         self.assertEqual(BenchmarkResultFile.objects.filter(project=self.project).count(), 4)
         self.assertEqual(len(self.notes()), 1)
@@ -1064,7 +1087,7 @@ class CoverageLifecycleTests(RecordsHttpCase):
             self.user,
         )
         before = results.stored_bytes(self.project)
-        results.reconcile_file(self.project, "aws", stored.pk, "y" * 300, rows=0, user=self.user)
+        results.reconcile_file(self.project, "aws", stored.pk, "y" * 300, rows=0, compared=True, user=self.user)
         self.assertEqual(results.stored_bytes(self.project), before + 300)
 
     def test_a_note_that_does_not_fit_is_refused_and_nothing_is_saved(self):
@@ -1094,7 +1117,7 @@ class CoverageLifecycleTests(RecordsHttpCase):
             results, "MAX_RUN_TEXT_BYTES", results.stored_bytes(self.project, platform="aws", run=AWS_RUN) + 3
         ):
             with self.assertRaises(results.ResultFileError) as raised:
-                results.reconcile_file(self.project, "aws", stored.pk, "four", rows=0, user=self.user)
+                results.reconcile_file(self.project, "aws", stored.pk, "four", rows=0, compared=True, user=self.user)
             self.assertEqual(raised.exception.status, 413)
         self.assertIsNone(BenchmarkResultFile.objects.get(pk=stored.pk).reconciled_at)
 

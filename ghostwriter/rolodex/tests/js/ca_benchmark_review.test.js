@@ -174,7 +174,8 @@ test('a file kept before files were tied to one check is still owed', () => {
 
 test('a result file read with doubt says whether it was compared with the script\u2019s', () => {
   assert.equal(review.fileLine(null), '');
-  assert.equal(review.fileLine({reconciled: false}), 'Not yet compared with the file the script wrote.');
+  assert.equal(
+    review.fileLine({reconciled: false}), 'Not verified: not yet compared with the file the script wrote.');
   assert.equal(
     review.fileLine({
       reconciled: true,
@@ -233,4 +234,71 @@ test('a comparison is recorded with the analyst\u2019s own count of the script\u
   );
   // A file read by an earlier version is uploaded again: no comparison settles it.
   assert.equal(review.fileLine({can_reconcile: false, reconciled: true}), 'Not verified.');
+});
+
+test('a row of another area than its file is said to be so', () => {
+  assert.match(review.listLine({list_doubt: 'other area'}), /another area of the benchmark/);
+});
+
+test('a comparison is sent with the tick, the count and what the page showed for the file', () => {
+  const file = {id: 7, token: 'abc'};
+  assert.match(review.reconcileBody(file, 'Compared', 3, false).error, /A count alone is not that/);
+  assert.deepEqual(review.reconcileBody(file, 'Compared', 3, true), {
+    body: {reconcile: {file: 7, note: 'Compared', rows: 3, compared: true, token: 'abc'}},
+  });
+});
+
+test('a coverage record is sent with what the preview showed for the area', () => {
+  const gap = {benchmark: 'foundations', area: 'networking', token: 't1', label: 'Networking'};
+  assert.deepEqual(review.coverageBody('Run A', gap, 'Not purchased'), {
+    coverage: {run: 'Run A', benchmark: 'foundations', area: 'networking', token: 't1', note: 'Not purchased'},
+  });
+  assert.deepEqual(review.coverageBody('Run A', gap, null), {
+    coverage: {run: 'Run A', benchmark: 'foundations', area: 'networking', token: 't1', reset: true},
+  });
+});
+
+test('the rows a file was read as are listed for the comparison', () => {
+  assert.equal(review.rowsLine(null), '');
+  assert.equal(review.rowsLine({rows: []}), '');
+  const file = {
+    rows: [
+      {number: '1.1.1', status: 'Not-Compliant', set_aside: false},
+      {number: '1.1.2', status: 'Compliant', set_aside: true},
+      {number: '', status: 'Unknown', set_aside: false},
+    ],
+    rows_total: 5,
+  };
+  assert.equal(
+    review.rowsLine(file),
+    'Rows read from this file (1 set aside): 1.1.1 Not-Compliant; 1.1.2 Compliant [set aside]; ' +
+      '(no number) Unknown \u2026 and 2 more, in All checks.'
+  );
+});
+
+test('a decision held on a file of unknown attribution is said to be held, and is never unchanged', () => {
+  assert.equal(review.heldLine({review_status: 'Compliant'}), '');
+  const check = {
+    id: 3,
+    reviewable: true,
+    review_status: 'Compliant',
+    review_note: 'Approved apps only',
+    reviewed_by: 'earlier.analyst',
+    decision_untrusted: true,
+    wants_details_file: true,
+    has_details_file: true,
+    details_unverified: true,
+    evidence: 'e1',
+  };
+  assert.match(review.heldLine(check), /held and is not the check\u2019s status/);
+  const statuses = ['Compliant', 'Not-Compliant', 'N/A'];
+  // The same status and note are not "nothing changed": the decision has to be made again.
+  assert.match(review.reviewEntry(check, 'Compliant', 'Approved apps only', statuses, false).error, /other evidence/);
+  assert.deepEqual(review.reviewEntry(check, 'Compliant', 'Approved apps only', statuses, true).entry, {
+    check: 3,
+    status: 'Compliant',
+    note: 'Approved apps only',
+    evidence: 'e1',
+    without_details: true,
+  });
 });

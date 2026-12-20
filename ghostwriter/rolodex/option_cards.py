@@ -80,6 +80,7 @@ CARD_ACTIONS = {
 BENCHMARK_ACTIONS = {
     "benchmark_files": "rolodex:project_benchmark_files",
     "benchmark_files_remove": "rolodex:project_benchmark_files_remove",
+    "benchmark_file_records": "rolodex:project_benchmark_file_records",
     "benchmark_checks": "rolodex:project_benchmark_checks",
     "benchmark_reviews": "rolodex:project_benchmark_reviews",
     "benchmark_records": "rolodex:project_benchmark_records",
@@ -329,8 +330,8 @@ def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> L
         unreconciled = int(results.get("unreconciled_files") or 0) - unchecked
         if unreconciled > 0:
             missing.append(
-                f"{platform.label} benchmark: {unreconciled} result file(s) read with doubt and not compared "
-                "with the script's file"
+                f"{platform.label} benchmark: {unreconciled} result file(s) not compared with the script's "
+                "file, so the counts are provisional"
             )
         doubtful = int(results.get("doubtful_checks") or 0)
         if doubtful:

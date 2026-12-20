@@ -347,6 +347,8 @@ class CloudBenchmarkTests(SimpleTestCase):
                 # Typed on the card: no result file is uploaded.
                 "source": "typed",
                 "unresolved": None,
+                # Counts read from result files nobody has verified are provisional. These were typed.
+                "provisional": False,
             },
         )
         azure = values["benchmarks"][1]

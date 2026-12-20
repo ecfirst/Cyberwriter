@@ -4,7 +4,9 @@
  *
  *  - Review checks: the checks a script left Unknown or Manual, each given a
  *    final status and a note saying what it rests on. A check the script
- *    decided is shown and cannot be changed.
+ *    decided is shown and cannot be changed. A result file in the scripts'
+ *    own layout is compared here with the file the script wrote, row by
+ *    row: a row that is no check is set aside, and the comparison recorded.
  *  - Preview report: the summary and every tab of the workbook, as the
  *    supplemental documents will hold them.
  *
@@ -39,7 +41,9 @@
   function reviewEntry(check, chosen, note, finalStatuses, withoutDetails) {
     var status = String(chosen || '');
     var text = String(note || '').trim();
-    var unchanged = status === String(check.review_status || '') && text === String(check.review_note || '');
+    // A decision that is held, not the check's status, is never "unchanged": it has to be made again.
+    var unchanged = status === String(check.review_status || '') && text === String(check.review_note || '') &&
+      !check.decision_untrusted;
     if (unchanged) { return {skip: true}; }
     if (!status) {
       // Taking a decision off is a change like any other: it says what the
@@ -97,9 +101,12 @@
    */
   function listLine(check) {
     if (!check || !check.list_doubt) { return ''; }
-    var why = check.list_doubt === 'repeated'
-      ? 'Another row of this file carries the same CIS number, and a script writes each check once.'
-      : 'This row does not carry the title of a check the benchmark\u2019s script writes.';
+    var why = 'This row does not carry the title of a check the benchmark\u2019s script writes.';
+    if (check.list_doubt === 'repeated') {
+      why = 'Another row of this file carries the same CIS number, and a script writes each check once.';
+    } else if (check.list_doubt === 'other area') {
+      why = 'This row carries the title of a check of another area of the benchmark than this file\u2019s.';
+    }
     return why + ' It may be text of the check before it. Decide it if it is a check; set it aside if it is not.';
   }
 
@@ -143,11 +150,52 @@
     };
   }
 
-  /* A result file the reader was unsure of, as one sentence about where it stands. */
+  /**
+   * A decision that is held because the file standing for the check's
+   * details was never tied to the check, as a sentence, or ''.
+   */
+  function heldLine(check) {
+    if (!check || !check.decision_untrusted) { return ''; }
+    return 'Decided as ' + check.review_status + (check.reviewed_by ? ' by ' + check.reviewed_by : '') +
+      ' while a long-details file was held that was never tied to this check. The decision is held and is ' +
+      'not the check\u2019s status: attach the check\u2019s file and decide it again, or tick that the ' +
+      'decision rests on other evidence and save it.';
+  }
+
+  /* The rows a file was read as, for holding against the script's file: "1.1.1 Compliant; 1.1.2 ...". */
+  function rowsLine(file) {
+    var rows = (file && file.rows) || [];
+    if (!rows.length) { return ''; }
+    var kept = rows.filter(function (row) { return !row.set_aside; });
+    var total = typeof file.rows_total === 'number' ? file.rows_total : rows.length;
+    var text = rows.map(function (row) {
+      return (row.number || '(no number)') + ' ' + row.status + (row.set_aside ? ' [set aside]' : '');
+    }).join('; ');
+    var more = total > rows.length ? ' \u2026 and ' + (total - rows.length) + ' more, in All checks.' : '';
+    var aside = rows.length - kept.length;
+    return 'Rows read from this file' + (aside ? ' (' + aside + ' set aside)' : '') + ': ' + text + more;
+  }
+
+  /* What recording a comparison sends, or why it cannot be sent. */
+  function reconcileBody(file, note, rows, compared) {
+    if (!compared) {
+      return {error: 'Tick that each row was compared with the script\u2019s file. A count alone is not that.'};
+    }
+    return {body: {reconcile: {file: file.id, note: note, rows: rows, compared: true, token: file.token}}};
+  }
+
+  /* What a coverage record sends for an area or benchmark the preview lists. */
+  function coverageBody(run, entry, note) {
+    var coverage = {run: run, benchmark: entry.benchmark, area: entry.area, token: entry.token};
+    if (note === null) { coverage.reset = true; } else { coverage.note = note; }
+    return {coverage: coverage};
+  }
+
+  /* A result file that cannot be relied on as read, as one sentence about where it stands. */
   function fileLine(file) {
     if (!file) { return ''; }
     if (file.can_reconcile === false) { return 'Not verified.'; }
-    if (!file.reconciled) { return 'Not yet compared with the file the script wrote.'; }
+    if (!file.reconciled) { return 'Not verified: not yet compared with the file the script wrote.'; }
     var counted = typeof file.reconciled_rows === 'number' ? ' (' + file.reconciled_rows + ' checks counted)' : '';
     return 'Compared with the file the script wrote' +
       (file.reconciled_by ? ' by ' + file.reconciled_by : '') +
@@ -191,6 +239,10 @@
     detailsOwed: detailsOwed,
     fileLine: fileLine,
     listLine: listLine,
+    heldLine: heldLine,
+    rowsLine: rowsLine,
+    reconcileBody: reconcileBody,
+    coverageBody: coverageBody,
     recordCount: recordCount,
     SET_ASIDE: SET_ASIDE,
     recordNote: recordNote,
@@ -311,9 +363,10 @@
   /*
    * A button that opens a note box. Nothing is recorded without a note
    * saying what the record rests on. With countLabel a number is asked
-   * for as well. send(note, rows) returns a promise.
+   * for as well, and with confirmLabel a tick. send(note, rows, ticked)
+   * returns a promise.
    */
-  function recordControl(label, placeholder, send, countLabel) {
+  function recordControl(label, placeholder, send, countLabel, confirmLabel) {
     var holder = el('div', 'mt-1');
     var open = button('btn btn-sm btn-outline-secondary', label, function () {
       open.style.display = 'none';
@@ -338,13 +391,30 @@
       count.setAttribute('aria-label', countLabel);
       count.style.maxWidth = '24rem';
     }
+    var confirmBox = null;
+    var confirmRow = null;
+    if (confirmLabel) {
+      confirmRow = el('div', 'form-check mb-1');
+      confirmBox = el('input', 'form-check-input');
+      confirmBox.type = 'checkbox';
+      recordControl.count = (recordControl.count || 0) + 1;
+      confirmBox.id = 'ca-benchmark-confirm-' + recordControl.count;
+      var confirmText = el('label', 'form-check-label', confirmLabel);
+      confirmText.setAttribute('for', confirmBox.id);
+      confirmRow.appendChild(confirmBox);
+      confirmRow.appendChild(confirmText);
+    }
     var save = button('btn btn-sm btn-primary mr-1', 'Record', function () {
       var checked = recordNote(note.value);
       var counted = count && !checked.error ? recordCount(count.value) : {};
       problem.textContent = checked.error || counted.error || '';
       if (checked.error || counted.error) { return; }
       save.disabled = true;
-      send(checked.note, counted.rows).catch(function (error) {
+      Promise.resolve().then(function () {
+        return send(checked.note, counted.rows, Boolean(confirmBox && confirmBox.checked));
+      }).then(function () {
+        save.disabled = false;
+      }, function (error) {
         save.disabled = false;
         problem.textContent = error.message || 'Unable to record that.';
       });
@@ -356,6 +426,7 @@
     });
     form.appendChild(note);
     if (count) { form.appendChild(count); }
+    if (confirmRow) { form.appendChild(confirmRow); }
     form.appendChild(problem);
     form.appendChild(save);
     form.appendChild(cancel);
@@ -468,6 +539,8 @@
       if (listed) { card.appendChild(el('div', 'alert alert-danger py-1 px-2 small mb-1', listed)); }
       var doubt = doubtLine(check);
       if (doubt) { card.appendChild(el('div', 'alert alert-warning py-1 px-2 small mb-1', doubt)); }
+      var held = heldLine(check);
+      if (held) { card.appendChild(el('div', 'alert alert-danger py-1 px-2 small mb-1', held)); }
       card.appendChild(preBlock(check.details, check.details_cut));
       if (check.text_cut) {
         card.appendChild(el('div', 'small text-muted',
@@ -603,6 +676,12 @@
       return postJson(options.urls.records, options.csrf(), body, 'Unable to record that.').then(function (data) {
         if (data.workbook_data) { state.saved = data; }
         return load().then(function () { say(done, 'success'); });
+      }, function (error) {
+        if (error.status !== 409) { throw error; }
+        // What the page showed is not what is held any more: show what is, and say why nothing was saved.
+        return load().then(function () {
+          say(error.message || 'This changed after the page was loaded. Nothing was saved.', 'danger');
+        });
       });
     }
 
@@ -610,6 +689,32 @@
      * What the reader was unsure of, then each file it was unsure of: who
      * compared it with the script's own file, or a way to record that.
      */
+    function drawLeftover(records, canEdit) {
+      if (!(records || []).length) { return; }
+      var box = el('div', 'alert alert-secondary py-2 small');
+      box.appendChild(el('div', 'font-weight-bold', 'Coverage records left by results that were removed'));
+      box.appendChild(el('div', null,
+        'These were recorded for result files that are no longer held. They are read for nothing: not by the ' +
+        'card, the preview or the workbook.'));
+      records.forEach(function (entry) {
+        var row = el('div', 'border-top mt-1 pt-1');
+        var words = el('div', null, [entry.run, entry.benchmark, entry.area].filter(Boolean).join(' \u2014 ') +
+          ': recorded as not part of the assessment' + (entry.by ? ' by ' + entry.by : '') +
+          (entry.at ? ' on ' + String(entry.at).slice(0, 10) : '') + (entry.note ? ': ' + entry.note : '.'));
+        words.style.whiteSpace = 'pre-wrap';
+        row.appendChild(words);
+        if (canEdit && options.urls.records) {
+          row.appendChild(button('btn btn-sm btn-link p-0', 'Remove this record', function () {
+            if (dirty() && !root.confirm(LEAVE_QUESTION)) { return; }
+            record({coverage: {record: entry.id, token: entry.token, reset: true}}, 'The record was removed.')
+              .catch(function (error) { say(error.message || 'Unable to record that.', 'danger'); });
+          }));
+        }
+        box.appendChild(row);
+      });
+      reading.appendChild(box);
+    }
+
     function drawReading(lines, files, canEdit) {
       clear(reading);
       if (!(lines || []).length && !(files || []).length) { return; }
@@ -628,21 +733,38 @@
         var where = el('div', file.reconciled ? 'text-success' : 'text-danger', fileLine(file));
         where.style.whiteSpace = 'pre-wrap';
         row.appendChild(where);
+        var read = rowsLine(file);
+        if (read && !file.reconciled) {
+          var rowsBox = el('div', 'text-muted text-break', read);
+          rowsBox.style.maxHeight = '8rem';
+          rowsBox.style.overflowY = 'auto';
+          row.appendChild(rowsBox);
+        }
         if (canEdit && options.urls.records) {
           if (file.reconciled) {
             row.appendChild(button('btn btn-sm btn-link p-0', 'Take that record back', function () {
               if (dirty() && !root.confirm(LEAVE_QUESTION)) { return; }
-              record({reconcile: {file: file.id, reset: true}}, 'The record was taken back.')
+              record({reconcile: {file: file.id, reset: true, token: file.token}}, 'The record was taken back.')
                 .catch(function (error) { say(error.message || 'Unable to record that.', 'danger'); });
             }));
           } else if (file.can_reconcile !== false) {
             // The count is the analyst's own, from the script's file. It is
             // not offered here: it has to agree with the rows kept as checks.
             row.appendChild(recordControl('Record that it was compared with the script\u2019s file',
-              'What was compared, and what was found (required)', function (note, rows) {
+              'What was compared, and what was found (required)', function (note, rows, compared) {
+                var sending = reconcileBody(file, note, rows, compared);
+                if (sending.error) { return Promise.reject(new Error(sending.error)); }
                 if (dirty() && !root.confirm(LEAVE_QUESTION)) { return Promise.reject(new Error('Not recorded.')); }
-                return record({reconcile: {file: file.id, note: note, rows: rows}}, 'The comparison was recorded.');
-              }, 'Checks in the script\u2019s file (count them there)'));
+                return record(sending.body, 'The comparison was recorded.');
+              }, 'Checks in the script\u2019s file (count them there)',
+              'Each row kept here (its number, title and status) was compared with the script\u2019s file.'));
+          }
+          if (!file.reconciled && !file.records && options.urls.fileRecords) {
+            // For rows that are wrong in a way setting one aside does not mend: two checks read as one.
+            var link = el('a', 'btn btn-sm btn-link p-0 mt-1',
+              'Download these rows as counted records, to correct by hand and upload in this file\u2019s place');
+            link.href = options.urls.fileRecords + queryString({file: file.id});
+            row.appendChild(link);
           }
         }
         box.appendChild(row);
@@ -684,6 +806,7 @@
       drawTabs(data.counts);
       drawRuns(data.runs);
       drawReading(data.reading_notes, data.files, data.can_edit);
+      drawLeftover(data.leftover_records, data.can_edit);
       clear(list);
       if (!data.checks.length) {
         list.appendChild(el('p', 'text-muted mb-0',
@@ -956,6 +1079,12 @@
         .then(function (data) {
           if (data.workbook_data) { state.saved = data; }
           return load(state.run);
+        }, function (error) {
+          if (error.status !== 409) { throw error; }
+          // The results or the record changed after this preview was loaded: show what is held now.
+          return load(state.run).then(function () {
+            message.textContent = error.message || 'This changed after the page was loaded. Nothing was saved.';
+          });
         });
     }
 
@@ -975,7 +1104,7 @@
         if (data.can_edit && options.urls.records) {
           row.appendChild(recordControl('Record that it was not part of this assessment',
             'Why it was not assessed (required)', function (note) {
-              return record({coverage: {run: data.run, benchmark: gap.benchmark, area: gap.area, note: note}});
+              return record(coverageBody(data.run, gap, note));
             }));
         }
         box.appendChild(row);
@@ -989,7 +1118,7 @@
         row.appendChild(words);
         if (data.can_edit && options.urls.records) {
           row.appendChild(button('btn btn-sm btn-link p-0', 'Take that record back', function () {
-            record({coverage: {run: data.run, benchmark: entry.benchmark, area: entry.area, reset: true}})
+            record(coverageBody(data.run, entry, null))
               .catch(function (error) { message.textContent = error.message || 'Unable to record that.'; });
           }));
         }
@@ -1028,6 +1157,10 @@
     detailsOwed: detailsOwed,
     fileLine: fileLine,
     listLine: listLine,
+    heldLine: heldLine,
+    rowsLine: rowsLine,
+    reconcileBody: reconcileBody,
+    coverageBody: coverageBody,
     recordCount: recordCount,
     recordNote: recordNote
   };

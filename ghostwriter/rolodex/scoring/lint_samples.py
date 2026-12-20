@@ -238,6 +238,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "failed_cis_refs": ["1.1.3", "5.2.2.1"],
                 "source": "files",
                 "unresolved": 12,
+                "provisional": True,
             },
             {
                 "platform": "azure",
@@ -253,9 +254,11 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "failed_cis_refs": [],
                 "source": "typed",
                 "unresolved": None,
+                "provisional": False,
             },
         ],
         "checked": 267,
+        "provisional_platforms": ["Microsoft 365"],
     },
     "system_config": {
         "cis_level": "1",

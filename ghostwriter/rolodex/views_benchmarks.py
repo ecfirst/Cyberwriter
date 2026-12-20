@@ -5,6 +5,12 @@ only while that option is in the project's scope. A view that changes
 anything needs edit access and takes the project's data lock, checking the
 access and the scope again once it holds it, as every other change to a
 project's data does. Files are read and checked before the lock is taken.
+
+The lock keeps two changes from running into each other. It does not say
+what the person who sent a change was looking at. So every change hands
+back the value the page showed for what it changes (a check's, a file's, a
+coverage record's), and one that was made on something else is refused
+with 409 and changes nothing.
 """
 
 # Standard Libraries
@@ -31,6 +37,7 @@ from ghostwriter.rolodex.models_benchmarks import (
     REVIEWABLE_STATUSES,
     STATUS_SET_ASIDE,
     BenchmarkCheck,
+    BenchmarkResultFile,
 )
 from ghostwriter.rolodex.option_cards import build_option_cards
 from ghostwriter.rolodex.option_uploads import UploadError, read_bounded
@@ -55,6 +62,8 @@ MAX_PAGE_SIZE = 200
 # How much of one check's text a page is sent. The workbook, or a file beside it, holds all of it.
 SHOWN_DETAIL_CHARS = 20000
 PREVIEW_ROWS_PER_AREA = 1000
+# How many rows of one file the review list names for a comparison with the script's file.
+MAX_FILE_ROWS_SHOWN = 400
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 ZIP_CONTENT_TYPE = "application/zip"
 
@@ -141,6 +150,9 @@ def check_payload(check, platform, unverified=frozenset()):
         "evidence": results.check_token(check, check.external_chars),
         "cis_controls": results.controls_for_display(check.cis_controls),
         "review_status": check.review_status,
+        # Made while a file of unknown attribution stood for the check's
+        # details: held, and not the check's status.
+        "decision_untrusted": check.decision_untrusted,
         "review_note": check.review_note,
         "reviewed_by": check.reviewed_by,
         "reviewed_at": check.reviewed_at.isoformat() if check.reviewed_at else None,
@@ -272,7 +284,7 @@ class BenchmarkFilesUpload(BenchmarkView):
                 if check_id is not None:
                     raise results.ResultFileError("A check's long details are a .txt file.")
                 match = catalog.match_file(platform, name)
-                parsed = results.parse_result_file(raw)
+                parsed = results.parse_upload(raw, name, match)
                 held_checks += len(parsed.checks)
                 if held_checks > results.MAX_PROJECT_CHECKS:
                     raise results.ResultFileError(
@@ -283,6 +295,15 @@ class BenchmarkFilesUpload(BenchmarkView):
                 refused.append({"file": name, "reason": str(exc)})
             except (results.ResultFileError, UploadError) as exc:
                 refused.append({"file": name, "reason": str(exc)})
+        # The same results sent in both layouts: the counted records are the ones kept.
+        as_records = {match for _name, match, parsed, _digest in parsed_files if parsed.source_format}
+        for entry in list(parsed_files):
+            name, match, parsed, _digest = entry
+            if not parsed.source_format and match in as_records:
+                parsed_files.remove(entry)
+                skipped.append(
+                    {"file": name, "reason": "The same results were sent as counted records, which are the ones kept."}
+                )
         if not parsed_files and not external_files:
             return JsonResponse(
                 {"error": "None of the files could be used.", "refused": refused, "skipped": skipped}, status=400
@@ -305,9 +326,9 @@ class BenchmarkFilesUpload(BenchmarkView):
                     "file": name,
                     "run": match.run,
                     "checks": len(parsed.checks),
-                    # What the reader was unsure of is kept with the file as
-                    # well: the card and the review show it after this answer is gone.
-                    "notes": parsed.warnings + results.carry_notes(getattr(stored, "carry", {})),
+                    # What cannot be relied on is kept with the file as well:
+                    # the card and the review show it after this answer is gone.
+                    "notes": results.file_note_lines(stored) + results.carry_notes(getattr(stored, "carry", {})),
                 }
             )
         # A long-details file sent with the results of one tenant or account is that one's.
@@ -351,7 +372,11 @@ class BenchmarkFilesUpload(BenchmarkView):
 
 
 class BenchmarkFilesRemove(BenchmarkView):
-    """Remove one result file, or every file of a run."""
+    """Remove one result file (``{"file": id}``), or every file of a run (``{"run": ..., "token": ...}``).
+
+    ``token`` is the value the card showed for the run's files. Without
+    it, or with one that is not the value now, nothing is removed (409).
+    """
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
@@ -363,6 +388,9 @@ class BenchmarkFilesRemove(BenchmarkView):
             return JsonResponse({"error": "The request is not in the form the page sends."}, status=400)
         file_id = payload.get("file")
         run = results.clean_run(payload.get("run")) if isinstance(payload.get("run"), str) else None
+        token = payload.get("token")
+        if token is not None and not isinstance(token, str):
+            return JsonResponse({"error": "The request is not in the form the page sends."}, status=400)
         if file_id is not None and (isinstance(file_id, bool) or not isinstance(file_id, int)):
             return JsonResponse({"error": "The request is not in the form the page sends."}, status=400)
         if file_id is not None and not 0 < file_id < 2**62:
@@ -374,10 +402,17 @@ class BenchmarkFilesRemove(BenchmarkView):
             return error
         try:
             removed = results.remove_result_files(
-                project, platform.key, file_id=file_id, run=None if file_id is not None else run, user=request.user
+                project,
+                platform.key,
+                file_id=file_id,
+                run=None if file_id is not None else run,
+                token=token,
+                require_token=True,
+                user=request.user,
             )
         except results.ResultFileError as exc:
-            # The history has no room for what the removal has to record. Nothing was removed.
+            # The history has no room for what the removal has to record, or the
+            # run is not what the page showed. Nothing was removed.
             return JsonResponse({"error": str(exc)}, status=exc.status)
         if not removed:
             return JsonResponse({"error": "That file is no longer held. Load the page again."}, status=404)
@@ -394,8 +429,8 @@ class BenchmarkChecks(BenchmarkView):
         platform, _definition, error = self.platform_or_error(project)
         if error:
             return error
-        checks = BenchmarkCheck.objects.filter(
-            result_file__project=project, result_file__platform=platform.key
+        checks = results.trusted_reviews(
+            BenchmarkCheck.objects.filter(result_file__project=project, result_file__platform=platform.key)
         ).select_related("result_file")
         run = results.clean_run(request.GET.get("run"))
         if run:
@@ -408,10 +443,11 @@ class BenchmarkChecks(BenchmarkView):
             checks = checks.filter(result_file__area=area)
         # To decide: what the script left open and nobody has decided or set
         # aside. Decided here: everything an analyst recorded something against.
+        # A decision that is held and is not the check's status is still to decide.
         open_checks = checks.filter(script_status__in=REVIEWABLE_STATUSES).exclude(
-            review_status__in=DECISION_STATUSES
+            trusted_review__in=DECISION_STATUSES
         )
-        recorded = checks.filter(review_status__in=DECISION_STATUSES)
+        recorded = checks.filter(trusted_review__in=DECISION_STATUSES)
         counts = {
             "all": checks.count(),
             "unresolved": open_checks.count(),
@@ -444,17 +480,17 @@ class BenchmarkChecks(BenchmarkView):
             for check in checks_for_list(checks)[(page - 1) * size : page * size]
         ]
         # What cannot be relied on as read, file by file, for the tenant or account shown.
-        files = results.BenchmarkResultFile.objects.filter(project=project, platform=platform.key)
+        files = BenchmarkResultFile.objects.filter(project=project, platform=platform.key)
         if run:
             files = files.filter(run=run)
         reading_notes = {}
         read_with_doubt = []
-        for stored in files:
-            if not results.needs_record(stored):
-                continue
+        unsettled = [stored for stored in files if results.needs_record(stored)]
+        rows_by_file = file_rows(unsettled)
+        for stored in unsettled:
             for key, value in results.clean_parse_notes(stored.parse_notes).items():
                 reading_notes[key] = reading_notes.get(key, 0) + value
-            read_with_doubt.append(file_payload(stored))
+            read_with_doubt.append(file_payload(stored, rows_by_file.get(stored.pk)))
         return JsonResponse(
             {
                 "checks": rows,
@@ -466,8 +502,22 @@ class BenchmarkChecks(BenchmarkView):
                 "counts": counts,
                 "runs": results.runs_of(project, platform.key),
                 "reading_notes": results.parse_note_lines(reading_notes),
-                # Each file the reader was unsure of, and whether someone compared it with the script's.
+                # Each file that cannot be relied on as read, and whether someone compared it with the script's.
                 "files": read_with_doubt,
+                # Coverage records left by results that are gone. They are read for nothing.
+                "leftover_records": [
+                    {
+                        "id": record.pk,
+                        "run": record.run,
+                        "benchmark": record.benchmark,
+                        "area": record.area,
+                        "note": record.note,
+                        "by": record.by,
+                        "at": record.at.isoformat() if record.at else None,
+                        "token": results.record_token(record),
+                    }
+                    for record in results.leftover_coverage(project, platform.key)
+                ],
                 "final_statuses": list(FINAL_STATUSES),
                 # What a row that is no check is recorded as, where a row allows it.
                 "set_aside_status": STATUS_SET_ASIDE,
@@ -504,16 +554,35 @@ class BenchmarkReviews(BenchmarkView):
         return self.changed_response(project, saved=saved)
 
 
-def file_payload(stored):
+def file_rows(files):
+    """The rows of each given file, as (number, status as read, set aside), in the file's order."""
+
+    rows = {}
+    listed = (
+        BenchmarkCheck.objects.filter(result_file__in=[stored.pk for stored in files])
+        .order_by("result_file_id", "position")
+        .values_list("result_file_id", "item_number", "script_status", "status_as_read", "review_status")
+    )
+    for file_id, number, script_status, as_read, review_status in listed.iterator(chunk_size=1000):
+        rows.setdefault(file_id, []).append(
+            {"number": number, "status": as_read or script_status, "set_aside": review_status == STATUS_SET_ASIDE}
+        )
+    return rows
+
+
+def file_payload(stored, rows=None):
     """A result file that cannot be relied on as read: why, and who compared it with the script's file."""
 
     unchecked = stored.list_state == results.LIST_UNCHECKED
+    rows = rows or []
     return {
         "id": stored.pk,
         "run": stored.run,
         "file_name": stored.file_name,
         "notes": results.file_note_lines(stored),
         "list_state": stored.list_state,
+        "records": stored.source_format == results.FORMAT_RECORDS,
+        "correction": bool(stored.corrected_from),
         # A file stored before rows were checked against a list is uploaded again, not compared.
         "can_reconcile": not unchecked,
         "reconciled": bool(stored.reconciled_at) and not unchecked,
@@ -521,18 +590,29 @@ def file_payload(stored):
         "reconciled_at": stored.reconciled_at.isoformat() if stored.reconciled_at else None,
         "reconciled_note": stored.reconciled_note,
         "reconciled_rows": stored.reconciled_rows,
+        # What the file's rows and its record are now. A comparison is recorded or taken back only with this.
+        "token": results.file_token(stored),
+        # The rows as they were read, for the analyst to hold against the script's file.
+        "rows": rows[:MAX_FILE_ROWS_SHOWN],
+        "rows_total": len(rows),
     }
 
 
 class BenchmarkRecords(BenchmarkView):
     """Record what the result files cannot say for themselves, or take a record back.
 
-    ``{"reconcile": {"file": id, "note": ..., "rows": n}}``: a file that
-    cannot be relied on as read was compared with the file the script
-    wrote, which holds ``n`` checks.
-    ``{"coverage": {"run": ..., "benchmark": ..., "area": ..., "note": ...}}``:
+    ``{"reconcile": {"file": id, "note": ..., "rows": n, "compared": true, "token": ...}}``:
+    a file that cannot be relied on as read was compared, row by row, with
+    the file the script wrote, which holds ``n`` checks.
+    ``{"coverage": {"run": ..., "benchmark": ..., "area": ..., "note": ..., "token": ...}}``:
     an area or a benchmark with no result file was not part of the
     assessment. Either with ``"reset": true`` takes the record back.
+    ``{"coverage": {"record": id, "token": ..., "reset": true}}`` removes a
+    coverage record left by results that are gone.
+
+    ``token`` is the value the page showed for the file, the area or the
+    record. A request without it, or with one that is not the value now,
+    changes nothing and is answered 409.
     """
 
     def post(self, request, *args, **kwargs):
@@ -550,9 +630,19 @@ class BenchmarkRecords(BenchmarkView):
         entry = reconcile if isinstance(reconcile, dict) else coverage
         if entry.get("reset") not in (None, True, False):
             return bad_form
+        token = entry.get("token")
+        if token is not None and not isinstance(token, str):
+            return bad_form
+        record_id = None
         if isinstance(reconcile, dict):
             file_id = reconcile.get("file")
             if isinstance(file_id, bool) or not isinstance(file_id, int) or not 0 < file_id < 2**62:
+                return bad_form
+        elif "record" in coverage:
+            record_id = coverage.get("record")
+            if isinstance(record_id, bool) or not isinstance(record_id, int) or not 0 < record_id < 2**62:
+                return bad_form
+            if coverage.get("reset") is not True:
                 return bad_form
         else:
             for key in ("run", "benchmark"):
@@ -571,9 +661,14 @@ class BenchmarkRecords(BenchmarkView):
                     reconcile["file"],
                     reconcile.get("note"),
                     rows=reconcile.get("rows"),
+                    compared=reconcile.get("compared"),
+                    token=token,
+                    require_token=True,
                     reset=reconcile.get("reset") is True,
                     user=request.user,
                 )
+            elif record_id is not None:
+                results.remove_coverage_record(project, platform.key, record_id, token=token, user=request.user)
             else:
                 results.record_coverage(
                     project,
@@ -583,11 +678,50 @@ class BenchmarkRecords(BenchmarkView):
                     results.clean_run(coverage.get("area")) or "",
                     coverage.get("note"),
                     reset=coverage.get("reset") is True,
+                    token=token,
+                    require_token=True,
                     user=request.user,
                 )
         except results.ResultFileError as exc:
             return JsonResponse({"error": str(exc)}, status=exc.status)
         return self.changed_response(project, recorded=True)
+
+
+class BenchmarkFileRecords(BenchmarkView):
+    """Download one stored result file's rows as counted records, to be corrected by hand and uploaded back.
+
+    For a file in the scripts' layout whose rows are not the script's
+    checks. The download says it is a correction of the stored file, so
+    uploading it is recorded as one. It holds the checks' text, so it is
+    given only to someone who may change the project's data.
+    """
+
+    def get(self, request, *args, **kwargs):
+        project = self.get_object()
+        platform, _definition, error = self.platform_or_error(project)
+        if error:
+            return error
+        try:
+            file_id = int(request.GET.get("file") or 0)
+        except (TypeError, ValueError):
+            file_id = 0
+        stored = None
+        if 0 < file_id < 2**62:
+            stored = BenchmarkResultFile.objects.filter(project=project, platform=platform.key, pk=file_id).first()
+        if stored is None:
+            return JsonResponse({"error": "That file is no longer held. Load the page again."}, status=404)
+        file_name, text = results.records_text(stored)
+        logger.info(
+            "Benchmark result file %s of project %s (%s) downloaded as records for correction by user %s",
+            stored.pk,
+            project.pk,
+            platform.key,
+            request.user.pk,
+        )
+        response = HttpResponse(text.encode("utf-8"), content_type="application/x-ndjson; charset=utf-8")
+        response["Content-Disposition"] = content_disposition_header(True, results.clean_name(file_name))
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 
 def _preview_model(model):
@@ -649,6 +783,8 @@ def _preview_model(model):
         "remarks": list(model["remarks"]),
         "reading_notes": results.parse_note_lines(model["parse_notes"]),
         "files": list(model["files"]),
+        # The counts include rows of files nobody has compared with the script's.
+        "provisional": bool(model.get("provisional")),
         "coverage_gaps": list(model["coverage_gaps"]),
         "not_assessed": list(model["not_assessed"]),
         "benchmarks": benchmarks,

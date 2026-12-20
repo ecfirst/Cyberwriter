@@ -627,7 +627,7 @@
     var input = el('input', 'form-control-file form-control-sm mr-2 mb-1');
     input.type = 'file';
     input.multiple = true;
-    input.accept = '.tsv,.csv,.txt,.log';
+    input.accept = '.tsv,.csv,.jsonl,.txt,.log';
     input.style.maxWidth = '22rem';
     input.setAttribute('aria-label', 'Benchmark result files');
     var send = el('button', 'btn btn-sm btn-primary mb-1',
@@ -670,7 +670,7 @@
       removeRun.addEventListener('click', function () {
         var question = 'Remove every result file of ' + run.run + ', and the decisions made on its checks?';
         if (!root.confirm(question)) { return; }
-        api.remove(platform, {run: run.run});
+        api.remove(platform, {run: run.run, token: run.token});
       });
       // A long-details file is named after its check, not its tenant or
       // account: sent from here, it is known whose it is.

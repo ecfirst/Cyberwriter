@@ -51,6 +51,9 @@ from ghostwriter.rolodex.models_benchmarks import (
     BenchmarkResultFile,
 )
 from ghostwriter.rolodex.tests.test_benchmark_results import (
+    compare_files,
+    page_body,
+    run_removal,
     made_up_titles,
     ADMIN_ROWS,
     AWS_RUN,
@@ -394,7 +397,11 @@ class ReaderCostTests(SimpleTestCase):
 
 
 class RecordsHttpCase(BenchmarkHttpCase):
-    def record(self, body, platform="aws", client=None):
+    def record(self, body, platform="aws", client=None, as_sent=False):
+        """Post to the records view as a page just loaded would. ``as_sent`` posts the body untouched."""
+
+        if not as_sent:
+            body = page_body(self.project, platform, body)
         return (client or self.http).post(
             self.url("records", platform), json.dumps(body), content_type="application/json"
         )
@@ -428,6 +435,8 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.doubtful = BenchmarkCheck.objects.get(result_file__project=self.project, boundary_doubt=True)
         decide(self.project, self.doubtful, "Compliant", "Compared with the script's file", platform="aws")
         self.stored = self.doubtful.result_file
+        # The other four files were compared with the scripts' own. This one was not.
+        compare_files(self.project, self.user, skip=(self.stored.pk,))
 
     def reconcile(self, note="Opened the script's file: 2 checks, as read here.", rows=2, **more):
         return self.record({"reconcile": dict({"file": self.stored.pk, "note": note, "rows": rows}, **more)})
@@ -445,7 +454,11 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.assertTrue(any("more quoted columns than a row has" in line for line in preview["coverage"]))
         cells = self.cells()
         self.assertIn("Checks decided: Yes: all 6", cells)
-        self.assertIn("Result files: Not verified: 1 result file(s) read with doubt and not compared", cells)
+        self.assertIn(
+            "Result files: Not verified: 1 result file(s) not compared with the script's file; their counts are "
+            "provisional",
+            cells,
+        )
         self.assertTrue(any(cell.startswith("Status: DRAFT") for cell in cells))
         self.assertTrue(any("more quoted columns than a row has" in cell for cell in cells))
         self.assertNotIn("Status: FINAL", cells)
@@ -462,9 +475,11 @@ class SourceIntegrityTests(RecordsHttpCase):
         held = results.summary(project)["aws"]
         self.assertEqual((held["unreconciled_files"], held["unresolved"]), (1, 0))
         entry = project.workbook_data["cloud_config"]["platforms"]["aws"]
-        self.assertTrue(any("cannot be relied on as they were read" in line for line in entry["result_warnings"]))
+        self.assertTrue(any("1 result file(s) are not verified" in line for line in entry["result_warnings"]))
+        self.assertTrue(entry["provisional"])
+        self.assertEqual(project.workbook_data["cloud_config"]["provisional_platforms"], ["AWS"])
         missing = option_cards.missing_benchmark_evidence(project.data_artifacts, {"cloud.aws"})
-        self.assertTrue(any("read with doubt and not compared" in line for line in missing))
+        self.assertTrue(any("1 result file(s) not compared with the script's file" in line for line in missing))
 
     def test_recording_the_comparison_settles_it_and_keeps_the_readers_notes(self):
         answer = self.reconcile()
@@ -475,23 +490,34 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.assertEqual(self.states()["source"], "reconciled")
         self.assertEqual(preview["coverage"], [])
         self.assertTrue(
-            any("were compared with the file the script wrote (IAM)" in line for line in preview["remarks"])
+            any(
+                "5 result file(s) were compared with the file the script wrote by the assessor" in line
+                and "IAM" in line
+                for line in preview["remarks"]
+            )
         )
         self.assertTrue(any("more quoted columns than a row has" in line for line in preview["remarks"]))
         cells = self.cells()
         self.assertIn("Status: FINAL", cells)
-        self.assertIn("Result files: 1 result file(s) read with doubt, each compared with the script's file", cells)
+        self.assertIn(
+            "Result files: 5 result file(s) compared with the script's file by an assessor, row by row", cells
+        )
         self.assertTrue(any("more quoted columns than a row has" in cell for cell in cells))
         stored = BenchmarkResultFile.objects.get(pk=self.stored.pk)
         self.assertEqual((stored.reconciled_by, stored.parse_notes["split_doubt"]), (self.user.username, 1))
-        event = BenchmarkCheckEvent.objects.get(project=self.project, action="reconciled")
+        event = BenchmarkCheckEvent.objects.get(project=self.project, action="reconciled", area="iam")
         self.assertEqual(
             (event.to_status, event.by, event.file_sha256), ("reconciled", self.user.username, stored.sha256)
         )
         self.assertIn("2 checks", event.note)
+        # The history says which rows the comparison was about, not only how many.
+        self.assertIn(f"rows sha256 {results.rows_identity(stored)}", event.note)
+        self.assertIn("each kept row said to be compared", event.note)
         self.assertEqual(results.summary(self.project)["aws"]["unreconciled_files"], 0)
+        self.assertFalse(rebuilt(self.project).workbook_data["cloud_config"]["platforms"]["aws"]["provisional"])
         listed = self.http.get(self.url("checks", "aws"), {"state": "all"}).json()["files"]
-        self.assertEqual([(entry["id"], entry["reconciled"]) for entry in listed], [(stored.pk, True)])
+        self.assertEqual(len(listed), 5)
+        self.assertTrue(all(entry["reconciled"] for entry in listed))
 
     def test_the_record_can_be_taken_back_and_is_about_these_bytes_only(self):
         self.reconcile()
@@ -512,7 +538,7 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.assertEqual(self.reconcile(reset=True, note=None).status_code, 200)
         self.assertEqual(self.states()["source"], "unreconciled")
         actions = list(
-            BenchmarkCheckEvent.objects.filter(project=self.project, action="reconciled").values_list(
+            BenchmarkCheckEvent.objects.filter(project=self.project, action="reconciled", area="iam").values_list(
                 "from_status", "to_status"
             )
         )
@@ -534,8 +560,10 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.assertEqual(self.record(both).status_code, 400)
         garbled = self.http.post(self.url("records", "aws"), "not json", content_type="application/json")
         self.assertEqual(garbled.status_code, 400)
-        self.assertFalse(BenchmarkResultFile.objects.exclude(reconciled_at=None).exists())
-        self.assertFalse(BenchmarkCheckEvent.objects.filter(project=self.project, action="reconciled").exists())
+        self.assertFalse(BenchmarkResultFile.objects.filter(pk=self.stored.pk).exclude(reconciled_at=None).exists())
+        self.assertFalse(
+            BenchmarkCheckEvent.objects.filter(project=self.project, action="reconciled", area="iam").exists()
+        )
 
     def test_a_record_is_a_write_like_any_other(self):
         stranger = Client()
@@ -555,7 +583,7 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.assertEqual(self.record(body, platform="gcp").status_code, 404)
         with mock.patch.object(rolodex_views, "_lock_project_data", return_value=False):
             self.assertEqual(self.record(body).status_code, 409)
-        self.assertFalse(BenchmarkResultFile.objects.exclude(reconciled_at=None).exists())
+        self.assertFalse(BenchmarkResultFile.objects.filter(pk=self.stored.pk).exclude(reconciled_at=None).exists())
 
     def test_a_cut_row_is_said_on_the_workbook_after_its_check_is_decided(self):
         project = cloud_project()
@@ -612,6 +640,7 @@ class CoverageStateTests(RecordsHttpCase):
     def test_recorded_as_not_assessed_it_no_longer_holds_the_workbook_back(self):
         for benchmark in ("foundations", "database", "storage"):
             self.assertEqual(self.cover(benchmark).status_code, 200)
+        compare_files(self.project, self.user)
         preview = self.preview("azure")
         self.assertTrue(preview["complete"])
         self.assertEqual(
@@ -700,6 +729,7 @@ class CoverageStateTests(RecordsHttpCase):
         )
         for area in ("storage", "logging", "monitoring", "networking"):
             results.record_coverage(project, "aws", AWS_RUN, "foundations", area, "Out of scope", user=self.user)
+        compare_files(project, self.user)
         model = results.report_model(project, "aws", AWS_RUN)
         self.assertEqual(
             (model["states"]["coverage"]["value"], model["coverage_gaps"], model["complete"]), ("recorded", [], True)
@@ -1102,7 +1132,7 @@ class FullHistoryTests(BenchmarkHttpCase):
         keep(self.project, "m365", ADMIN, result_text(*ADMIN_ROWS))
         check = BenchmarkCheck.objects.get(result_file__project=self.project, item_number="1.2.1")
         decide(self.project, check, "N/A", "No public groups")
-        body = json.dumps({"run": self.stored.run})
+        body = json.dumps(run_removal(self.project, self.stored.platform, self.stored.run))
         with mock.patch.object(results, "MAX_PROJECT_EVENTS", 2), mock.patch.object(
             results, "MAX_REMOVAL_EVENTS_RESERVE", 1
         ):

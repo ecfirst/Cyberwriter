@@ -10,6 +10,9 @@ is, and whose environment it was run against:
   subscriptions
 * AWS, OCI and GCP: ``<client>--<account>--<date>--AWS_CIS_Benchmark-IAM.csv``
 
+The same names ending in ``.jsonl`` are the same results as counted records
+(:func:`ghostwriter.rolodex.benchmark_results.parse_records_text`).
+
 The part before the benchmark's marker is the *run*. One platform can hold
 several runs (tenants, accounts, subscriptions), and each gets its own
 workbook.
@@ -29,7 +32,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-RESULT_EXTENSIONS: Tuple[str, ...] = ("tsv", "csv")
+# The scripts' own layout. Its Details are not escaped, so it is never relied on as read.
+TEXT_EXTENSIONS: Tuple[str, ...] = ("tsv", "csv")
+# One record a line, counted in the header: the layout that says where each check ends.
+RECORDS_EXTENSION = "jsonl"
+RESULT_EXTENSIONS: Tuple[str, ...] = TEXT_EXTENSIONS + (RECORDS_EXTENSION,)
 EXTERNAL_EXTENSION = "txt"
 # Written beside the results by the Azure scripts. They hold no check.
 IGNORED_SUFFIXES: Tuple[str, ...] = ("includes", "scope")
@@ -45,6 +52,9 @@ class BenchmarkArea:
     suffix: str
     tab: str
     label: str
+    # The section of the benchmark whose checks the script writes to this
+    # file: the first part of their CIS numbers. ``""`` where that is not known.
+    section: str = ""
 
     @property
     def key(self) -> str:
@@ -101,14 +111,25 @@ class FileMatch:
     run: str
 
 
+def _leading_digits(text: str) -> str:
+    digits = ""
+    for char in text:
+        if not char.isdigit():
+            break
+        digits += char
+    return digits
+
+
 def _areas(*rows: Tuple[str, str, str]) -> Tuple[BenchmarkArea, ...]:
-    return tuple(BenchmarkArea(suffix, tab, label) for suffix, tab, label in rows)
+    """Areas whose file suffix opens with the number of their section, as the Microsoft scripts name them."""
+
+    return tuple(BenchmarkArea(suffix, tab, label, _leading_digits(suffix)) for suffix, tab, label in rows)
 
 
 def _same(*names: str) -> Tuple[BenchmarkArea, ...]:
-    """Areas whose file suffix, tab and label are the one word."""
+    """Areas whose file suffix, tab and label are the one word, in the order of the benchmark's sections."""
 
-    return tuple(BenchmarkArea(name, name, name) for name in names)
+    return tuple(BenchmarkArea(name, name, name, str(index)) for index, name in enumerate(names, start=1))
 
 
 M365 = BenchmarkPlatform(

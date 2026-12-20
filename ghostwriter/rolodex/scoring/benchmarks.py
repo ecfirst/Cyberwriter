@@ -188,6 +188,7 @@ def _apply_result_files(entry: Dict[str, Any], results: Any, platform: Optional[
         entry["source"] = SOURCE_TYPED
         entry["not_applicable"] = None
         entry["unresolved"] = None
+        entry["provisional"] = False
         entry["runs"] = []
         entry["result_warnings"] = []
         return
@@ -201,6 +202,8 @@ def _apply_result_files(entry: Dict[str, Any], results: Any, platform: Optional[
     refs = [str(ref) for ref in results.get("failed_refs") or []]
     entry["failed_cis_refs"] = ", ".join(refs) if refs else None
     entry["runs"] = [dict(run) for run in results.get("runs") or [] if isinstance(run, Mapping)]
+    # Counts that include the rows of result files nobody has compared with the scripts' own.
+    entry["provisional"] = bool(results.get("unreconciled_files"))
     if untouched:
         entry["benchmark"] = benchmark_name(uploaded_benchmark_titles(entry["runs"], platform))
         entry["benchmark_filled"] = entry["benchmark"]
@@ -270,9 +273,10 @@ def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> Lis
     unreconciled = int(results.get("unreconciled_files") or 0) - unchecked
     if unreconciled > 0:
         warnings.append(
-            f"{unreconciled} result file(s) cannot be relied on as they were read. Settle the rows in doubt, "
-            "compare each file with the one the script wrote and record that in Review checks; until then "
-            "the workbook is marked DRAFT."
+            f"{unreconciled} result file(s) are not verified. A file in the scripts' own layout does not mark "
+            "where a check ends, so it is not relied on as read: settle the rows in doubt, compare each file "
+            "with the one the script wrote and record that in Review checks. Until then the counts here are "
+            "provisional and the workbook is marked DRAFT."
         )
     # What the files' reader was unsure of. It is kept with each file, so it
     # is said here every time the card is drawn, not only when the file arrives.
@@ -375,6 +379,7 @@ def derive_cloud_benchmarks(
                     "failed_cis_refs": list(entry["failed_cis_refs_list"]),
                     "source": entry["source"],
                     "unresolved": entry["unresolved"],
+                    "provisional": entry["provisional"],
                 }
             )
 
@@ -402,6 +407,10 @@ def derive_cloud_benchmarks(
         for entry in benchmarks
         if any_typed and (entry["pass"] is None or entry["fail"] is None)
     ]
+    # Platforms whose counts rest on result files that are not verified yet.
+    updates["provisional_platforms"] = [
+        PLATFORM_LABELS[entry["platform"]] for entry in benchmarks if entry["provisional"]
+    ]
     # Passes of one platform added to fails of another are not "settings checked".
     same_platforms = covered["pass"] == covered["fail"]
     updates["checked"] = checked_total(totals["pass"], totals["fail"]) if same_platforms else None
@@ -410,7 +419,9 @@ def derive_cloud_benchmarks(
 
 # What a run's entry says about who uploaded a file and which row of the
 # database holds it. It is for the card, and is in no report or AI input.
-_ANALYST_KEYS = frozenset({"uploaded_by", "uploaded_at", "file_id", "reconciled", "list_state"})
+_ANALYST_KEYS = frozenset(
+    {"uploaded_by", "uploaded_at", "file_id", "reconciled", "list_state", "records", "verified", "token"}
+)
 
 
 def platforms_of_project(project: Any) -> List[str]:
@@ -487,6 +498,12 @@ def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False) -
         scoped["benchmarks"] = benchmarks
     removed = isinstance(stored, Mapping) and any(platform not in wanted for platform in stored)
     removed = removed or (isinstance(listed, list) and len(benchmarks) != len(listed))
+    if isinstance(listed, list):
+        scoped["provisional_platforms"] = [
+            PLATFORM_LABELS[entry["platform"]]
+            for entry in benchmarks
+            if entry.get("provisional") and entry.get("platform") in PLATFORM_LABELS
+        ]
     if removed:
         # The sums the area holds were added up over platforms that are no
         # longer all in scope.
@@ -649,6 +666,10 @@ def _cloud_card(platform: str) -> Dict[str, Any]:
                     {
                         "path": "incomplete_platforms",
                         "label": "Platforms in scope with no pass or fail count (not in the totals)",
+                    },
+                    {
+                        "path": "provisional_platforms",
+                        "label": "Platforms whose counts are provisional (result files not verified)",
                     },
                 ],
             },
