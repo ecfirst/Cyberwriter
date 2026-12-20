@@ -1022,6 +1022,8 @@ class StoredCountsTests(BenchmarkHttpCase):
             self.assertNotIn("333", text)
             self.assertNotIn(TENANT, text)
         self.assertIn(benchmarks.STALE_COUNTS_WARNING, [str(message) for message in answer.context["messages"]])
+        # The cards are told which platforms hold files from that same embedded summary, not from their counts.
+        self.assertIn("benchmarkSummary: dataArtifactsState.cloud_benchmark_results || {},", answer.content.decode())
 
     def test_a_failed_refresh_leaves_no_old_count_in_anything_the_page_embeds(self):
         fresh_cards = self.page().context["option_cards_json"]

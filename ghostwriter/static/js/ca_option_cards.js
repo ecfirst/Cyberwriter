@@ -614,6 +614,34 @@
     return lines;
   }
 
+  /*
+   * What a platform's card says of its result files. One of three:
+   *
+   *   'held'         the card has the tenants or accounts and their files;
+   *   'unavailable'  files are held, and what they come to could not be
+   *                  worked out for this page, so no tenant, file or count
+   *                  is given to it;
+   *   'absent'       no result file is held.
+   *
+   * That files are held without their details is said by the server, from
+   * the files themselves, in the summary the page keeps of the benchmark
+   * results (`{unavailable: true}` for the platform). It is not read off
+   * the card's own entry: an entry that was last filled from files says
+   * nothing about whether those files are still there.
+   */
+  var BENCHMARK_FILES_UNAVAILABLE =
+    'Result files are held for this platform. What they come to, and which tenants or accounts they are for, ' +
+    'could not be worked out just now, so neither is shown here. Load the page again. Review checks and ' +
+    'Preview report read the files themselves and can be used meanwhile.';
+  var BENCHMARK_FILES_ABSENT = 'No result file is uploaded. The counts are typed above.';
+
+  function benchmarkFilesState(entry, summary, platform) {
+    var runs = isObject(entry) && Array.isArray(entry.runs) ? entry.runs : [];
+    if (runs.length) { return 'held'; }
+    var held = isObject(summary) ? summary[platform] : null;
+    return isObject(held) && held.unavailable === true ? 'unavailable' : 'absent';
+  }
+
   function renderBenchmarkResults(section, card, ctx) {
     var api = ctx.benchmarks;
     if (!isObject(api)) { return null; }
@@ -622,6 +650,7 @@
     var entry = getPath(ctx.area, section.path);
     entry = isObject(entry) ? entry : {};
     var runs = Array.isArray(entry.runs) ? entry.runs : [];
+    var state = benchmarkFilesState(entry, ctx.benchmarkSummary, platform);
 
     var picker = el('div', 'd-flex flex-wrap align-items-center mb-2');
     var input = el('input', 'form-control-file form-control-sm mr-2 mb-1');
@@ -631,7 +660,7 @@
     input.style.maxWidth = '22rem';
     input.setAttribute('aria-label', 'Benchmark result files');
     var send = el('button', 'btn btn-sm btn-primary mb-1',
-      runs.length ? 'Upload more or replace' : 'Upload result files');
+      state === 'absent' ? 'Upload result files' : 'Upload more or replace');
     send.type = 'button';
     send.addEventListener('click', function () {
       if (!input.files || !input.files.length) { return; }
@@ -652,9 +681,13 @@
       wrapper.appendChild(el('div', 'small text-' + line.style + ' text-break', line.text));
     });
 
-    if (!runs.length) {
-      wrapper.appendChild(el('p', 'small text-muted mb-0', 'No result file is uploaded. The counts are typed above.'));
+    if (state === 'absent') {
+      wrapper.appendChild(el('p', 'small text-muted mb-0', BENCHMARK_FILES_ABSENT));
       return wrapper;
+    }
+    if (state === 'unavailable') {
+      // No tenant, file, count or removal is offered: none was given to the page.
+      wrapper.appendChild(el('p', 'small text-muted', BENCHMARK_FILES_UNAVAILABLE));
     }
 
     runs.forEach(function (run) {
@@ -731,7 +764,9 @@
       wrapper.appendChild(block);
     });
 
-    var unresolved = entry.unresolved || 0;
+    // Both open on what the server reads from the files when they are
+    // asked for, so they stay while the card's own counts are left out.
+    var unresolved = state === 'held' ? entry.unresolved || 0 : 0;
     var buttons = el('div', 'd-flex flex-wrap');
     var review = el('button', 'btn btn-sm mr-2 mb-1 ' + (unresolved ? 'btn-warning' : 'btn-outline-secondary'),
       unresolved ? 'Review checks (' + unresolved + ' to decide)' : 'Review checks');
@@ -831,6 +866,9 @@
     merge: merge,
     getPath: getPath,
     benchmarkUploadLines: benchmarkUploadLines,
+    benchmarkFilesState: benchmarkFilesState,
+    BENCHMARK_FILES_UNAVAILABLE: BENCHMARK_FILES_UNAVAILABLE,
+    BENCHMARK_FILES_ABSENT: BENCHMARK_FILES_ABSENT,
     benchmarkCounts: benchmarkCounts,
     benchmarkFileLine: benchmarkFileLine
   };

@@ -5214,6 +5214,8 @@
             },
             download: downloadOptionDocument,
             benchmarks: window.caBenchmarkReview ? benchmarkCardApi(schema, areaKey, modalId) : null,
+            // Which platforms hold result files whose counts could not be worked out for this page.
+            benchmarkSummary: dataArtifactsState.cloud_benchmark_results || {},
           });
           container.appendChild(holder);
         };
