@@ -46,6 +46,7 @@ from ghostwriter.rolodex.models_benchmarks import BenchmarkCheck, BenchmarkCheck
 from ghostwriter.rolodex.scoring import benchmarks
 from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_benchmark_results import (
+    made_up_titles,
     ADMIN_ROWS,
     AWS_RUN,
     AWS_RUN_2,
@@ -94,6 +95,19 @@ def summary_cells(content):
 
 # --- CW-TA-07 ---------------------------------------------------------------
 
+# The rows of this module carry made-up titles: see ``made_up_titles``.
+_titles = made_up_titles()
+
+
+def setUpModule():
+    _titles.start()
+
+
+def tearDownModule():
+    _titles.stop()
+
+
+
 
 class DecisionCarryOverTests(TestCase):
     """Two checks of one title, each decided, and what a replacement file does to the decisions."""
@@ -126,45 +140,56 @@ class DecisionCarryOverTests(TestCase):
         stored = self.replace(
             row(SAME, "Unknown", "setting B"), row(SAME, "Unknown", "setting A"), row("1.10 Other", "N/A")
         )
+        # A script writes each check once. Two rows with one number are rows in doubt, and a decision
+        # on a row in doubt is not applied to a changed file: it is offered to the row with the same text.
+        self.assertEqual(self.decisions(), [("setting B", "Unknown", ""), ("setting A", "Unknown", "")])
         self.assertEqual(
-            self.decisions(),
-            [("setting B", "Not-Compliant", "B failed"), ("setting A", "Compliant", "A passed")],
+            [(check.prior_status, check.prior_note) for check in checks_of(self.project, item=SAME)],
+            [("Not-Compliant", "B failed"), ("Compliant", "A passed")],
         )
-        self.assertEqual(stored.carry, {"carried": 2, "held": 0, "dropped": 0, "details_again": 0})
-        carried = self.events("carried over")
-        # Which row of which file each decision came from, and which row of which file it went to.
+        self.assertEqual(stored.carry, {"carried": 0, "held": 2, "dropped": 0, "details_again": 0})
+        self.assertEqual(self.events("carried over"), [])
+        held = self.events("not carried")
+        # Which row of which file each decision came from, and which row of which file it was offered to.
         self.assertEqual(
-            [(event.note, event.from_position, event.position) for event in carried],
-            [("A passed", 0, 1), ("B failed", 1, 0)],
+            [(event.from_status, event.from_position, event.position) for event in held],
+            [("Compliant", 0, 1), ("Not-Compliant", 1, 0)],
         )
-        for event in carried:
+        for event in held:
             self.assertEqual((event.from_file_sha256, event.file_sha256), (self.first.sha256, stored.sha256))
+            self.assertIn("was not read with certainty and its file changed", event.note)
         self.assertNotEqual(self.first.sha256, stored.sha256)
 
-    def test_one_of_the_two_now_decided_by_the_script_does_not_hand_its_decision_to_the_other(self):
+    def test_one_of_the_two_with_a_status_in_the_new_file_is_still_a_row_in_doubt(self):
         stored = self.replace(
             row(SAME, "Compliant", "setting A"), row(SAME, "Unknown", "setting B"), row("1.10 Other", "N/A")
         )
-        self.assertEqual(
-            self.decisions(), [("setting A", "Compliant", ""), ("setting B", "Not-Compliant", "B failed")]
-        )
-        script_decided = checks_of(self.project, item=SAME)[0]
-        self.assertEqual((script_decided.review_status, script_decided.prior_status), ("", ""))
-        (dropped,) = self.events("dropped")
-        self.assertEqual((dropped.from_status, dropped.from_position, dropped.position), ("Compliant", 0, 0))
-        self.assertIn("the script now reports this check as Compliant", dropped.note)
-        self.assertEqual(stored.carry["carried"], 1)
+        # The row that says Compliant shares its number with another: it is not taken as the script's answer.
+        self.assertEqual(self.decisions(), [("setting A", "Unknown", ""), ("setting B", "Unknown", "")])
+        first, second = checks_of(self.project, item=SAME)
+        self.assertEqual((first.status_as_read, first.list_doubt), ("Compliant", "repeated"))
+        self.assertEqual((first.prior_status, second.prior_status), ("Compliant", "Not-Compliant"))
+        self.assertEqual(self.events("dropped"), [])
+        self.assertEqual((stored.carry["carried"], stored.carry["held"]), (0, 2))
         counts = results.summary(self.project)["m365"]
-        self.assertEqual((counts["compliant"], counts["not_compliant"], counts["unresolved"]), (1, 1, 0))
+        self.assertEqual((counts["compliant"], counts["not_compliant"], counts["unresolved"]), (0, 0, 2))
 
-    def test_the_first_of_the_two_gone_leaves_the_other_its_own_decision(self):
+    def test_one_of_the_two_gone_leaves_the_other_with_neither_decision(self):
         self.replace(row(SAME, "Unknown", "setting B"), row("1.10 Other", "N/A"))
-        self.assertEqual(self.decisions(), [("setting B", "Not-Compliant", "B failed")])
-        (dropped,) = self.events("dropped")
-        self.assertEqual((dropped.from_status, dropped.from_position, dropped.position), ("Compliant", 0, None))
-        self.assertEqual(dropped.file_sha256, "")
-        self.assertEqual(dropped.from_file_sha256, self.first.sha256)
-        self.assertIn("does not hold this check", dropped.note)
+        # Both old rows were rows in doubt. The one row left carries their title, and nothing a
+        # reader was sure of says which of the two it is: no decision is applied or offered.
+        self.assertEqual(self.decisions(), [("setting B", "Unknown", "")])
+        (left,) = checks_of(self.project, item=SAME)
+        self.assertEqual((left.prior_status, left.prior_note, left.list_doubt), ("", "", ""))
+        self.assertEqual(self.events("dropped"), [])
+        held = self.events("not carried")
+        self.assertEqual(
+            [(event.from_status, event.from_position, event.position) for event in held],
+            [("Compliant", 0, None), ("Not-Compliant", 1, None)],
+        )
+        for event in held:
+            self.assertEqual((event.file_sha256, event.from_file_sha256), ("", self.first.sha256))
+            self.assertIn("nothing says", event.note)
 
     def test_a_third_check_of_the_title_is_left_to_decide(self):
         self.replace(
@@ -175,11 +200,10 @@ class DecisionCarryOverTests(TestCase):
         )
         self.assertEqual(
             self.decisions(),
-            [
-                ("setting A", "Compliant", "A passed"),
-                ("setting C", "Unknown", ""),
-                ("setting B", "Not-Compliant", "B failed"),
-            ],
+            [("setting A", "Unknown", ""), ("setting C", "Unknown", ""), ("setting B", "Unknown", "")],
+        )
+        self.assertEqual(
+            [check.prior_status for check in checks_of(self.project, item=SAME)], ["Compliant", "", "Not-Compliant"]
         )
 
     def test_both_changed_and_nothing_says_which_is_which_so_neither_decision_is_applied(self):
@@ -277,10 +301,15 @@ class DecisionCarryOverTests(TestCase):
         self.assertFalse(BenchmarkResultFile.objects.filter(project=self.project).exists())
         events = list(BenchmarkCheckEvent.objects.filter(project=self.project).order_by("id").values())
         self.assertEqual(events[: len(before)], before)
-        self.assertEqual(
-            [event["action"] for event in events],
-            ["set", "set", "carried over", "carried over", "dropped", "dropped"],
-        )
+        self.assertEqual([event["action"] for event in events], ["set", "set", "not carried", "not carried"])
+        # A decision that is a check's status when its file is removed is recorded as dropped.
+        keep(self.project, "m365", ADMIN, result_text(row("1.10 Other", "Unknown")), self.user)
+        (other,) = checks_of(self.project, item="1.10 Other")
+        decide(self.project, other, "N/A", "Not in use", user=self.user)
+        results.remove_result_files(self.project, "m365", run=TENANT, user=self.user)
+        events = list(BenchmarkCheckEvent.objects.filter(project=self.project).order_by("id").values())
+        self.assertEqual(events[: len(before)], before)
+        self.assertEqual([event["action"] for event in events][-2:], ["set", "dropped"])
         removed = events[-1]
         self.assertTrue(removed["file_sha256"])
         self.assertIn("[The result file was removed.]", removed["note"])
@@ -862,6 +891,8 @@ class StoredSizeLimitTests(BenchmarkHttpCase):
             first = self.http.post(self.url("reviews"), json.dumps(payload), content_type="application/json")
             self.assertEqual(first.status_code, 200, first.content)
             payload["reviews"][0]["note"] = "second"
+            # The check as it stands now, decision included.
+            payload["reviews"][0]["evidence"] = results.check_token(self.consent_check())
             second = self.http.post(self.url("reviews"), json.dumps(payload), content_type="application/json")
             self.assertEqual(second.status_code, 413)
             self.assertEqual(self.consent_check().review_note, "first")
@@ -1044,7 +1075,7 @@ class SummaryCompletenessTests(TestCase):
         self.assertIn("Status: FINAL", cells)
         self.assertIn("Checks decided: Yes: all 7", cells)
         self.assertIn("Coverage: Every area has its result file", cells)
-        self.assertIn("Result files: Read with no doubt", cells)
+        self.assertIn("Result files: Every row is a check the benchmark's script writes, read with no doubt", cells)
         self.assertFalse(any(cell.startswith("DRAFT") or "No result file" in cell for cell in cells))
         self.assertEqual(chart_titles(content), ["Compliance Status", "Compliance by Area"])
         sheet = load_workbook(io.BytesIO(content))["ExecSummary"]

@@ -60,6 +60,14 @@ ENDPOINT_CLOUD = UploadSpec(
 
 WIFI_SUMMARY_KEYS = ("wifi_count_str", "wifi_risk_string", "wifi_risk_string_rt")
 WIFI_ENTRY_KEYS = ("open_wifi", "open_wifi_risk", "wifi_risk")
+# What open wireless history is to a project: a result of its assessment,
+# not collected (cloud mode), or not known to be either.
+WIFI_ASSESSED = "assessed"
+WIFI_CLOUD = "cloud"
+WIFI_UNVERIFIED = "unverified"
+# Set on a copy of the Endpoint values made for a project whose mode could
+# not be established, so that whatever reads the copy holds the figures back too.
+WIFI_UNVERIFIED_KEY = "wifi_unverified"
 
 
 def endpoint_wifi_assessed(workbook_data: Any) -> bool:
@@ -70,6 +78,9 @@ def endpoint_wifi_assessed(workbook_data: Any) -> bool:
     """
 
     area = workbook_data.get("endpoint") if isinstance(workbook_data, Mapping) else None
+    if isinstance(area, Mapping) and area.get(WIFI_UNVERIFIED_KEY) is True:
+        # A copy made for a project whose mode could not be established.
+        return False
     mode = area.get("endpoint_mode") if isinstance(area, Mapping) else None
     return str(mode or "").strip().lower() != MODE_CLOUD
 
@@ -110,53 +121,87 @@ WIFI_CAP_ISSUES = ("Systems connecting to Open WiFi networks",)
 AD_WORKBOOK_KEYS = ("xlsx", "xlsx_base64", "xlsx_filename")
 
 
-def project_wifi_assessed(project: Any, workbook_data: Any = None) -> bool:
-    """Whether open wireless history is a result of this project's assessment, as it stands now.
+def project_wifi_state(project: Any, workbook_data: Any = None) -> str:
+    """What open wireless history is to this project as it stands now: ``WIFI_*``.
 
-    The mode held with the workbook decides. Where none is held yet (a
-    project that was never rebuilt in the new model), the mode the scope
-    gives does, so a cloud-only scope is not read as Active Directory.
+    Open wireless history is read from domain-joined computers only, so it
+    is a result of the assessment in Active Directory mode and of nothing
+    in cloud mode. The mode held with the workbook decides. Where none is
+    held (a project never rebuilt in the new model), the mode the scope
+    gives does.
+
+    A project scoped by Profile, Depth and Size reports the figures only on
+    a mode that says Active Directory. With no mode held and none to be had
+    from the scope (the resolved scope is missing, is not a mapping, has no
+    flags for the option, or names a mode that is not one), nothing says
+    the figures were collected: the state is ``WIFI_UNVERIFIED``, they are
+    held back, and the log says why. What is stored is untouched, so they
+    return with a mode. A tier project has no mode and no scope to ask, and
+    its figures are reported as they always were.
     """
 
     if workbook_data is None:
         workbook_data = getattr(project, "workbook_data", None)
     area = workbook_data.get("endpoint") if isinstance(workbook_data, Mapping) else None
+    if isinstance(area, Mapping) and area.get(WIFI_UNVERIFIED_KEY) is True:
+        return WIFI_UNVERIFIED
     mode = str((area.get("endpoint_mode") if isinstance(area, Mapping) else None) or "").strip().lower()
     if mode in MODES:
-        return mode != MODE_CLOUD
+        return WIFI_CLOUD if mode == MODE_CLOUD else WIFI_ASSESSED
     if not getattr(project, "is_ca_model", False):
-        return True
+        return WIFI_ASSESSED
+    why = "holds no endpoint mode"
     try:
-        flags = project._ca_resolved().get("option_flags")  # pylint: disable=protected-access
+        resolved = project._ca_resolved()  # pylint: disable=protected-access
+        flags = resolved.get("option_flags") if isinstance(resolved, Mapping) else None
+        scoped = flags.get(OPTION_ID) if isinstance(flags, Mapping) else None
+        scoped_mode = scoped.get("endpoint_mode") if isinstance(scoped, Mapping) else None
     except Exception as exc:
-        # No mode is stored and the scope cannot say one. Whether open
-        # wireless history was collected is then not known, and a figure
-        # nobody can vouch for is not reported: it is held back, and the
-        # log says why. What is stored is untouched.
-        logger.warning(
-            "The scope of project %s could not be read (%s): open wireless figures are held back",
-            getattr(project, "pk", None),
-            type(exc).__name__,
-        )
-        return False
-    scoped = flags.get(OPTION_ID) if isinstance(flags, Mapping) else None
-    return (scoped.get("endpoint_mode") if isinstance(scoped, Mapping) else None) != MODE_CLOUD
+        scoped_mode = None
+        why = f"could not be read ({type(exc).__name__})"
+    if isinstance(scoped_mode, str) and scoped_mode.strip().lower() in MODES:
+        return WIFI_CLOUD if scoped_mode.strip().lower() == MODE_CLOUD else WIFI_ASSESSED
+    # Whether open wireless history was collected is not known, and a
+    # figure nobody can vouch for is not reported.
+    logger.warning(
+        "The scope of project %s %s and none is stored with its workbook: open wireless figures are held back",
+        getattr(project, "pk", None),
+        why,
+    )
+    return WIFI_UNVERIFIED
 
 
-def scope_endpoint_workbook(workbook_data: Any, assessed: bool) -> Any:
+def project_wifi_assessed(project: Any, workbook_data: Any = None) -> bool:
+    """Whether open wireless history is a result of this project's assessment, as it stands now."""
+
+    return project_wifi_state(project, workbook_data) == WIFI_ASSESSED
+
+
+def scope_endpoint_workbook(workbook_data: Any, assessed: bool, *, unverified: bool = False) -> Any:
     """Return the workbook data with no open wireless figure where none was collected, on a copy.
 
     Each domain's figure and the total are ``None``: never 0, which would
     say that computers were looked at and none had joined an open network.
+
+    The copy also says why, for whatever reads it after this: the mode
+    (cloud), or with ``unverified`` that the mode could not be established.
+    It says so even where the workbook holds no Endpoint values at all, so
+    that answers kept from an earlier mode are held back with the rest.
     """
 
-    area = workbook_data.get("endpoint") if isinstance(workbook_data, Mapping) else None
-    if assessed or not isinstance(area, Mapping):
+    if assessed:
         return workbook_data
-    scoped_area = dict(area)
-    # The mode as it stands now, for whatever reads the copy after this.
-    scoped_area["endpoint_mode"] = MODE_CLOUD
-    domains = area.get("domains")
+    base = workbook_data if isinstance(workbook_data, Mapping) else {}
+    area = base.get("endpoint")
+    scoped_area = dict(area) if isinstance(area, Mapping) else {}
+    if unverified:
+        # The mode is not known. The copy does not claim one: it says the
+        # figures are held back.
+        scoped_area[WIFI_UNVERIFIED_KEY] = True
+    else:
+        # The mode as it stands now.
+        scoped_area["endpoint_mode"] = MODE_CLOUD
+    domains = scoped_area.get("domains")
     if isinstance(domains, list):
         scoped_area["domains"] = [
             {key: (None if key in WIFI_ENTRY_KEYS else value) for key, value in entry.items()}
@@ -164,10 +209,10 @@ def scope_endpoint_workbook(workbook_data: Any, assessed: bool) -> Any:
             else entry
             for entry in domains
         ]
-    totals = area.get("endpoint_totals")
+    totals = scoped_area.get("endpoint_totals")
     if isinstance(totals, Mapping):
         scoped_area["endpoint_totals"] = dict(totals, **{WIFI_FIGURE: None})
-    scoped = dict(workbook_data)
+    scoped = dict(base)
     scoped["endpoint"] = scoped_area
     return scoped
 

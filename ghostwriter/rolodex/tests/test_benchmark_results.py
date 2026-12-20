@@ -71,6 +71,50 @@ ENTRA_ROWS = (
 )
 
 
+class _OnAnyList:
+    """Equal to every title key: what a list that holds every title answers with."""
+
+    __hash__ = None
+
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+
+class AnyTitle(dict):
+    """A script's list of checks that holds every numbered title.
+
+    The rows of the tests written before rows were checked against the
+    scripts' lists carry made-up titles ("1.1 A check"). Those tests are
+    about other things (reading, carrying decisions, limits, names), and
+    they run against this list so that they go on testing them. A row with
+    no number is still on no list, and two rows with one number are still
+    one too many. ``test_benchmark_round4`` runs against the real lists.
+    """
+
+    def get(self, number, default=None):
+        return _OnAnyList()
+
+
+def made_up_titles():
+    """Patch the scripts' lists so that every numbered title is on them. Returns the patcher."""
+
+    return mock.patch.object(results, "known_checks", lambda platform, benchmark: AnyTitle())
+
+
+_titles = made_up_titles()
+
+
+def setUpModule():
+    _titles.start()
+
+
+def tearDownModule():
+    _titles.stop()
+
+
 def m365_name(area, tenant=TENANT):
     return f"{tenant}-M365_CIS_Benchmark-{area}.tsv"
 
@@ -432,15 +476,17 @@ class StoredResultTests(TestCase):
             [(check.details, check.review_status, check.review_note) for check in kept],
             [("first", "Compliant", "for the first"), ("second", "Not-Compliant", "for the second")],
         )
-        # One of the two is gone from a newer file: its decision is dropped, and the history says so.
+        # One of the two is gone from a newer file. Both were rows with one number, which no script
+        # writes, so nothing says which of them the row left is: neither decision is applied or offered.
         keep(self.project, "m365", m365_name("1AdminCenter"), result_text(rows[0], rows[2]), self.user)
         kept = BenchmarkCheck.objects.filter(result_file__project=self.project, item=same)
         self.assertEqual(
-            [(check.review_status, check.review_note) for check in kept], [("Compliant", "for the first")]
+            [(check.review_status, check.prior_status, check.prior_note) for check in kept],
+            [("", "", "")],
         )
-        dropped = BenchmarkCheckEvent.objects.get(action="dropped")
-        self.assertEqual(dropped.from_status, "Not-Compliant")
-        self.assertTrue(dropped.note.startswith("for the second\n[Not carried over: the new file does not hold"))
+        held = BenchmarkCheckEvent.objects.filter(action="not carried").order_by("id")
+        self.assertEqual([event.from_status for event in held], ["Compliant", "Not-Compliant"])
+        self.assertTrue(held[1].note.startswith("for the second\n[Not carried over: the new file holds this title"))
 
     def test_a_decision_cannot_be_posted_in_a_shape_the_page_does_not_send(self):
         keep(self.project, "m365", m365_name("1AdminCenter"), result_text(*ADMIN_ROWS))
@@ -812,10 +858,12 @@ class BenchmarkViewTests(TestCase):
     def test_a_decision_is_saved_through_the_page_and_reaches_the_counts(self):
         self.send(upload(m365_name("1AdminCenter"), result_text(*ADMIN_ROWS)))
         check = BenchmarkCheck.objects.get(result_file__project=self.project, item_number="1.2.1")
-        refused = self.post_json("reviews", {"reviews": [{"check": check.pk, "status": "Compliant", "note": ""}]})
+        empty = {"check": check.pk, "status": "Compliant", "note": "", "evidence": results.check_token(check)}
+        refused = self.post_json("reviews", {"reviews": [empty]})
         self.assertEqual((refused.status_code, refused.json()["check"]), (400, check.pk))
         decided = BenchmarkCheck.objects.get(result_file__project=self.project, item_number="1.1.1")
-        refused = self.post_json("reviews", {"reviews": [{"check": decided.pk, "status": "N/A", "note": "x"}]})
+        fixed = {"check": decided.pk, "status": "N/A", "note": "x", "evidence": results.check_token(decided)}
+        refused = self.post_json("reviews", {"reviews": [fixed]})
         self.assertEqual(refused.status_code, 400)
         garbled = self.http.post(self.url("reviews"), "not json", content_type="application/json")
         self.assertEqual(garbled.status_code, 400)

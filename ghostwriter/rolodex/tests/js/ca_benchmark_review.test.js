@@ -30,7 +30,9 @@ test('a decision is sent trimmed, and clearing a decided row resets it', () => {
   assert.deepEqual(review.reviewEntry(open, 'N/A', '  No such feature  ', FINAL), {
     entry: {check: 7, status: 'N/A', note: 'No such feature', evidence: 'e7'},
   });
-  assert.deepEqual(review.reviewEntry(decided, '', 'Seen in the portal', FINAL), {entry: {check: 8, reset: true}});
+  assert.deepEqual(review.reviewEntry(decided, '', 'Seen in the portal', FINAL), {
+    entry: {check: 8, reset: true, evidence: 'e8'},
+  });
   assert.deepEqual(review.reviewEntry(decided, 'Not-Compliant', 'Two found', FINAL), {
     entry: {check: 8, status: 'Not-Compliant', note: 'Two found', evidence: 'e8'},
   });
@@ -128,9 +130,9 @@ test('a check whose details are in a file says whether the file is held', () => 
 test('a decision says which evidence it was made on', () => {
   const check = {id: 11, review_status: '', review_note: '', evidence: 'abc123'};
   assert.equal(review.reviewEntry(check, 'Compliant', 'Seen', FINAL).entry.evidence, 'abc123');
-  // Taking a decision off needs none: there is nothing it could be wrong about.
+  // Taking a decision off says it too: someone else may have decided the check since the page was loaded.
   const taken = review.reviewEntry({...check, review_status: 'N/A', review_note: 'x'}, '', '', FINAL);
-  assert.deepEqual(taken, {entry: {check: 11, reset: true}});
+  assert.deepEqual(taken, {entry: {check: 11, reset: true, evidence: 'abc123'}});
 });
 
 test('a check whose long-details file is not held is decided only by saying so', () => {
@@ -167,7 +169,7 @@ test('a file kept before files were tied to one check is still owed', () => {
   assert.equal(review.detailsOwed(check), true);
   const state = review.detailsFileState(check);
   assert.equal(state.owed, true);
-  assert.match(state.text, /could belong to another check of the same name/);
+  assert.match(state.text, /whose file it is was never recorded/);
 });
 
 test('a result file read with doubt says whether it was compared with the script\u2019s', () => {
@@ -189,4 +191,46 @@ test('a record needs a note saying what it rests on', () => {
   assert.match(review.recordNote('   ').error, /what the record rests on/);
   assert.match(review.recordNote('x'.repeat(review.NOTE_MAX + 1)).error, /2000/);
   assert.deepEqual(review.recordNote('  Not purchased  '), {note: 'Not purchased'});
+});
+
+test('a row that is no check of the script is set aside, and only such a row', () => {
+  const listed = {id: 20, review_status: '', review_note: '', evidence: 'e20', reviewable: true};
+  const unlisted = {...listed, id: 21, evidence: 'e21', can_set_aside: true, list_doubt: 'unlisted'};
+  assert.match(review.reviewEntry(listed, review.SET_ASIDE, 'Text of 1.1', FINAL).error, /final status/);
+  assert.deepEqual(review.reviewEntry(unlisted, review.SET_ASIDE, ' Text of 1.1 ', FINAL), {
+    entry: {check: 21, status: 'Not a check', note: 'Text of 1.1', evidence: 'e21'},
+  });
+  assert.match(review.reviewEntry(unlisted, review.SET_ASIDE, '', FINAL).error, /evidence or the reason/);
+  // A row the script decided, in a file with no list to check it against: it can be set aside, not decided.
+  const fixed = {...unlisted, id: 22, evidence: 'e22', reviewable: false, list_doubt: ''};
+  assert.equal(review.reviewEntry(fixed, review.SET_ASIDE, 'One row too many', FINAL).entry.status, 'Not a check');
+  assert.match(review.reviewEntry(fixed, 'Compliant', 'x', FINAL).error, /final status/);
+  // Setting a row aside is not a decision on its details: no long-details file is asked for.
+  const owed = {...unlisted, id: 23, evidence: 'e23', wants_details_file: true, has_details_file: false};
+  assert.equal(review.reviewEntry(owed, review.SET_ASIDE, 'Text of 1.1', FINAL).entry.without_details, undefined);
+  // And it is taken back like any decision.
+  const aside = {...unlisted, review_status: 'Not a check', review_note: 'Text of 1.1'};
+  assert.deepEqual(review.reviewEntry(aside, '', '', FINAL), {entry: {check: 21, reset: true, evidence: 'e21'}});
+});
+
+test('a row that is not on the script\u2019s list says why', () => {
+  assert.equal(review.listLine({}), '');
+  assert.equal(review.listLine(null), '');
+  assert.match(review.listLine({list_doubt: 'unlisted'}), /does not carry the title of a check/);
+  assert.match(review.listLine({list_doubt: 'repeated'}), /carries the same CIS number/);
+  assert.match(review.listLine({list_doubt: 'repeated'}), /set it aside if it is not\.$/);
+});
+
+test('a comparison is recorded with the analyst\u2019s own count of the script\u2019s checks', () => {
+  assert.deepEqual(review.recordCount(' 12 '), {rows: 12});
+  assert.deepEqual(review.recordCount(0), {rows: 0});
+  for (const bad of ['', null, undefined, '-1', '1.5', 'twelve', '1e3', '1234567']) {
+    assert.match(review.recordCount(bad).error, /how many checks/);
+  }
+  assert.equal(
+    review.fileLine({reconciled: true, reconciled_by: 'A. Analyst', reconciled_rows: 12, reconciled_note: 'ok'}),
+    'Compared with the file the script wrote by A. Analyst (12 checks counted): ok'
+  );
+  // A file read by an earlier version is uploaded again: no comparison settles it.
+  assert.equal(review.fileLine({can_reconcile: false, reconciled: true}), 'Not verified.');
 });

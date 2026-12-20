@@ -9,6 +9,7 @@ a summary of the counts in ``data_artifacts`` for the cards and the scores
 
 # Django Imports
 from django.db import models
+from django.utils import timezone
 
 STATUS_COMPLIANT = "Compliant"
 STATUS_NOT_COMPLIANT = "Not-Compliant"
@@ -22,6 +23,26 @@ SCRIPT_STATUSES = (STATUS_COMPLIANT, STATUS_NOT_COMPLIANT, STATUS_NA, STATUS_UNK
 REVIEWABLE_STATUSES = (STATUS_UNKNOWN, STATUS_MANUAL)
 # What an analyst can decide.
 FINAL_STATUSES = (STATUS_COMPLIANT, STATUS_NOT_COMPLIANT, STATUS_NA)
+# What an analyst records for a row of a result file that is no check at all:
+# text of another check's details that the file's layout made look like a row.
+# The row is kept, with who set it aside and why, and is on no tab and in no count.
+STATUS_SET_ASIDE = "Not a check"
+# Everything an analyst can record against a row.
+DECISION_STATUSES = FINAL_STATUSES + (STATUS_SET_ASIDE,)
+
+# How a stored file's rows stand against the list of checks its benchmark's
+# script can write (:mod:`ghostwriter.rolodex.benchmark_checklists`).
+# Empty: the file was stored before rows were checked against a list.
+LIST_UNCHECKED = ""
+# Every row is a check of the list, and none is there twice.
+LIST_LISTED = "listed"
+# A row is not on the list, or two rows carry one number.
+LIST_DIFFERS = "differs"
+# No list is held for the benchmark.
+LIST_NONE = "none"
+# Why one row is not taken as a check of the list.
+DOUBT_UNLISTED = "unlisted"
+DOUBT_REPEATED = "repeated"
 
 EVENT_SET = "set"
 EVENT_CHANGED = "changed"
@@ -85,6 +106,13 @@ class BenchmarkResultFile(models.Model):
     reconciled_note = models.TextField(blank=True)
     reconciled_by = models.CharField(max_length=150, blank=True)
     reconciled_at = models.DateTimeField(null=True, blank=True)
+    # How many checks the analyst counted in the script's file when that was
+    # recorded. It has to be the number of rows kept here as checks.
+    reconciled_rows = models.PositiveIntegerField(null=True, blank=True)
+    # How the rows stand against the list of checks the benchmark's script
+    # can write (``LIST_*``). Empty on a file stored before that was looked
+    # at: nothing is known about such a file's rows, and it says so.
+    list_state = models.CharField(max_length=16, blank=True)
 
     class Meta:
         ordering = ["platform", "run", "benchmark", "id"]
@@ -112,6 +140,11 @@ class BenchmarkCheck(models.Model):
     # and ``status_as_read`` keeps what was read for the analyst to see.
     boundary_doubt = models.BooleanField(default=False)
     status_as_read = models.CharField(max_length=16, blank=True)
+    # Why the row is not taken as a check of the script's list (``DOUBT_*``):
+    # its title is not on it, or another row of the file carries its number.
+    # Such a row is held as Unknown too. Empty for a row that is on the list,
+    # and for one stored before rows were checked against a list.
+    list_doubt = models.CharField(max_length=16, blank=True)
     details = models.TextField(blank=True)
     cis_controls = models.TextField(blank=True)
     # A digest of the whole row as the file held it (title, status, details
@@ -159,6 +192,8 @@ class BenchmarkCheck(models.Model):
     def final_status(self) -> str:
         """The status the workbook shows: the analyst's where there is one, else the script's."""
 
+        if self.review_status == STATUS_SET_ASIDE:
+            return STATUS_SET_ASIDE
         if self.reviewable and self.review_status in FINAL_STATUSES:
             return self.review_status
         return self.script_status
@@ -218,6 +253,11 @@ class BenchmarkCoverageNote(models.Model):
     The result files cannot say why one is missing: not assessed, or not
     uploaded. Until someone records which, the workbook says its coverage is
     not verified. ``area`` is empty for a whole benchmark.
+
+    A record is about the result files a tenant or account holds: it lasts
+    while that tenant or account has files and the area or benchmark has
+    none. It is retired, with an entry in the history, when either stops
+    being so. ``by`` and ``at`` are who last wrote it and when.
     """
 
     project = models.ForeignKey("rolodex.Project", on_delete=models.CASCADE, related_name="benchmark_coverage_notes")
@@ -227,7 +267,7 @@ class BenchmarkCoverageNote(models.Model):
     area = models.CharField(max_length=64, blank=True)
     note = models.TextField()
     by = models.CharField(max_length=150, blank=True)
-    at = models.DateTimeField(auto_now_add=True)
+    at = models.DateTimeField(default=timezone.now)
 
     class Meta:
         ordering = ["platform", "run", "benchmark", "area"]

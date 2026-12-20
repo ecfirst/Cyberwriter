@@ -16,6 +16,9 @@
   'use strict';
 
   var NOTE_MAX = 2000;
+  // What a row that is no check at all is recorded as (models_benchmarks.STATUS_SET_ASIDE).
+  var SET_ASIDE = 'Not a check';
+
   var STATUS_BADGES = {
     'Compliant': 'badge-success',
     'Not-Compliant': 'badge-danger',
@@ -39,15 +42,23 @@
     var unchanged = status === String(check.review_status || '') && text === String(check.review_note || '');
     if (unchanged) { return {skip: true}; }
     if (!status) {
-      if (check.review_status) { return {entry: {check: check.id, reset: true}}; }
+      // Taking a decision off is a change like any other: it says what the
+      // page showed, and is refused when the check has changed since.
+      if (check.review_status) { return {entry: {check: check.id, reset: true, evidence: check.evidence}}; }
       return text ? {error: 'Choose a final status for this check.'} : {skip: true};
     }
-    if ((finalStatuses || []).indexOf(status) < 0) { return {error: 'Choose a final status for this check.'}; }
+    var setAside = status === SET_ASIDE;
+    if (setAside ? !check.can_set_aside : (check.reviewable === false || (finalStatuses || []).indexOf(status) < 0)) {
+      return {error: 'Choose a final status for this check.'};
+    }
     if (!text) { return {error: 'Give the evidence or the reason for this status.'}; }
     if (text.length > NOTE_MAX) { return {error: 'Keep the note to ' + NOTE_MAX + ' characters.'}; }
-    // The evidence the decision was made on: the server refuses it when the
-    // check's result file or long-details file has been replaced since.
+    // What the page showed for the check: the server refuses the change
+    // when the check's result file or long-details file has been replaced
+    // since, or someone else has decided it.
     var entry = {check: check.id, status: status, note: text, evidence: check.evidence};
+    // A row set aside as no check is not a decision on its details.
+    if (setAside) { return {entry: entry}; }
     if (detailsOwed(check)) {
       if (!withoutDetails) {
         return {error: 'Attach the long-details file, or tick that the decision rests on other evidence.'};
@@ -80,6 +91,18 @@
    */
   var LEAVE_QUESTION = 'The decisions on this page are not saved. Leave them?';
 
+  /**
+   * Why a row is not taken as a check of the benchmark's script, as a
+   * sentence, or '' for a row that is one.
+   */
+  function listLine(check) {
+    if (!check || !check.list_doubt) { return ''; }
+    var why = check.list_doubt === 'repeated'
+      ? 'Another row of this file carries the same CIS number, and a script writes each check once.'
+      : 'This row does not carry the title of a check the benchmark\u2019s script writes.';
+    return why + ' It may be text of the check before it. Decide it if it is a check; set it aside if it is not.';
+  }
+
   function doubtLine(check) {
     if (!check || !check.boundary_doubt) { return ''; }
     return 'This row of the result file could not be read with certainty' +
@@ -107,8 +130,8 @@
     if (check.has_details_file && check.details_unverified) {
       return {
         owed: true,
-        text: 'A file was kept for this check before files were tied to one check, and it could belong to ' +
-          'another check of the same name. Attach this check\u2019s file to it again.',
+        text: 'A file was kept for this check before files were tied to one check, so whose file it is was ' +
+          'never recorded. Attach this check\u2019s file to it again.',
       };
     }
     if (check.has_details_file) {
@@ -123,11 +146,20 @@
   /* A result file the reader was unsure of, as one sentence about where it stands. */
   function fileLine(file) {
     if (!file) { return ''; }
+    if (file.can_reconcile === false) { return 'Not verified.'; }
     if (!file.reconciled) { return 'Not yet compared with the file the script wrote.'; }
+    var counted = typeof file.reconciled_rows === 'number' ? ' (' + file.reconciled_rows + ' checks counted)' : '';
     return 'Compared with the file the script wrote' +
       (file.reconciled_by ? ' by ' + file.reconciled_by : '') +
-      (file.reconciled_at ? ' on ' + String(file.reconciled_at).slice(0, 10) : '') +
+      (file.reconciled_at ? ' on ' + String(file.reconciled_at).slice(0, 10) : '') + counted +
       (file.reconciled_note ? ': ' + file.reconciled_note : '.');
+  }
+
+  /* How many checks the script's file holds, as typed: a whole number, or why it cannot be sent. */
+  function recordCount(value) {
+    var text = String(value === null || value === undefined ? '' : value).trim();
+    if (!/^\d{1,6}$/.test(text)) { return {error: 'Say how many checks the script\u2019s file holds.'}; }
+    return {rows: parseInt(text, 10)};
   }
 
   /* What a record sends: the note, checked, or why it cannot be sent. */
@@ -158,6 +190,9 @@
     detailsFileState: detailsFileState,
     detailsOwed: detailsOwed,
     fileLine: fileLine,
+    listLine: listLine,
+    recordCount: recordCount,
+    SET_ASIDE: SET_ASIDE,
     recordNote: recordNote,
     NOTE_MAX: NOTE_MAX
   };
@@ -252,6 +287,7 @@
       if (!response.ok || data === null) {
         var failure = new Error((data && data.error) || fallback);
         failure.data = data;
+        failure.status = response.status;
         throw failure;
       }
       return data;
@@ -274,9 +310,10 @@
 
   /*
    * A button that opens a note box. Nothing is recorded without a note
-   * saying what the record rests on. send(note) returns a promise.
+   * saying what the record rests on. With countLabel a number is asked
+   * for as well. send(note, rows) returns a promise.
    */
-  function recordControl(label, placeholder, send) {
+  function recordControl(label, placeholder, send, countLabel) {
     var holder = el('div', 'mt-1');
     var open = button('btn btn-sm btn-outline-secondary', label, function () {
       open.style.display = 'none';
@@ -291,12 +328,23 @@
     note.placeholder = placeholder;
     note.setAttribute('aria-label', placeholder);
     var problem = el('div', 'small text-danger');
+    var count = null;
+    if (countLabel) {
+      count = el('input', 'form-control form-control-sm mb-1');
+      count.type = 'number';
+      count.min = '0';
+      count.step = '1';
+      count.placeholder = countLabel;
+      count.setAttribute('aria-label', countLabel);
+      count.style.maxWidth = '24rem';
+    }
     var save = button('btn btn-sm btn-primary mr-1', 'Record', function () {
       var checked = recordNote(note.value);
-      problem.textContent = checked.error || '';
-      if (checked.error) { return; }
+      var counted = count && !checked.error ? recordCount(count.value) : {};
+      problem.textContent = checked.error || counted.error || '';
+      if (checked.error || counted.error) { return; }
       save.disabled = true;
-      send(checked.note).catch(function (error) {
+      send(checked.note, counted.rows).catch(function (error) {
         save.disabled = false;
         problem.textContent = error.message || 'Unable to record that.';
       });
@@ -307,6 +355,7 @@
       problem.textContent = '';
     });
     form.appendChild(note);
+    if (count) { form.appendChild(count); }
     form.appendChild(problem);
     form.appendChild(save);
     form.appendChild(cancel);
@@ -415,6 +464,8 @@
       card.appendChild(head);
       card.appendChild(el('div', 'small text-muted mb-1',
         [check.run, check.benchmark, check.area].filter(Boolean).join(' \u2014 ')));
+      var listed = listLine(check);
+      if (listed) { card.appendChild(el('div', 'alert alert-danger py-1 px-2 small mb-1', listed)); }
       var doubt = doubtLine(check);
       if (doubt) { card.appendChild(el('div', 'alert alert-warning py-1 px-2 small mb-1', doubt)); }
       card.appendChild(preBlock(check.details, check.details_cut));
@@ -450,7 +501,10 @@
         controls.style.whiteSpace = 'pre-wrap';
         card.appendChild(controls);
       }
-      if (!check.reviewable) { return card; }
+      // A check the script decided is not changed. A row that may be no
+      // check at all can still be set aside, whatever status it was read with.
+      var aside = data.set_aside_status || SET_ASIDE;
+      if (!check.reviewable && !check.can_set_aside && check.review_status !== aside) { return card; }
 
       var form = el('div', 'form-row align-items-start mt-2');
       var statusCol = el('div', 'col-12 col-md-3 mb-1');
@@ -459,11 +513,16 @@
       var blank = el('option', null, check.review_status ? 'Back to ' + check.script_status : 'Not decided');
       blank.value = '';
       select.appendChild(blank);
-      (data.final_statuses || []).forEach(function (status) {
+      (check.reviewable ? data.final_statuses || [] : []).forEach(function (status) {
         var option = el('option', null, status);
         option.value = status;
         select.appendChild(option);
       });
+      if (check.can_set_aside || check.review_status === aside) {
+        var asideOption = el('option', null, 'Not a check: set this row aside');
+        asideOption.value = aside;
+        select.appendChild(asideOption);
+      }
       select.value = check.review_status || '';
       statusCol.appendChild(select);
       var noteCol = el('div', 'col-12 col-md-9 mb-1');
@@ -576,12 +635,14 @@
               record({reconcile: {file: file.id, reset: true}}, 'The record was taken back.')
                 .catch(function (error) { say(error.message || 'Unable to record that.', 'danger'); });
             }));
-          } else {
+          } else if (file.can_reconcile !== false) {
+            // The count is the analyst's own, from the script's file. It is
+            // not offered here: it has to agree with the rows kept as checks.
             row.appendChild(recordControl('Record that it was compared with the script\u2019s file',
-              'What was compared, and what was found (required)', function (note) {
+              'What was compared, and what was found (required)', function (note, rows) {
                 if (dirty() && !root.confirm(LEAVE_QUESTION)) { return Promise.reject(new Error('Not recorded.')); }
-                return record({reconcile: {file: file.id, note: note}}, 'The comparison was recorded.');
-              }));
+                return record({reconcile: {file: file.id, note: note, rows: rows}}, 'The comparison was recorded.');
+              }, 'Checks in the script\u2019s file (count them there)'));
           }
         }
         box.appendChild(row);
@@ -706,10 +767,20 @@
       }).catch(function (error) {
         save.disabled = false;
         var failed = error.data && error.data.check;
+        if (error.status === 409 && failed) {
+          // The check is not what this page showed: someone replaced its
+          // evidence or decided it. What is held now is shown, with why.
+          return load().then(function () {
+            say((error.message || 'A check changed after the page was loaded.') +
+              ' Nothing was saved, and the list now shows what is held. Decisions typed on this page ' +
+              'have to be entered again.', 'danger');
+          });
+        }
         state.rows.forEach(function (row) {
           if (row.check.id === failed) { row.problem.textContent = error.message; }
         });
         say((error.message || 'Unable to save the decisions.') + ' Nothing was saved.', 'danger');
+        return null;
       });
     }
 
@@ -956,6 +1027,8 @@
     detailsFileState: detailsFileState,
     detailsOwed: detailsOwed,
     fileLine: fileLine,
+    listLine: listLine,
+    recordCount: recordCount,
     recordNote: recordNote
   };
 })(typeof window !== 'undefined' ? window : globalThis);

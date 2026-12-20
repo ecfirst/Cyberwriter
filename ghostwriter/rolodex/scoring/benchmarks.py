@@ -258,14 +258,21 @@ def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> Lis
     unverified = int(results.get("external_unverified") or 0)
     if unverified:
         warnings.append(
-            f"{unverified} long-details file(s) were kept before files were tied to one check and could belong "
-            "to another check of the same name. Attach each to its check again in Review checks."
+            f"{unverified} long-details file(s) were kept before files were tied to one check, so whose file "
+            "each is was never recorded. Attach each to its check again in Review checks."
         )
-    unreconciled = int(results.get("unreconciled_files") or 0)
-    if unreconciled:
+    unchecked = int(results.get("unchecked_files") or 0)
+    if unchecked:
         warnings.append(
-            f"{unreconciled} result file(s) were not read with certainty. Compare each with the file the "
-            "script wrote and record that in Review checks; until then the workbook is marked DRAFT."
+            f"{unchecked} result file(s) were read before rows were checked against the list of checks the "
+            "benchmark's script writes. Upload them again; until then the workbook is marked DRAFT."
+        )
+    unreconciled = int(results.get("unreconciled_files") or 0) - unchecked
+    if unreconciled > 0:
+        warnings.append(
+            f"{unreconciled} result file(s) cannot be relied on as they were read. Settle the rows in doubt, "
+            "compare each file with the one the script wrote and record that in Review checks; until then "
+            "the workbook is marked DRAFT."
         )
     # What the files' reader was unsure of. It is kept with each file, so it
     # is said here every time the card is drawn, not only when the file arrives.
@@ -298,6 +305,16 @@ def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> Lis
             warnings.append(
                 f"{int(notes['number_breaks'])} check(s) carry no CIS number or one from another section than "
                 "most of their file. Compare them with the script's file."
+            )
+        if int(notes.get("unlisted_checks") or 0):
+            warnings.append(
+                f"{int(notes['unlisted_checks'])} row(s) do not carry the title of a check the benchmark's "
+                "script writes. Decide each in Review checks, or set it aside as not being a check."
+            )
+        if int(notes.get("repeated_checks") or 0):
+            warnings.append(
+                f"{int(notes['repeated_checks'])} row(s) carry a CIS number another row of their file carries. "
+                "Decide each in Review checks, or set it aside as not being a check."
             )
         if int(notes.get("cut_rows") or 0):
             warnings.append(f"{int(notes['cut_rows'])} check(s) were longer than Cyberwriter keeps and were cut.")
@@ -393,7 +410,7 @@ def derive_cloud_benchmarks(
 
 # What a run's entry says about who uploaded a file and which row of the
 # database holds it. It is for the card, and is in no report or AI input.
-_ANALYST_KEYS = frozenset({"uploaded_by", "uploaded_at", "file_id", "reconciled"})
+_ANALYST_KEYS = frozenset({"uploaded_by", "uploaded_at", "file_id", "reconciled", "list_state"})
 
 
 def platforms_of_project(project: Any) -> List[str]:

@@ -84,7 +84,9 @@ from ghostwriter.rolodex.scoring.benchmarks import (
     scope_cloud_config,
 )
 from ghostwriter.rolodex.scoring.endpoint_cloud import (
-    project_wifi_assessed,
+    WIFI_ASSESSED,
+    WIFI_UNVERIFIED,
+    project_wifi_state,
     scope_endpoint_artifacts,
     scope_endpoint_cap,
     scope_endpoint_workbook,
@@ -804,9 +806,9 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         # Open wireless history is read from domain-joined computers only.
         # In cloud mode what an earlier mode left is not reported anywhere:
         # not in the workbook values, the artifacts or the action plan.
-        wifi_assessed = project_wifi_assessed(instance, workbook_data)
-        if not wifi_assessed:
-            workbook_data = scope_endpoint_workbook(workbook_data, False)
+        wifi_state = project_wifi_state(instance, workbook_data)
+        if wifi_state != WIFI_ASSESSED:
+            workbook_data = scope_endpoint_workbook(workbook_data, False, unverified=wifi_state == WIFI_UNVERIFIED)
             data["workbook_data"] = workbook_data
             data["data_artifacts"] = scope_endpoint_artifacts(data.get("data_artifacts"), False)
             if "cap" in data:

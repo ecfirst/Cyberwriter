@@ -26,8 +26,10 @@ from ghostwriter.rolodex import benchmark_catalog as catalog
 from ghostwriter.rolodex import benchmark_results as results
 from ghostwriter.rolodex.models import Project
 from ghostwriter.rolodex.models_benchmarks import (
+    DECISION_STATUSES,
     FINAL_STATUSES,
     REVIEWABLE_STATUSES,
+    STATUS_SET_ASIDE,
     BenchmarkCheck,
 )
 from ghostwriter.rolodex.option_cards import build_option_cards
@@ -118,19 +120,24 @@ def check_payload(check, platform, unverified=frozenset()):
         # Unknown, and this is what the row itself said.
         "boundary_doubt": check.boundary_doubt,
         "status_as_read": check.status_as_read,
+        # Why the row is not taken as a check of the script's list, and
+        # whether it may be recorded as not being a check at all.
+        "list_doubt": check.list_doubt,
+        "can_set_aside": results.can_set_aside(check),
         "details": details,
         "details_cut": details_cut,
         "text_cut": check.text_cut,
         "wants_details_file": wants_file,
         "has_details_file": held,
-        # Kept before files were tied to one check, where another check of
-        # the same name could have been meant: to be attached again.
+        # Kept before files were tied to one check, so whose file it is was
+        # never recorded: to be attached again.
         "details_unverified": wants_file and check.pk in unverified,
         "external_file_name": check.external_file_name if held else "",
         "external_details": external if held else "",
         "external_cut": external_cut,
-        # What this check's evidence is now. A decision hands it back, and
-        # is refused when the evidence has changed since the list was loaded.
+        # What this check's evidence and decision are now. Every change to
+        # the check hands it back, and is refused when either has changed
+        # since the list was loaded.
         "evidence": results.check_token(check, check.external_chars),
         "cis_controls": results.controls_for_display(check.cis_controls),
         "review_status": check.review_status,
@@ -399,17 +406,22 @@ class BenchmarkChecks(BenchmarkView):
         area = results.clean_run(request.GET.get("area"))
         if area:
             checks = checks.filter(result_file__area=area)
-        reviewable = checks.filter(script_status__in=REVIEWABLE_STATUSES)
+        # To decide: what the script left open and nobody has decided or set
+        # aside. Decided here: everything an analyst recorded something against.
+        open_checks = checks.filter(script_status__in=REVIEWABLE_STATUSES).exclude(
+            review_status__in=DECISION_STATUSES
+        )
+        recorded = checks.filter(review_status__in=DECISION_STATUSES)
         counts = {
             "all": checks.count(),
-            "unresolved": reviewable.exclude(review_status__in=FINAL_STATUSES).count(),
-            "resolved": reviewable.filter(review_status__in=FINAL_STATUSES).count(),
+            "unresolved": open_checks.count(),
+            "resolved": recorded.count(),
         }
         state = request.GET.get("state") or "unresolved"
         if state == "unresolved":
-            checks = reviewable.exclude(review_status__in=FINAL_STATUSES)
+            checks = open_checks
         elif state == "resolved":
-            checks = reviewable.filter(review_status__in=FINAL_STATUSES)
+            checks = recorded
         elif state != "all":
             return JsonResponse({"error": "Unknown list."}, status=400)
         try:
@@ -431,17 +443,16 @@ class BenchmarkChecks(BenchmarkView):
             check_payload(check, platform, unverified)
             for check in checks_for_list(checks)[(page - 1) * size : page * size]
         ]
-        # What the reader was unsure of, file by file, for the tenant or account shown.
+        # What cannot be relied on as read, file by file, for the tenant or account shown.
         files = results.BenchmarkResultFile.objects.filter(project=project, platform=platform.key)
         if run:
             files = files.filter(run=run)
         reading_notes = {}
         read_with_doubt = []
         for stored in files:
-            notes = results.clean_parse_notes(stored.parse_notes)
-            if not notes:
+            if not results.needs_record(stored):
                 continue
-            for key, value in notes.items():
+            for key, value in results.clean_parse_notes(stored.parse_notes).items():
                 reading_notes[key] = reading_notes.get(key, 0) + value
             read_with_doubt.append(file_payload(stored))
         return JsonResponse(
@@ -458,6 +469,8 @@ class BenchmarkChecks(BenchmarkView):
                 # Each file the reader was unsure of, and whether someone compared it with the script's.
                 "files": read_with_doubt,
                 "final_statuses": list(FINAL_STATUSES),
+                # What a row that is no check is recorded as, where a row allows it.
+                "set_aside_status": STATUS_SET_ASIDE,
                 "can_edit": project.user_can_edit(request.user),
             }
         )
@@ -492,25 +505,31 @@ class BenchmarkReviews(BenchmarkView):
 
 
 def file_payload(stored):
-    """A result file the reader was unsure of: what it noted, and who compared it with the script's file."""
+    """A result file that cannot be relied on as read: why, and who compared it with the script's file."""
 
+    unchecked = stored.list_state == results.LIST_UNCHECKED
     return {
         "id": stored.pk,
         "run": stored.run,
         "file_name": stored.file_name,
-        "notes": results.parse_note_lines(stored.parse_notes),
-        "reconciled": bool(stored.reconciled_at),
+        "notes": results.file_note_lines(stored),
+        "list_state": stored.list_state,
+        # A file stored before rows were checked against a list is uploaded again, not compared.
+        "can_reconcile": not unchecked,
+        "reconciled": bool(stored.reconciled_at) and not unchecked,
         "reconciled_by": stored.reconciled_by,
         "reconciled_at": stored.reconciled_at.isoformat() if stored.reconciled_at else None,
         "reconciled_note": stored.reconciled_note,
+        "reconciled_rows": stored.reconciled_rows,
     }
 
 
 class BenchmarkRecords(BenchmarkView):
     """Record what the result files cannot say for themselves, or take a record back.
 
-    ``{"reconcile": {"file": id, "note": ...}}``: a file the reader was
-    unsure of was compared with the file the script wrote.
+    ``{"reconcile": {"file": id, "note": ..., "rows": n}}``: a file that
+    cannot be relied on as read was compared with the file the script
+    wrote, which holds ``n`` checks.
     ``{"coverage": {"run": ..., "benchmark": ..., "area": ..., "note": ...}}``:
     an area or a benchmark with no result file was not part of the
     assessment. Either with ``"reset": true`` takes the record back.
@@ -551,6 +570,7 @@ class BenchmarkRecords(BenchmarkView):
                     platform.key,
                     reconcile["file"],
                     reconcile.get("note"),
+                    rows=reconcile.get("rows"),
                     reset=reconcile.get("reset") is True,
                     user=request.user,
                 )

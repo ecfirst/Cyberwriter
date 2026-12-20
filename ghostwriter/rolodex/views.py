@@ -220,7 +220,10 @@ from ghostwriter.rolodex.scoring.context import build_scoring_context
 from ghostwriter.rolodex.scoring.benchmarks import platforms_of_project, scope_cloud_config
 from ghostwriter.rolodex.scoring.endpoint_cloud import (
     endpoint_wifi_assessed,
+    WIFI_ASSESSED,
+    WIFI_UNVERIFIED,
     project_wifi_assessed,
+    project_wifi_state,
     scope_endpoint_metrics,
 )
 from ghostwriter.rolodex.password_scope import (
@@ -564,7 +567,8 @@ def _build_ai_review_prompt(
         # Open wireless history is read from domain-joined computers only.
         # In cloud mode a count kept from an earlier mode is not sent, and
         # the request says so, so no conclusion is drawn about it.
-        wifi_assessed = project_wifi_assessed(project, workbook)
+        wifi_state = project_wifi_state(project, workbook)
+        wifi_assessed = wifi_state == WIFI_ASSESSED
         if not wifi_assessed:
             metrics = scope_endpoint_metrics(metrics, False)
         payload: Any = (
@@ -572,7 +576,10 @@ def _build_ai_review_prompt(
         )
         if not wifi_assessed:
             payload["open_wifi_note"] = (
-                "Open wireless network history was not collected for this assessment. Say nothing about it."
+                "Whether open wireless network history was collected for this assessment could not be "
+                "established, so no figure for it is given. Say nothing about it."
+                if wifi_state == WIFI_UNVERIFIED
+                else "Open wireless network history was not collected for this assessment. Say nothing about it."
             )
         details = json.dumps(_attach_risk(payload), indent=2, default=str)
     elif normalized_key == "snmp":
@@ -1547,6 +1554,7 @@ def _build_grouped_data_responses(
     question_definitions: List[Dict[str, Any]],
     existing_grouped: Optional[Dict[str, Any]] = None,
     workbook_data: Optional[Dict[str, Any]] = None,
+    wifi_assessed: Optional[bool] = None,
 ) -> Dict[str, Any]:
     normalized = dict(responses or {})
     wireless_values = normalized.pop("wireless", None)
@@ -1665,7 +1673,7 @@ def _build_grouped_data_responses(
     if isinstance(workbook_data, dict):
         endpoint_section = grouped.get("endpoint")
         if isinstance(endpoint_section, dict):
-            _merge_endpoint_summary(endpoint_section, workbook_data)
+            _merge_endpoint_summary(endpoint_section, workbook_data, wifi_assessed)
 
     return grouped
 
@@ -1738,7 +1746,18 @@ def _coerce_firewall_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     return hydrated
 
 
-def _merge_endpoint_summary(section: Dict[str, Any], workbook_data: Dict[str, Any]) -> None:
+def _merge_endpoint_summary(
+    section: Dict[str, Any], workbook_data: Dict[str, Any], wifi_assessed: Optional[bool] = None
+) -> None:
+    """Write the endpoint answers' summary strings.
+
+    ``wifi_assessed`` is whether open wireless history is a result of the
+    project's assessment (:func:`project_wifi_assessed`). Callers that hold
+    the project pass it; without it only the workbook's own mode is asked.
+    """
+
+    if wifi_assessed is None:
+        wifi_assessed = endpoint_wifi_assessed(workbook_data)
     summary_keys = {
         "domains_str",
         "ood_count_str",
@@ -1820,11 +1839,11 @@ def _merge_endpoint_summary(section: Dict[str, Any], workbook_data: Dict[str, An
     section["domains_str"] = "/".join(domains)
     section["ood_count_str"] = "/".join(ood_counts)
     section["ood_risk_string"] = "/".join(ood_risks)
-    if endpoint_wifi_assessed(workbook_data):
+    if wifi_assessed:
         section["wifi_count_str"] = "/".join(wifi_counts)
         section["wifi_risk_string"] = "/".join(wifi_risks)
     else:
-        # Not collected in cloud mode: blank, not a row of zeros. The
+        # Not collected in cloud mode, or not known to have been: blank, not a row of zeros. The
         # answers held on each entry are kept for a return to the other mode.
         section["wifi_count_str"] = ""
         section["wifi_risk_string"] = ""
@@ -7404,6 +7423,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 questions,
                 existing_grouped=existing_grouped,
                 workbook_data=project.workbook_data,
+                wifi_assessed=project_wifi_assessed(project, project.workbook_data),
             )
             project.data_responses = ensure_data_responses_defaults(refreshed_responses)
             project.save(update_fields=["data_responses"])
@@ -7629,6 +7649,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             questions,
             existing_grouped=existing_grouped,
             workbook_data=project.workbook_data,
+            wifi_assessed=project_wifi_assessed(project, project.workbook_data),
         )
         project.data_responses = ensure_data_responses_defaults(refreshed_responses)
         project.save(update_fields=["data_responses"])
@@ -8581,6 +8602,7 @@ class ProjectDataResponsesUpdate(RoleBasedAccessControlMixin, SingleObjectMixin,
                 questions,
                 existing_grouped=existing_grouped,
                 workbook_data=project.workbook_data,
+                wifi_assessed=project_wifi_assessed(project, project.workbook_data),
             )
 
             project.data_responses = ensure_data_responses_defaults(grouped_responses)

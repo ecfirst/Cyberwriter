@@ -37,8 +37,9 @@ from django.core.management.base import CommandError
 from django.test import Client, SimpleTestCase, TestCase
 
 # Ghostwriter Libraries
-from ghostwriter.factories import UserFactory
+from ghostwriter.factories import MgrFactory, UserFactory
 from ghostwriter.rolodex import benchmark_catalog as catalog
+from ghostwriter.rolodex import benchmark_checklists as checklists
 from ghostwriter.rolodex import benchmark_results as results
 from ghostwriter.rolodex import option_cards
 from ghostwriter.rolodex import views as rolodex_views
@@ -50,6 +51,7 @@ from ghostwriter.rolodex.models_benchmarks import (
     BenchmarkResultFile,
 )
 from ghostwriter.rolodex.tests.test_benchmark_results import (
+    made_up_titles,
     ADMIN_ROWS,
     AWS_RUN,
     AWS_RUN_2,
@@ -73,6 +75,19 @@ from ghostwriter.rolodex.tests.test_benchmark_round2 import (
     references,
     summary_cells,
 )
+
+
+# The rows of this module carry made-up titles: see ``made_up_titles``.
+_titles = made_up_titles()
+
+
+def setUpModule():
+    _titles.start()
+
+
+def tearDownModule():
+    _titles.stop()
+
 
 AWS_AREAS = ("IAM", "Storage", "Logging", "Monitoring", "Networking")
 AZURE_TENANT = "contoso.com"
@@ -281,14 +296,22 @@ class StrictRowShapeTests(SimpleTestCase):
         self.assertEqual(read(parsed), [("5.1 Long one", "Unknown", "Compliant")])
         self.assertEqual(parsed.notes["split_doubt"], 1)
 
-    def test_text_laid_out_exactly_like_a_whole_row_cannot_be_told_from_one(self):
-        # What the reader cannot do, pinned: nothing in such a file says the
-        # middle row is text of the first. It is why a file's count of checks
-        # is compared with the script's, and why the format should change.
+    def test_text_laid_out_exactly_like_a_whole_row_is_not_taken_for_a_check(self):
+        # The reader alone cannot tell: nothing in such a file's layout says
+        # the second row is text of the first, and it notes nothing.
         details = 'intro "x"\t"y"\n1.5 Data row\tCompliant\t"embedded'
-        parsed = parse(result_text(row("1.1 Real", "Unknown", details, "real control")))
-        self.assertEqual([check["item"] for check in parsed.checks], ["1.1 Real", "1.5 Data row"])
+        real = "1.1.1 (L1) Ensure Administrative accounts are cloud-only"
+        parsed = parse(result_text(row(real, "Compliant", details, "real control")))
+        self.assertEqual([check["item"] for check in parsed.checks], [real, "1.5 Data row"])
         self.assertEqual(parsed.notes, {})
+        # So the reader is not the last word. The row carries no title that
+        # the benchmark's script writes: it is held, with the check before
+        # it, and neither is counted as the row said.
+        with mock.patch.object(results, "known_checks", checklists.checklist):
+            self.assertEqual(results.apply_checklist(parsed, "m365", "foundations"), "differs")
+        self.assertEqual(read(parsed), [(real, "Unknown", "Compliant"), ("1.5 Data row", "Unknown", "Compliant")])
+        self.assertEqual([check["list_doubt"] for check in parsed.checks], ["", "unlisted"])
+        self.assertEqual(parsed.notes, {"unlisted_checks": 1, "doubtful_checks": 2})
         # Numbered for another section than the rest of its file, it is at least pointed at.
         other = parse(
             result_text(
@@ -406,8 +429,8 @@ class SourceIntegrityTests(RecordsHttpCase):
         decide(self.project, self.doubtful, "Compliant", "Compared with the script's file", platform="aws")
         self.stored = self.doubtful.result_file
 
-    def reconcile(self, note="Opened the script's file: 2 checks, as read here.", **more):
-        return self.record({"reconcile": dict({"file": self.stored.pk, "note": note}, **more)})
+    def reconcile(self, note="Opened the script's file: 2 checks, as read here.", rows=2, **more):
+        return self.record({"reconcile": dict({"file": self.stored.pk, "note": note, "rows": rows}, **more)})
 
     def test_every_check_decided_is_not_a_final_workbook_while_a_file_was_read_with_doubt(self):
         preview = self.preview()
@@ -439,7 +462,7 @@ class SourceIntegrityTests(RecordsHttpCase):
         held = results.summary(project)["aws"]
         self.assertEqual((held["unreconciled_files"], held["unresolved"]), (1, 0))
         entry = project.workbook_data["cloud_config"]["platforms"]["aws"]
-        self.assertTrue(any("were not read with certainty" in line for line in entry["result_warnings"]))
+        self.assertTrue(any("cannot be relied on as they were read" in line for line in entry["result_warnings"]))
         missing = option_cards.missing_benchmark_evidence(project.data_artifacts, {"cloud.aws"})
         self.assertTrue(any("read with doubt and not compared" in line for line in missing))
 
@@ -480,9 +503,11 @@ class SourceIntegrityTests(RecordsHttpCase):
         self.assertEqual(self.states()["source"], "unreconciled")
         self.stored = BenchmarkResultFile.objects.get(project=self.project, platform="aws", area="iam")
         doubtful = BenchmarkCheck.objects.get(result_file=self.stored, boundary_doubt=True)
-        # The row itself did not change, so its decision came along; the file's record did not.
-        self.assertEqual(doubtful.final_status, "Compliant")
-        self.assertEqual(self.reconcile().status_code, 200)
+        # Neither came along. The row was not read with certainty, so that it reads the same in
+        # another file does not make it the same check: its decision is offered again, not applied.
+        self.assertEqual((doubtful.final_status, doubtful.prior_status), ("Unknown", "Compliant"))
+        self.assertEqual(self.reconcile(rows=2).status_code, 400)
+        self.assertEqual(self.reconcile(rows=3).status_code, 200)
         self.assertEqual(self.states()["source"], "reconciled")
         self.assertEqual(self.reconcile(reset=True, note=None).status_code, 200)
         self.assertEqual(self.states()["source"], "unreconciled")
@@ -771,9 +796,10 @@ class UsableEvidenceTests(BenchmarkHttpCase):
         self.assertEqual(self.missing(), 1)
         migration.mark_usable_details(django_apps, None)
         check = self.consent_check()
-        # Usable, and no digest is made up for text whose whole is not known.
+        # Usable, and no digest is made up for text whose whole is not known. Whose file it is was
+        # never recorded either, so it is held and not yet taken as this check's.
         self.assertEqual((check.external_usable, check.external_sha256), (True, ""))
-        self.assertEqual((self.missing(), results.summary(self.project)["m365"]["external_unverified"]), (0, 0))
+        self.assertEqual((self.missing(), results.summary(self.project)["m365"]["external_unverified"]), (0, 1))
 
     def test_an_old_file_that_another_check_of_the_same_name_could_own_is_not_taken_as_its_own(self):
         project = cloud_project()
@@ -791,7 +817,7 @@ class UsableEvidenceTests(BenchmarkHttpCase):
             (model["external_unverified"], model["external"], model["states"]["evidence"]["ok"]), (1, [], False)
         )
         self.assertIn("It is not delivered", model["benchmarks"][0]["areas"][0]["rows"][0]["details"])
-        self.assertTrue(any("could belong to another check of the same name" in line for line in model["coverage"]))
+        self.assertTrue(any("whose file each is was never recorded" in line for line in model["coverage"]))
         # Decided only by saying that it rests on something else.
         with self.assertRaises(results.ReviewError):
             decide(project, first, "Compliant", "Seen in the portal")
@@ -1099,15 +1125,15 @@ class FullHistoryTests(BenchmarkHttpCase):
                 [(entry["action"], entry["to_status"]) for entry in rows], [("set", "Compliant"), ("changed", "N/A")]
             )
             self.assertTrue(all(len(entry["evidence_sha256"]) == 64 for entry in rows))
+            operator = MgrFactory()
+            common = dict(project_id=self.project.pk, remove=True, operator=operator.username, stdout=out)
             with self.assertRaises(CommandError):
-                call_command("archive_benchmark_history", project_id=self.project.pk, output=kept, remove=True)
+                call_command("archive_benchmark_history", output=kept, **common)
             self.assertEqual(BenchmarkCheckEvent.objects.filter(project=self.project).count(), 2)
             archive = os.path.join(folder, "archive.jsonl")
-            call_command(
-                "archive_benchmark_history", project_id=self.project.pk, output=archive, remove=True, stdout=out
-            )
+            call_command("archive_benchmark_history", output=archive, **common)
             (left,) = BenchmarkCheckEvent.objects.filter(project=self.project)
-            self.assertEqual((left.action, left.by), ("archived", "archive_benchmark_history"))
+            self.assertEqual((left.action, left.by), ("archived", operator.username))
             self.assertIn("2 entries", left.note)
             self.assertIn("archive.jsonl", left.note)
             self.assertNotIn(folder, left.note)
@@ -1277,15 +1303,22 @@ class AttachmentRevisionTests(RecordsHttpCase):
         self.assertEqual(check.external_sha256, results.text_digest("new: failed\n"))
         self.assertFalse(BenchmarkCheckEvent.objects.filter(project=self.project, action="carried over").exists())
 
-    def test_a_file_kept_before_digests_were_is_compared_by_its_text(self):
+    def test_a_file_kept_before_digests_were_is_never_the_same_evidence(self):
         self.decided()
         BenchmarkCheck.objects.filter(pk=self.consent_check().pk).update(external_sha256="")
-        self.assertEqual(self.attach("old: met\n").status_code, 200)
+        # The same text, attached to the check itself. Whose file the old one was is not known,
+        # so the decision made while it was held is made again.
+        answer = self.attach("old: met\n")
+        self.assertEqual(answer.status_code, 200)
+        self.assertFalse(any("already held this text" in note for note in answer.json()["accepted"][0]["notes"]))
         check = self.consent_check()
-        self.assertEqual((check.final_status, check.external_sha256), ("Compliant", results.text_digest("old: met\n")))
-        BenchmarkCheck.objects.filter(pk=check.pk).update(external_sha256="")
-        self.assertEqual(self.attach("old: met \n").status_code, 200)
-        self.assertEqual(self.consent_check().final_status, "Unknown")
+        self.assertEqual(
+            (check.final_status, check.prior_status, check.external_sha256),
+            ("Unknown", "Compliant", results.text_digest("old: met\n")),
+        )
+        event = BenchmarkCheckEvent.objects.filter(project=self.project, action="invalidated").last()
+        self.assertIn("attached to it again", event.note)
+        self.assertIn("sha256 not kept ->", event.note)
 
     def test_a_check_of_another_project_or_platform_is_not_reached(self):
         other = cloud_project()

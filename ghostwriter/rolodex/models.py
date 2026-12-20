@@ -2046,7 +2046,7 @@ class Project(models.Model):
         from ghostwriter.rolodex.scoring import registry as option_registry
         from ghostwriter.rolodex.scoring.apply import apply_option_scorers, derive_option_data
         from ghostwriter.rolodex.scoring.context import set_attack_path_cap_facts
-        from ghostwriter.rolodex.scoring.endpoint_cloud import endpoint_wifi_assessed
+        from ghostwriter.rolodex.scoring.endpoint_cloud import project_wifi_assessed
         from ghostwriter.rolodex.password_scope import (
             blank_cracking_summary,
             password_cracking_in_scope,
@@ -3576,8 +3576,9 @@ class Project(models.Model):
             endpoint_domains = None
 
         # Open wireless history is not collected in cloud mode, so a count
-        # kept from an earlier mode raises nothing.
-        wifi_assessed = endpoint_wifi_assessed(workbook_payload)
+        # kept from an earlier mode raises nothing. Nor does one on a scoped
+        # project whose mode cannot be established.
+        wifi_assessed = project_wifi_assessed(self, workbook_payload)
         if isinstance(endpoint_domains, list):
             for domain_entry in endpoint_domains:
                 if not isinstance(domain_entry, dict):

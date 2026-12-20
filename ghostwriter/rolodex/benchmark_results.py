@@ -20,9 +20,26 @@ reader takes a row as certain only when it has the one shape the scripts
 write and nothing more (:class:`_Record`), holds every other row as Unknown,
 and keeps what it was unsure of with the stored file. A file with any such
 note is not treated as verified until an analyst records that it was
-compared with the script's own file (:func:`reconcile_file`). Text that
-mimics a whole, well-formed row inside another row's Details leaves no trace
-to find; only a file format with escaped or counted records would close that.
+compared with the script's own file (:func:`reconcile_file`).
+
+Text that mimics a whole, well-formed row inside another row's Details
+leaves no trace in the file. What is known without the file is which checks
+a script writes at all (:mod:`ghostwriter.rolodex.benchmark_checklists`):
+each has a fixed title, and a file holds each at most once. So a row is
+taken as the script's answer only when its title is on its benchmark's list
+and no other row of the file carries its number (:func:`apply_checklist`).
+Any other row is held as Unknown, with the row before it, whose text it may
+be. A file with such a row, a file of a benchmark no list is held for, and
+a file stored before rows were checked against a list are none of them
+verified: the first two until an analyst has settled each such row and
+recorded the comparison with a count of the script's checks, the last until
+it is uploaded again. A row that turns out to be no check is set aside
+(``STATUS_SET_ASIDE``): kept, with who and why, on no tab and in no count.
+
+What is left open: a row that carries the exact title of a check the script
+did not write in that run, inside another check's Details, in the layout of
+a row. Only a format with escaped or counted records would rule that out.
+That is a change to the scripts, not to this reader.
 
 Evidence and decisions
 ----------------------
@@ -31,6 +48,9 @@ and a check with a long-details file a digest of that file's whole text. A
 decision stays a check's status only while both are what they were when it
 was made: a replaced result file carries a decision over on an equal row
 digest, and a changed long-details file takes the decision off the check.
+The digest is of the row as it was read, so it says nothing for a row the
+reader was unsure of: a decision on such a row stays with it only when the
+file is the same file, byte for byte.
 
 A check the script left as ``Unknown`` or ``Manual`` can be given a final
 status by an analyst, with a note. Nothing else can be changed: a status the
@@ -66,7 +86,11 @@ from django.utils import timezone
 
 # Ghostwriter Libraries
 from ghostwriter.rolodex import benchmark_catalog as catalog
+from ghostwriter.rolodex import benchmark_checklists as checklists
 from ghostwriter.rolodex.models_benchmarks import (
+    DECISION_STATUSES,
+    DOUBT_REPEATED,
+    DOUBT_UNLISTED,
     EVENT_CARRIED,
     EVENT_CHANGED,
     EVENT_COVERAGE,
@@ -78,11 +102,16 @@ from ghostwriter.rolodex.models_benchmarks import (
     EVENT_RESET,
     EVENT_SET,
     FINAL_STATUSES,
+    LIST_DIFFERS,
+    LIST_LISTED,
+    LIST_NONE,
+    LIST_UNCHECKED,
     REVIEWABLE_STATUSES,
     STATUS_COMPLIANT,
     STATUS_MANUAL,
     STATUS_NA,
     STATUS_NOT_COMPLIANT,
+    STATUS_SET_ASIDE,
     STATUS_UNKNOWN,
     BenchmarkCheck,
     BenchmarkCheckEvent,
@@ -236,6 +265,9 @@ class ParsedResult:
     notes: Dict[str, int] = field(default_factory=dict)
     # How many characters the reader looked at while finding the rows.
     work: int = 0
+    # How the rows stand against the script's list of checks (``LIST_*``),
+    # once :func:`apply_checklist` has looked. ``None`` until then.
+    list_state: Optional[str] = None
 
 
 # What ``parse_notes`` of a stored file can hold, and how each is said.
@@ -247,6 +279,8 @@ PARSE_NOTE_KEYS: Tuple[str, ...] = (
     "odd_rows",
     "split_doubt",
     "number_breaks",
+    "unlisted_checks",
+    "repeated_checks",
     "cut_rows",
     "leading_text",
     "unread_statuses",
@@ -310,11 +344,142 @@ def parse_note_lines(notes: Any) -> List[str]:
             "the file. A line inside another check's details can look like a check: compare them with the "
             "script's file."
         )
+    if notes.get("unlisted_checks"):
+        lines.append(
+            f"{notes['unlisted_checks']} row(s) do not carry the title of a check the benchmark's script "
+            "writes. Such a row can be text of the check before it, or a check Cyberwriter's list does not "
+            "hold yet. Each is held as Unknown: decide it, or set it aside as not being a check."
+        )
+    if notes.get("repeated_checks"):
+        lines.append(
+            f"{notes['repeated_checks']} row(s) carry a CIS number another row of the same file carries. A "
+            "script writes each check once, so at most one of them is the check. Each is held as Unknown: "
+            "decide it, or set it aside as not being a check."
+        )
     if notes.get("cut_rows"):
         lines.append(f"{notes['cut_rows']} check(s) were longer than Cyberwriter keeps and were cut.")
     if notes.get("leading_text"):
         lines.append("Text before the first check could not be read as a check and was left out.")
     return lines
+
+
+LIST_STATE_LINES: Dict[str, str] = {
+    LIST_UNCHECKED: (
+        "This file was read by an earlier version of Cyberwriter, before rows were checked against the list "
+        "of checks the benchmark's script writes. Upload it again."
+    ),
+    LIST_NONE: (
+        "Cyberwriter holds no list of the checks this benchmark's script writes, so the rows of this file "
+        "could not be checked against one."
+    ),
+}
+
+
+def known_checks(platform: str, benchmark: str) -> Optional[Mapping[str, str]]:
+    """The checks a benchmark's script can write: CIS number to the key of the title. ``None`` with no list."""
+
+    return checklists.checklist(platform, benchmark)
+
+
+def apply_checklist(parsed: ParsedResult, platform: str, benchmark: str) -> str:
+    """Hold every row that is not a check of the script's list, once. Returns the file's ``LIST_*`` state.
+
+    A row is a check of the script when its title is on the benchmark's
+    list and no other row of the file carries its CIS number. Any other row
+    may be text of another check that the file's layout made look like a
+    row: it is held as Unknown, whatever status it carried (kept in
+    ``status_as_read``), and so is the row before it, whose details and CIS
+    Controls end wherever that row begins. Nothing is guessed about which
+    of two rows with one number is the check.
+
+    Done once for a parsed file, before it is stored. The digest of a row
+    is of what the file held and does not change with any of this.
+    """
+
+    if parsed.list_state is not None:
+        return parsed.list_state
+    listed = known_checks(platform, benchmark)
+    if listed is None:
+        parsed.list_state = LIST_NONE
+        for check in parsed.checks:
+            check["list_doubt"] = ""
+        return parsed.list_state
+    numbers: Dict[str, int] = {}
+    for check in parsed.checks:
+        if check["item_number"]:
+            numbers[check["item_number"]] = numbers.get(check["item_number"], 0) + 1
+    unlisted = repeated = 0
+    for check in parsed.checks:
+        number = check["item_number"]
+        expected = listed.get(number) if number else None
+        if expected is None or expected != checklists.title_key(check["item"]):
+            # A title that was cut cannot be compared in full: it is longer than any on a list.
+            check["list_doubt"] = DOUBT_UNLISTED
+            unlisted += 1
+        elif numbers[number] > 1:
+            check["list_doubt"] = DOUBT_REPEATED
+            repeated += 1
+        else:
+            check["list_doubt"] = ""
+    held: List[int] = []
+    for index, check in enumerate(parsed.checks):
+        if check["list_doubt"]:
+            held.append(index)
+            if index:
+                held.append(index - 1)
+    for index in held:
+        check = parsed.checks[index]
+        if check["boundary_doubt"]:
+            continue
+        check["boundary_doubt"] = True
+        check["status_as_read"] = check["script_status"]
+        check["script_status"] = STATUS_UNKNOWN
+    notes = dict(parsed.notes)
+    notes["unlisted_checks"] = unlisted
+    notes["repeated_checks"] = repeated
+    notes["doubtful_checks"] = sum(1 for check in parsed.checks if check["boundary_doubt"])
+    parsed.notes = clean_parse_notes(notes)
+    parsed.warnings = parse_note_lines(parsed.notes)
+    parsed.list_state = LIST_DIFFERS if unlisted or repeated else LIST_LISTED
+    return parsed.list_state
+
+
+def needs_record(stored: Any) -> bool:
+    """Whether a stored file cannot be relied on as it was read.
+
+    True where the reader was unsure of something in it, where a row is not
+    a check of the script's list, where no list is held for its benchmark,
+    and where it was stored before rows were checked against a list.
+    """
+
+    return stored.list_state != LIST_LISTED or bool(clean_parse_notes(stored.parse_notes))
+
+
+def file_settled(stored: Any) -> bool:
+    """Whether a stored file can be relied on: read with no doubt, or compared with the script's by an analyst."""
+
+    if stored.list_state == LIST_UNCHECKED:
+        return False
+    return not needs_record(stored) or bool(stored.reconciled_at)
+
+
+def file_note_lines(stored: Any) -> List[str]:
+    """What is not certain about a stored file, as sentences: what its reader noted, and its list state."""
+
+    lines = parse_note_lines(stored.parse_notes)
+    line = LIST_STATE_LINES.get(stored.list_state)
+    return ([line] if line else []) + lines
+
+
+def can_set_aside(check: Any) -> bool:
+    """Whether a row may be recorded as not being a check.
+
+    Only a row that is not a check of the script's list, or any row of a
+    file whose benchmark has no list: there a count of the script's checks
+    is all that can show a row to be one too many.
+    """
+
+    return bool(check.list_doubt) or check.result_file.list_state == LIST_NONE
 
 
 # --- reading a file -----------------------------------------------------------
@@ -885,19 +1050,34 @@ _TEXT_COLUMNS: Tuple[str, ...] = ("item", "details", "cis_controls", "external_d
 def stored_bytes(
     project: Any, *, platform: Optional[str] = None, run: Optional[str] = None, without_file: Any = None
 ) -> int:
-    """How much text the project keeps for its benchmark checks, or for one tenant or account of a platform."""
+    """How much text the project keeps for its benchmark results, or for one tenant or account of a platform.
+
+    The checks' text, and what analysts recorded about the files: the note
+    of a comparison with the script's file, and the note of each area or
+    benchmark recorded as not assessed. All of it counts against one limit.
+    """
 
     checks = BenchmarkCheck.objects.filter(result_file__project=project)
+    files = BenchmarkResultFile.objects.filter(project=project)
+    records = BenchmarkCoverageNote.objects.filter(project=project)
     if platform is not None:
         checks = checks.filter(result_file__platform=platform)
+        files = files.filter(platform=platform)
+        records = records.filter(platform=platform)
     if run is not None:
         checks = checks.filter(result_file__run=run)
+        files = files.filter(run=run)
+        records = records.filter(run=run)
     if without_file is not None:
         checks = checks.exclude(result_file=without_file)
+        files = files.exclude(pk=getattr(without_file, "pk", without_file))
     size = _OctetLength(_TEXT_COLUMNS[0])
     for column in _TEXT_COLUMNS[1:]:
         size = size + _OctetLength(column)
-    return int(checks.aggregate(total=Sum(size))["total"] or 0)
+    total = int(checks.aggregate(total=Sum(size))["total"] or 0)
+    total += int(files.aggregate(total=Sum(_OctetLength("reconciled_note")))["total"] or 0)
+    total += int(records.aggregate(total=Sum(_OctetLength("note")))["total"] or 0)
+    return total
 
 
 def _text_bytes(*texts: Any) -> int:
@@ -998,6 +1178,67 @@ def _check_limits(project: Any, platform: str, match: catalog.FileMatch, new_row
         )
 
 
+def _held_keys(project: Any, platform: str) -> set:
+    """The result files a platform holds, as (run, benchmark, area)."""
+
+    return set(
+        BenchmarkResultFile.objects.filter(project=project, platform=platform).values_list("run", "benchmark", "area")
+    )
+
+
+def _stale_coverage(
+    project: Any, platform: str, held: set, fresh_runs: Iterable[str] = ()
+) -> List[Tuple[BenchmarkCoverageNote, str]]:
+    """The coverage records that no longer say anything about the files held, each with why.
+
+    A record says an area or a benchmark of a tenant's or account's results
+    has no result file because it was not assessed. It means something only
+    while that tenant or account has result files and the area or benchmark
+    has none. ``held`` is the files as they will be once the change being
+    made is done, as (run, benchmark, area). ``fresh_runs`` are tenants or
+    accounts that had no file before it: a record found for one of those
+    was made for results that have since been removed, and says nothing
+    about the new ones.
+    """
+
+    runs = {run for run, _benchmark, _area in held}
+    benchmarks = {(run, benchmark) for run, benchmark, _area in held}
+    fresh = set(fresh_runs)
+    stale: List[Tuple[BenchmarkCoverageNote, str]] = []
+    for record in BenchmarkCoverageNote.objects.select_for_update().filter(project=project, platform=platform):
+        if record.run not in runs:
+            reason = "every result file of this tenant or account was removed"
+        elif record.run in fresh:
+            reason = "it was recorded for results that were removed, and new results were uploaded"
+        elif (record.run, record.benchmark, record.area) in held or (
+            not record.area and (record.run, record.benchmark) in benchmarks
+        ):
+            reason = "a result file was uploaded for it"
+        elif record.area and (record.run, record.benchmark) not in benchmarks:
+            reason = "every result file of its benchmark was removed"
+        else:
+            continue
+        stale.append((record, reason))
+    return stale
+
+
+def _retire_coverage(stale: Sequence[Tuple[BenchmarkCoverageNote, str]], by: str) -> None:
+    """Remove coverage records that no longer apply. The history keeps what each said, and why it went."""
+
+    for record, reason in stale:
+        _log(
+            record,
+            None,
+            EVENT_COVERAGE,
+            before=COVERAGE_NOT_ASSESSED,
+            after="",
+            note=f"{record.note}\n[Record retired: {reason}.]",
+            by=by,
+            current=False,
+        )
+        record.delete()
+
+
 def _stored_key(check: Any) -> Tuple[str, str, bool, str, str]:
     """A row as it is stored: title, status, details and CIS Controls, each as far as it is kept."""
 
@@ -1014,7 +1255,11 @@ def _same_row(old: Any, new: Any) -> bool:
     """Whether two rows of the same file, read twice, are the same row."""
 
     if old.evidence_sha256 and new.evidence_sha256:
-        return old.evidence_sha256 == new.evidence_sha256 and bool(old.boundary_doubt) == bool(new.boundary_doubt)
+        return (
+            old.evidence_sha256 == new.evidence_sha256
+            and bool(old.boundary_doubt) == bool(new.boundary_doubt)
+            and (old.list_doubt or "") == (new.list_doubt or "")
+        )
     # A row stored before digests were kept. The file is the same file, byte
     # for byte, so what is stored of the row is enough to tell it by.
     return _stored_key(old) == _stored_key(new)
@@ -1048,7 +1293,11 @@ def _pair_checks(
     * Otherwise a check is the same check with the same evidence when the
       digest of its whole row is found once in each file. This holds for
       rows that changed places, and for two checks of one title whose
-      details differ.
+      details differ. It does not hold for a row the reader was unsure of
+      in either file: its digest is of what the reader made of the row,
+      which may be a piece of a check or two checks run together, so equal
+      digests do not make it the same check with the same evidence. Such a
+      row is matched, and its decision is offered again, never applied.
     * Of what is left, a title found once in each file is the same check
       with changed evidence.
     * Anything else is not matched: where a title is held by several checks
@@ -1076,7 +1325,9 @@ def _pair_checks(
     for key, old_indexes in grouped(old_checks, _evidence_key).items():
         new_indexes = new_by_evidence.get(key, [])
         if len(old_indexes) == 1 and len(new_indexes) == 1:
-            pairs[old_indexes[0]] = (new_checks[new_indexes[0]], True)
+            old, new = old_checks[old_indexes[0]], new_checks[new_indexes[0]]
+            certain = not (old.boundary_doubt or new.boundary_doubt or old.list_doubt or new.list_doubt)
+            pairs[old_indexes[0]] = (new, certain)
             taken_new.add(new_indexes[0])
     left_old = [index for index in range(len(old_checks)) if index not in pairs]
     left_new = [index for index in range(len(new_checks)) if index not in taken_new]
@@ -1129,13 +1380,18 @@ def store_result_file(
     bytes and what the reader made of them, and is kept only for both.
 
     A record that the file's area, or its benchmark, was not part of the
-    assessment is withdrawn: a result file for it says otherwise.
+    assessment is retired: a result file for it says otherwise. So is every
+    record left for a tenant or account that had no result file until now.
+
+    Each row is checked against the list of checks the benchmark's script
+    writes before anything is kept (:func:`apply_checklist`).
 
     The returned file has ``carry``: how many decisions were carried, held
     and dropped, and how many long-details files have to be uploaded again.
     """
 
     by = user_label(user)
+    list_state = apply_checklist(parsed, match.platform, match.benchmark)
     with transaction.atomic():
         previous = BenchmarkResultFile.objects.filter(
             project=project, platform=match.platform, benchmark=match.benchmark, area=match.area, run=match.run
@@ -1155,20 +1411,25 @@ def store_result_file(
             row_count=len(parsed.checks),
             unread_statuses=parsed.unread_statuses,
             parse_notes=clean_parse_notes(parsed.notes),
+            list_state=list_state,
             uploaded_by=by,
         )
-        if same_file and previous.reconciled_at and clean_parse_notes(previous.parse_notes) == stored.parse_notes:
+        # A comparison with the script's file is about these bytes as they
+        # were read then. It stays only when both are what they were.
+        read_alike = (
+            same_file
+            and clean_parse_notes(previous.parse_notes) == stored.parse_notes
+            and previous.list_state == stored.list_state
+        )
+        if read_alike and previous.reconciled_at:
             stored.reconciled_note = previous.reconciled_note
             stored.reconciled_by = previous.reconciled_by
             stored.reconciled_at = previous.reconciled_at
-        withdrawn = list(
-            BenchmarkCoverageNote.objects.filter(
-                project=project,
-                platform=match.platform,
-                run=match.run,
-                benchmark=match.benchmark,
-                area__in=["", match.area],
-            )
+            stored.reconciled_rows = previous.reconciled_rows
+        held_before = _held_keys(project, match.platform)
+        fresh_runs = () if any(run == match.run for run, _benchmark, _area in held_before) else (match.run,)
+        withdrawn = _stale_coverage(
+            project, match.platform, held_before | {(match.run, match.benchmark, match.area)}, fresh_runs
         )
         checks = [BenchmarkCheck(result_file=stored, **values) for values in parsed.checks]
         pairs = _pair_checks(old_checks, checks, same_file)
@@ -1196,7 +1457,10 @@ def store_result_file(
             # A check whose details are in a file of their own was decided on
             # that file, and it stays only with the same result file.
             same = same and (same_file or old.details != EXTERNAL_MARKER)
-            if new is not None and same and new.reviewable:
+            settable = new is not None and (
+                can_set_aside(new) if status == STATUS_SET_ASIDE else new.reviewable
+            )
+            if new is not None and same and settable:
                 if was_applied:
                     new.review_status, new.review_note, new.reviewed_by, new.reviewed_at = status, note, who, when
                     carry["carried"] += 1
@@ -1216,12 +1480,22 @@ def store_result_file(
             if not was_applied and new is None:
                 # An earlier decision that was only on offer, and its check is gone.
                 continue
-            if new is not None and new.reviewable:
+            if new is not None and status == STATUS_SET_ASIDE and not can_set_aside(new):
+                # Set aside as no check, and the new file's reader takes the row for one.
+                reason = "the row had been set aside as not being a check, and the new file holds it as a check"
+                action, target = EVENT_DROPPED, new
+            elif new is not None and (new.reviewable or status == STATUS_SET_ASIDE):
                 new.prior_status, new.prior_note, new.prior_by, new.prior_at = status, note, who, when
-                reason = (
-                    "what the script wrote for this check changed, or was stored before its whole text was "
-                    "kept track of, so the decision has to be made again"
-                )
+                if old.boundary_doubt or new.boundary_doubt or old.list_doubt or new.list_doubt:
+                    reason = (
+                        "the row was not read with certainty and its file changed, so nothing says it is the "
+                        "same check with the same evidence, and the decision has to be made again"
+                    )
+                else:
+                    reason = (
+                        "what the script wrote for this check changed, or was stored before its whole text was "
+                        "kept track of, so the decision has to be made again"
+                    )
                 action, target = EVENT_HELD, new
             elif new is not None:
                 reason = f"the script now reports this check as {new.script_status}"
@@ -1254,18 +1528,7 @@ def store_result_file(
             previous.delete()
         stored.save()
         BenchmarkCheck.objects.bulk_create(checks, batch_size=500)
-        for record in withdrawn:
-            _log(
-                record,
-                None,
-                EVENT_COVERAGE,
-                before=COVERAGE_NOT_ASSESSED,
-                after="",
-                note=f"{record.note}\n[Record withdrawn: a result file was uploaded for it.]",
-                by=by,
-                current=False,
-            )
-            record.delete()
+        _retire_coverage(withdrawn, by)
         for event in events:
             target = event["check"]
             _log(
@@ -1323,26 +1586,57 @@ def text_digest(text: Any) -> str:
     return hashlib.sha256(str(text or "").encode("utf-8", errors="replace")).hexdigest()
 
 
-def evidence_token(file_sha256: Any, position: Any, evidence_sha256: Any, external_sha256: Any, chars: Any) -> str:
-    """What a check's evidence is right now, as one short value.
+def evidence_token(
+    file_sha256: Any, position: Any, evidence_sha256: Any, external_sha256: Any, chars: Any, decision: Any = ""
+) -> str:
+    """What a check's evidence and the decision on it are right now, as one short value.
 
     It changes when the check's result file, its row or its long-details
-    file changes. The review list hands it out with each check and a
-    decision has to hand it back, so a decision made on a page that was
-    loaded before the evidence changed is refused, not saved against
-    evidence its author never saw.
+    file changes, and when the decision on the check does (``decision``,
+    from :func:`decision_revision`). The review list hands it out with each
+    check and every change to a check has to hand it back: a decision, and
+    taking one off. So a change made on a page that was loaded before the
+    evidence changed, or before someone else decided the check, is refused,
+    not saved over what its author never saw.
     """
 
     parts = [str(file_sha256 or ""), str(position), str(evidence_sha256 or ""), str(external_sha256 or "")]
     parts.append(str(int(chars or 0)))
+    parts.append(str(decision or ""))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def decision_revision(check: Any) -> str:
+    """The decision a check holds, and the earlier one offered on it, as one value. ``""`` for neither."""
+
+    parts = [
+        check.review_status or "",
+        check.review_note or "",
+        check.reviewed_by or "",
+        check.reviewed_at.isoformat() if check.reviewed_at else "",
+        check.prior_status or "",
+        check.prior_note or "",
+    ]
+    if not any(parts):
+        return ""
+    digest = hashlib.sha256()
+    for part in parts:
+        data = part.encode("utf-8", errors="replace")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def check_token(check: Any, external_chars: Optional[int] = None) -> str:
     if external_chars is None:
         external_chars = len(check.external_details or "")
     return evidence_token(
-        check.result_file.sha256, check.position, check.evidence_sha256, check.external_sha256, external_chars
+        check.result_file.sha256,
+        check.position,
+        check.evidence_sha256,
+        check.external_sha256,
+        external_chars,
+        decision_revision(check),
     )
 
 
@@ -1358,33 +1652,17 @@ def _details_names(item: Any) -> Tuple[str, ...]:
 def unverified_details(checks: Any) -> List[int]:
     """The checks whose long-details file cannot be said to be theirs.
 
-    A file kept before files were tied to one check (it has no digest) was
-    matched on its name alone. Where a tenant or account has several checks
-    a name fits, the file may have been meant for another of them. Such a
-    check is listed here until its file is attached to it again by hand.
-    ``checks`` is the set of checks to look in.
+    A file kept before files were tied to one check has no digest, and it
+    was matched to its check on its name alone. Whether another check of
+    the same name existed when it was kept is not something the rows held
+    today can say: the other one may have been removed since. So every such
+    file is unverified, and stays so until it is attached to its check
+    again. An empty digest on a usable file is what records that, and only
+    attaching the file writes one. ``checks`` is the set of checks to look in.
     """
 
-    marked = checks.filter(details=EXTERNAL_MARKER)
-    legacy = list(
-        marked.filter(external_usable=True, external_sha256="").values_list(
-            "pk", "result_file__platform", "result_file__run", "item"
-        )
-    )
-    if not legacy:
-        return []
-    runs = {(platform, run) for _pk, platform, run, _item in legacy}
-    held: Dict[Tuple[str, str, str], int] = {}
-    for platform, run, item in marked.values_list("result_file__platform", "result_file__run", "item"):
-        if (platform, run) not in runs:
-            continue
-        for name in _details_names(item):
-            held[(platform, run, name)] = held.get((platform, run, name), 0) + 1
-    return [
-        pk
-        for pk, platform, run, item in legacy
-        if any(held.get((platform, run, name), 0) > 1 for name in _details_names(item))
-    ]
+    legacy = checks.filter(details=EXTERNAL_MARKER, external_usable=True, external_sha256="")
+    return list(legacy.values_list("pk", flat=True))
 
 
 def attach_external_details(
@@ -1413,6 +1691,11 @@ def attach_external_details(
     earlier decision, and the history says so with both digests: only a
     decision made again on the new text is the check's status. The same
     text again, under any name, changes nothing about the decision.
+
+    A file kept before files were tied to one check (it has no digest) is
+    never "the same text again": nothing says it was this check's file, so
+    a decision made while it was held is made again once the file is
+    attached, whatever the new file's text.
 
     The returned check has ``external_cut`` (the text was longer than is
     kept), ``details_same`` (it is the text already held) and
@@ -1467,11 +1750,10 @@ def attach_external_details(
         )
         stored = check.result_file
         held = bool(check.external_usable)
-        if check.external_sha256:
-            same = held and check.external_sha256 == digest
-        else:
-            # Kept before digests were: the same only when what is stored is the whole of the new text.
-            same = held and not cut_short and check.external_details == text
+        # A file kept before digests were is of unknown attribution: it is
+        # not the same evidence as anything, equal text included.
+        same = held and bool(check.external_sha256) and check.external_sha256 == digest
+        unattributed = held and not check.external_sha256
         old_digest = check.external_sha256
         size_before = check_bytes(check)
         invalidated = ""
@@ -1525,8 +1807,9 @@ def attach_external_details(
                 after=check.script_status,
                 note=(
                     f"{old_note}\n[No longer the check's status: its long-details file was "
-                    f"{'replaced' if held else 'supplied'} after the decision "
-                    f"(sha256 {old_digest or 'not kept'} -> {digest}). The decision has to be made again.]"
+                    f"{'attached to it again' if unattributed else 'replaced' if held else 'supplied'} "
+                    f"after the decision (sha256 {old_digest or 'not kept'} -> {digest}). "
+                    "The decision has to be made again.]"
                 ),
                 by=by,
             )
@@ -1543,6 +1826,12 @@ def remove_result_files(
 
     All of them or none: a history with no room for what the removal has
     to record refuses the whole removal, and nothing is deleted.
+
+    A record that an area or a benchmark was not assessed is about the
+    files a tenant or account holds. Once the last of them is removed, or
+    the last of the record's benchmark, the record is retired with them:
+    results uploaded later under the same name start with no record, and
+    whoever uploads them says again what was not assessed.
     """
 
     files = BenchmarkResultFile.objects.filter(project=project, platform=platform)
@@ -1560,8 +1849,12 @@ def remove_result_files(
             stored.pk: list(stored.checks.exclude(review_status="").defer("details", "external_details"))
             for stored in targets
         }
+        gone = {(stored.run, stored.benchmark, stored.area) for stored in targets}
+        retired = _stale_coverage(project, platform, _held_keys(project, platform) - gone) if targets else []
         # Checked for the whole removal before anything is deleted.
-        _check_event_room(project, sum(len(checks) for checks in decided.values()), removing=True)
+        _check_event_room(
+            project, sum(len(checks) for checks in decided.values()) + len(retired), removing=True
+        )
         for stored in targets:
             for check in decided[stored.pk]:
                 _log(
@@ -1575,6 +1868,7 @@ def remove_result_files(
                 )
             stored.delete()
             removed += 1
+        _retire_coverage(retired, by)
     return removed
 
 
@@ -1603,14 +1897,48 @@ def _record_note(value: Any) -> str:
     return text
 
 
+def kept_rows(stored: Any) -> int:
+    """How many rows of a stored file are kept as checks: all of them, less the ones set aside."""
+
+    return stored.checks.exclude(review_status=STATUS_SET_ASIDE).count()
+
+
+def _take_back_record(stored: Any, by: str, reason: str) -> None:
+    """Take a file's comparison record back because what it was about has changed. Logged."""
+
+    text = f"{stored.reconciled_note}\n[The record was taken back: {reason}.]"
+    stored.reconciled_note, stored.reconciled_by, stored.reconciled_at, stored.reconciled_rows = "", "", None, None
+    stored.save(update_fields=["reconciled_note", "reconciled_by", "reconciled_at", "reconciled_rows"])
+    _log(stored, None, EVENT_RECONCILED, before=FILE_RECONCILED, after="", note=text, by=by)
+
+
 def reconcile_file(
-    project: Any, platform: str, file_id: Any, note: Any = None, *, reset: bool = False, user: Any = None
+    project: Any,
+    platform: str,
+    file_id: Any,
+    note: Any = None,
+    *,
+    rows: Any = None,
+    reset: bool = False,
+    user: Any = None,
 ) -> BenchmarkResultFile:
     """Record that a result file was compared with the file the script wrote, or take the record back.
 
-    Only a file whose reader was unsure of something has anything to
-    record. The reader's notes stay with the file and go on being shown:
-    the record says they were looked into, by whom, when, and what was found.
+    Only a file that cannot be relied on as it was read has anything to
+    record (:func:`needs_record`). The record is not a note that clears a
+    warning. It is refused:
+
+    * for a file stored before rows were checked against a list: that file
+      is uploaded again, and read as files are read now;
+    * while a row that is not a check of the script's list is neither
+      decided nor set aside: a row known to be in doubt is settled first;
+    * unless ``rows``, the number of checks the analyst counted in the
+      script's file, is the number of rows kept here as checks. Where the
+      two differ the reading is wrong somewhere, and no record says otherwise.
+
+    What the reader noted stays with the file and goes on being shown: the
+    record says it was looked into, by whom, when, and what was found. A
+    later change to a row in doubt takes the record back.
     """
 
     by = user_label(user)
@@ -1627,14 +1955,39 @@ def reconcile_file(
                 return stored
             before, after, text = FILE_RECONCILED, "", f"{stored.reconciled_note}\n[The record was taken back.]"
             stored.reconciled_note, stored.reconciled_by, stored.reconciled_at = "", "", None
+            stored.reconciled_rows = None
         else:
-            if not clean_parse_notes(stored.parse_notes):
+            if not needs_record(stored):
                 raise ResultFileError("Nothing in this file was read with doubt, so there is nothing to record.")
+            if stored.list_state == LIST_UNCHECKED:
+                raise ResultFileError(LIST_STATE_LINES[LIST_UNCHECKED])
             text = _record_note(note)
+            if isinstance(rows, bool) or not isinstance(rows, int) or not 0 <= rows <= MAX_CHECKS_PER_FILE:
+                raise ResultFileError(
+                    "Say how many checks the script's file holds, as a whole number. Nothing was saved."
+                )
+            open_rows = stored.checks.exclude(list_doubt="").filter(review_status="").count()
+            if open_rows:
+                raise ResultFileError(
+                    f"{open_rows} row(s) of this file are not checks of the benchmark's list and have neither "
+                    "been decided nor set aside. Settle each in the list of checks first. Nothing was saved."
+                )
+            kept = kept_rows(stored)
+            if rows != kept:
+                raise ResultFileError(
+                    f"The script's file is said to hold {rows} check(s), and {kept} row(s) are kept here as "
+                    "checks. The two have to agree before the comparison is recorded: set aside a row that "
+                    "is not a check, or upload the file again. Nothing was saved."
+                )
+            _check_text_room(
+                project, platform, stored.run, _text_bytes(text) - _text_bytes(stored.reconciled_note)
+            )
             before, after = (FILE_RECONCILED if stored.reconciled_at else ""), FILE_RECONCILED
             stored.reconciled_note, stored.reconciled_by, stored.reconciled_at = text, by, timezone.now()
+            stored.reconciled_rows = rows
+            text = f"{text}\n[{rows} check(s) counted in the script's file; {kept} row(s) kept here as checks.]"
         _check_event_room(project, 1)
-        stored.save(update_fields=["reconciled_note", "reconciled_by", "reconciled_at"])
+        stored.save(update_fields=["reconciled_note", "reconciled_by", "reconciled_at", "reconciled_rows"])
         _log(stored, None, EVENT_RECONCILED, before=before, after=after, note=text, by=by)
     return stored
 
@@ -1656,6 +2009,11 @@ def record_coverage(
     saying so, with what it rests on, and it can be taken back. It is
     recorded only for something that has no result file: an area of a
     benchmark the run has files for, or a benchmark it has none for.
+
+    The record is about the result files held when it was made, and lasts
+    as long as they say the same (:func:`_stale_coverage`). One can always
+    be taken back, whether or not the tenant or account still has files.
+    Its note counts against the text the project keeps.
     """
 
     platform = catalog.get_platform(platform_key)
@@ -1663,15 +2021,18 @@ def record_coverage(
     area_key = str(area_key or "")
     if benchmark is None or (area_key and benchmark.area(area_key) is None):
         raise ResultFileError("That is not an area or a benchmark of this platform.", status=404)
-    files = BenchmarkResultFile.objects.filter(project=project, platform=platform.key, run=str(run or ""))
-    if not files.exists():
-        raise ResultFileError("No result file is held for that tenant or account.", status=404)
+    run = str(run or "")
+    files = BenchmarkResultFile.objects.filter(project=project, platform=platform.key, run=run)
     by = user_label(user)
     with transaction.atomic():
         held = files.filter(benchmark=benchmark.key)
-        existing = BenchmarkCoverageNote.objects.filter(
-            project=project, platform=platform.key, run=str(run), benchmark=benchmark.key, area=area_key
-        ).first()
+        existing = (
+            BenchmarkCoverageNote.objects.select_for_update()
+            .filter(project=project, platform=platform.key, run=run, benchmark=benchmark.key, area=area_key)
+            .first()
+        )
+        if not reset and not files.exists():
+            raise ResultFileError("No result file is held for that tenant or account.", status=404)
         if reset:
             if existing is None:
                 return None
@@ -1698,13 +2059,20 @@ def record_coverage(
             )
         text = _record_note(note)
         _check_event_room(project, 1)
+        _check_text_room(
+            project, platform.key, run, _text_bytes(text) - _text_bytes(existing.note if existing else "")
+        )
+        before = COVERAGE_NOT_ASSESSED if existing is not None else ""
         if existing is None:
             existing = BenchmarkCoverageNote(
-                project=project, platform=platform.key, run=str(run), benchmark=benchmark.key, area=area_key
+                project=project, platform=platform.key, run=run, benchmark=benchmark.key, area=area_key
             )
-        existing.note, existing.by = text, by
+        # Who last wrote the record, and when: the history keeps every version before it.
+        existing.note, existing.by, existing.at = text, by, timezone.now()
         existing.save()
-        _log(existing, None, EVENT_COVERAGE, before="", after=COVERAGE_NOT_ASSESSED, note=text, by=by, current=False)
+        _log(
+            existing, None, EVENT_COVERAGE, before=before, after=COVERAGE_NOT_ASSESSED, note=text, by=by, current=False
+        )
     return existing
 
 
@@ -1743,9 +2111,17 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
     Manual can be decided, the status is one of the three final ones, and a
     note is required. Who and when are stamped here.
 
-    A decision can carry ``"evidence"``, the value the review list gave for
-    the check. Where it is not what the check's evidence is now, the
-    decision was made on something else and nothing is saved.
+    A row that is not a check of the script's list (:func:`can_set_aside`)
+    can instead be set aside with ``STATUS_SET_ASIDE`` and a note: the
+    analyst says it is no check. It then is on no tab and in no count.
+
+    Every entry, a reset included, can carry ``"evidence"``, the value the
+    review list gave for the check. Where it is not what the check's
+    evidence and decision are now, the entry was made on something else
+    (another file, or before someone else's decision) and nothing is saved.
+
+    A change to a row in doubt takes back the record that its file was
+    compared with the script's: that record was about the rows as they stood.
 
     A check whose details are in a file of their own, with no such file
     held (or one that cannot be said to be its own), is decided only with
@@ -1783,38 +2159,53 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
             raise ReviewError(
                 "A check is no longer part of these results. Load the list again.", check=check_id, status=409
             )
-        if not check.reviewable:
-            raise ReviewError(
-                f"The script reported this check as {check.script_status}. Only a check it left Unknown or "
-                "Manual can be given a status.",
-                check=check_id,
-            )
-        if entry.get("reset") is True:
-            if check.review_status:
-                planned.append((check, EVENT_RESET, "", "", ""))
-            continue
-        status = entry.get("status")
-        if status not in FINAL_STATUSES:
-            raise ReviewError(
-                f"Choose {', '.join(FINAL_STATUSES[:-1])} or {FINAL_STATUSES[-1]}.", check=check_id
-            )
-        note = _clean_note(entry.get("note"), check)
+        # Before anything else: what the page showed for this check has to be what is held now.
         token = entry.get("evidence")
         if token is None and require_evidence:
             raise ReviewError(
-                "The decision does not say which evidence it was made on. Load the list again.",
+                "The request does not say which evidence and decision it was made on. Load the list again.",
                 check=check_id,
                 status=409,
             )
         if token is not None and token != check_token(check):
             raise ReviewError(
-                "The evidence for this check changed after the page was loaded: its result file or its "
-                "long-details file was replaced. Load the list again and decide it on what is held now.",
+                "This check changed after the page was loaded: its result file or its long-details file was "
+                "replaced, or someone else changed its decision. Load the list again and decide it on what "
+                "is held now.",
                 check=check_id,
                 status=409,
             )
+        set_aside = check.review_status == STATUS_SET_ASIDE
+        not_reviewable = ReviewError(
+            f"The script reported this check as {check.script_status}. Only a check it left Unknown or "
+            "Manual can be given a status.",
+            check=check_id,
+        )
+        if entry.get("reset") is True:
+            if not check.reviewable and not set_aside:
+                raise not_reviewable
+            if check.review_status:
+                planned.append((check, EVENT_RESET, "", "", ""))
+            continue
+        status = entry.get("status")
+        if status == STATUS_SET_ASIDE:
+            if not can_set_aside(check):
+                raise ReviewError(
+                    "Only a row that is not a check of the benchmark's list can be set aside as not being a "
+                    "check. This row carries the title of one.",
+                    check=check_id,
+                )
+        elif not check.reviewable:
+            raise not_reviewable
+        elif status not in FINAL_STATUSES:
+            raise ReviewError(
+                f"Choose {', '.join(FINAL_STATUSES[:-1])} or {FINAL_STATUSES[-1]}.", check=check_id
+            )
+        note = _clean_note(entry.get("note"), check)
         logged = note
-        if check.details == EXTERNAL_MARKER and (not check.external_usable or check.pk in unverified):
+        if status == STATUS_SET_ASIDE:
+            pass
+        elif check.details == EXTERNAL_MARKER and (not check.external_usable or check.pk in unverified):
             if entry.get("without_details") is not True:
                 raise ReviewError(
                     "This check's details are in a file of their own, and that file is not held for it. Attach "
@@ -1825,7 +2216,15 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
         if status == check.review_status and note == check.review_note:
             continue
         planned.append((check, EVENT_CHANGED if check.review_status else EVENT_SET, status, note, logged))
-    _check_event_room(project, len(planned), error=ReviewError)
+    # A file's comparison with the script's was about its rows as they stood.
+    # A change to a row in doubt, or to what is set aside, takes it back.
+    reopened: Dict[int, Any] = {}
+    for check, _action, status, _note, _logged in planned:
+        stored = check.result_file
+        touched = check.list_doubt or STATUS_SET_ASIDE in (status, check.review_status)
+        if touched and stored.reconciled_at:
+            reopened[stored.pk] = stored
+    _check_event_room(project, len(planned) + len(reopened), error=ReviewError)
     # What the whole request adds, tenant or account by tenant or account:
     # the new note, less the note it replaces and the earlier decision's
     # note it clears. Checked once for all of it, before anything is saved.
@@ -1858,6 +2257,8 @@ def _apply_reviews(project: Any, platform: str, entries: Any, user: Any, require
             note=logged,
             by=by,
         )
+    for stored in reopened.values():
+        _take_back_record(stored, by, "a row of the file that was in doubt was decided, set aside or reopened")
     return len(planned)
 
 
@@ -1869,6 +2270,9 @@ def empty_counts() -> Dict[str, int]:
 
 
 def final_status(script_status: str, review_status: str) -> str:
+    if review_status == STATUS_SET_ASIDE:
+        # Not a check: it has no status of a check, and is in no count.
+        return STATUS_SET_ASIDE
     if script_status in REVIEWABLE_STATUSES and review_status in FINAL_STATUSES:
         return review_status
     return script_status
@@ -1930,27 +2334,31 @@ def summary(project: Any, platforms: Optional[Iterable[str]] = None) -> Dict[str
         named = held.benchmark(benchmark_key) if len(keys) > 1 else None
         failed.setdefault(platform, {})[(order, number)] = f"{named.short} {number}" if named else number
     level2: Dict[str, int] = {}
-    for row in checks.filter(level="L2").values("result_file__platform").annotate(total=Count("id")):
+    kept = checks.exclude(review_status=STATUS_SET_ASIDE)
+    for row in kept.filter(level="L2").values("result_file__platform").annotate(total=Count("id")):
         level2[row["result_file__platform"]] = row["total"]
     external_missing: Dict[str, int] = {}
     # A long-details file counts once text a person can read is held for it.
     # A name with no text, or text of spaces and characters that do not show, is not one.
-    waiting = checks.filter(details=EXTERNAL_MARKER, external_usable=False)
+    waiting = kept.filter(details=EXTERNAL_MARKER, external_usable=False)
     for row in waiting.values("result_file__platform").annotate(total=Count("id")):
         external_missing[row["result_file__platform"]] = row["total"]
-    # Files kept before they were tied to one check, where another check could have been meant.
+    # Files kept before they were tied to one check: whose they are is not known.
     external_unverified: Dict[str, int] = {}
-    unverified = unverified_details(checks)
+    unverified = unverified_details(kept)
     if unverified:
         for row in checks.filter(pk__in=unverified).values("result_file__platform").annotate(total=Count("id")):
             external_unverified[row["result_file__platform"]] = row["total"]
+    # Only records about a tenant or account that holds files: nothing else is read.
     not_assessed = {
         (record.platform, record.run, record.benchmark, record.area)
-        for record in BenchmarkCoverageNote.objects.filter(project=project, platform__in={f.platform for f in files})
+        for record in BenchmarkCoverageNote.objects.filter(
+            project=project, platform__in={f.platform for f in files}, run__in={f.run for f in files}
+        )
     }
     # Checks not read with certainty that nobody has decided yet.
     doubtful: Dict[str, int] = {}
-    undecided_doubt = checks.filter(boundary_doubt=True).exclude(review_status__in=FINAL_STATUSES)
+    undecided_doubt = checks.filter(boundary_doubt=True).exclude(review_status__in=DECISION_STATUSES)
     for row in undecided_doubt.values("result_file__platform").annotate(total=Count("id")):
         doubtful[row["result_file__platform"]] = row["total"]
 
@@ -2015,6 +2423,7 @@ def summary(project: Any, platforms: Optional[Iterable[str]] = None) -> Dict[str
                             unread_statuses=stored.unread_statuses,
                             parse_notes=clean_parse_notes(stored.parse_notes),
                             reconciled=bool(stored.reconciled_at),
+                            list_state=stored.list_state,
                             uploaded_by=stored.uploaded_by,
                             uploaded_at=stored.uploaded_at.isoformat() if stored.uploaded_at else None,
                         )
@@ -2033,10 +2442,10 @@ def summary(project: Any, platforms: Optional[Iterable[str]] = None) -> Dict[str
         entry["level2_rows"] = level2.get(key, 0)
         entry["external_missing"] = external_missing.get(key, 0)
         entry["external_unverified"] = external_unverified.get(key, 0)
-        # Files the reader was unsure of that nobody has compared with the script's.
-        entry["unreconciled_files"] = sum(
-            1 for stored in own if clean_parse_notes(stored.parse_notes) and not stored.reconciled_at
-        )
+        # Files that cannot be relied on as read, and that nobody has compared with the script's.
+        entry["unreconciled_files"] = sum(1 for stored in own if not file_settled(stored))
+        # Of those, the ones stored before rows were checked against a list: to be uploaded again.
+        entry["unchecked_files"] = sum(1 for stored in own if stored.list_state == LIST_UNCHECKED)
         entry["unread_statuses"] = sum(stored.unread_statuses for stored in own)
         entry["doubtful_checks"] = doubtful.get(key, 0)
         notes: Dict[str, int] = {}
@@ -2221,8 +2630,10 @@ def _area_rows(
     """
 
     full = preview_chars is None
+    # A row set aside as not being a check is on no tab.
     query = (
         BenchmarkCheck.objects.filter(result_file=stored)
+        .exclude(review_status=STATUS_SET_ASIDE)
         .order_by("position")
         .annotate(details_chars=Length("details"), external_chars=Length("external_details"))
     )
@@ -2253,8 +2664,9 @@ def _area_rows(
         reviewed = status != row["script_status"]
         note = f"Assessor note: {row['review_note']}" if reviewed and row["review_note"] else ""
         details = (row["details"] if full else row["details_part"]) or ""
-        # The row of the tab this check is written on: the header is row 1.
-        where = f"{area.tab} row {row['position'] + 2}"
+        # The row of the tab this check is written on: the header is row 1,
+        # and a row set aside takes none.
+        where = f"{area.tab} row {len(rows) + 2}"
         room = REPORT_CELL_CHARS - _CELL_MARGIN_CHARS - len(note)
         if row["details_chars"] > room:
             title = clean_file_part(row["item"], 60)
@@ -2269,7 +2681,7 @@ def _area_rows(
             if row["external_usable"] and row["id"] in model["unverified_ids"]:
                 details = (
                     f"{EXTERNAL_MARKER}\n[A file was kept for this check before files were tied to one check, "
-                    "and it could belong to another check of the same name. It is not delivered.]"
+                    "so whose file it is was never recorded. It is not delivered.]"
                 )
             elif row["external_usable"] and row["external_chars"]:
                 base, extension = _split_name(row["external_file_name"])
@@ -2350,12 +2762,18 @@ def report_model(
         return None
     taken = taken if taken is not None else set()
     by_area = {(stored.benchmark, stored.area): stored for stored in files}
-    checks = BenchmarkCheck.objects.filter(result_file__in=[stored.pk for stored in files])
+    every_row = BenchmarkCheck.objects.filter(result_file__in=[stored.pk for stored in files])
+    # The rows kept as checks. One set aside as not being a check is in nothing below.
+    checks = every_row.exclude(review_status=STATUS_SET_ASIDE)
     counts_by_file: Dict[int, Dict[str, int]] = {stored.pk: empty_counts() for stored in files}
     for row in checks.values("result_file_id", "script_status", "review_status").annotate(total=Count("id")):
         key = _COUNT_KEY_BY_STATUS.get(final_status(row["script_status"], row["review_status"]))
         if key:
             counts_by_file[row["result_file_id"]][key] += row["total"]
+    set_aside_by_file: Dict[int, int] = {}
+    aside = every_row.filter(review_status=STATUS_SET_ASIDE)
+    for row in aside.values("result_file_id").annotate(total=Count("id")):
+        set_aside_by_file[row["result_file_id"]] = row["total"]
     recorded = {
         (record.benchmark, record.area): record
         for record in BenchmarkCoverageNote.objects.filter(project=project, platform=platform.key, run=run)
@@ -2371,6 +2789,8 @@ def report_model(
         "coverage_gaps": [],
         "not_assessed": [],
         "files": [],
+        # Rows an analyst set aside as not being checks, by tab.
+        "set_aside": [],
         "unverified_ids": set(unverified_details(checks)),
     }
 
@@ -2403,22 +2823,30 @@ def report_model(
                 stored, area, model, stem=stem, taken=taken, preview_chars=preview_chars, max_rows=max_rows
             )
             file_notes = clean_parse_notes(stored.parse_notes)
-            reconciled = bool(stored.reconciled_at)
+            # A file stored before rows were checked against a list is never settled by a record.
+            reconciled = bool(stored.reconciled_at) and stored.list_state != LIST_UNCHECKED
             for note, value in file_notes.items():
                 notes[note] = notes.get(note, 0) + value
                 if not reconciled:
                     open_notes[note] = open_notes.get(note, 0) + value
-            if file_notes:
+            set_aside = set_aside_by_file.get(stored.pk, 0)
+            if set_aside:
+                model["set_aside"].append({"tab": area.tab, "rows": set_aside})
+            if needs_record(stored):
                 model["files"].append(
                     {
                         "id": stored.pk,
                         "tab": area.tab,
                         "file_name": stored.file_name,
-                        "notes": parse_note_lines(file_notes),
+                        "notes": file_note_lines(stored),
+                        "list_state": stored.list_state,
+                        # Whether a comparison can be recorded for it, or it has to be uploaded again.
+                        "can_reconcile": stored.list_state != LIST_UNCHECKED,
                         "reconciled": reconciled,
                         "reconciled_by": stored.reconciled_by,
                         "reconciled_at": stored.reconciled_at.isoformat() if stored.reconciled_at else None,
                         "reconciled_note": stored.reconciled_note,
+                        "reconciled_rows": stored.reconciled_rows,
                     }
                 )
             areas.append(
@@ -2426,7 +2854,7 @@ def report_model(
                     "area": area,
                     "counts": counts,
                     "rows": rows,
-                    "rows_total": stored.row_count,
+                    "rows_total": stored.row_count - set_aside,
                     "file_name": stored.file_name,
                     "parse_notes": file_notes,
                 }
@@ -2450,7 +2878,7 @@ def report_model(
     model["total"] = sum(totals.values())
     model["decided"] = totals["compliant"] + totals["not_compliant"] + totals["na"]
     model["unresolved"] = totals["unknown"] + totals["manual"]
-    model["doubtful"] = checks.filter(boundary_doubt=True).exclude(review_status__in=FINAL_STATUSES).count()
+    model["doubtful"] = checks.filter(boundary_doubt=True).exclude(review_status__in=DECISION_STATUSES).count()
     model["external_missing"] = checks.filter(details=EXTERNAL_MARKER, external_usable=False).count()
     model["external_unverified"] = len(model["unverified_ids"])
     model["external_wanted"] = checks.filter(details=EXTERNAL_MARKER).count()
@@ -2477,8 +2905,11 @@ def report_states(model: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
       cannot say whether it was assessed, and coverage is not verified.
     * ``evidence``: every check that says its details are in a file of their
       own has that file, tied to it.
-    * ``source``: the result files were read with no doubt, or each one the
-      reader was unsure of was compared with the script's own file.
+    * ``source``: every row of the result files is a check the benchmark's
+      script writes, read with no doubt, or each file of which that cannot
+      be said was compared with the script's own file. A file stored before
+      rows were checked against a list is not verified until it is uploaded
+      again, whatever was recorded about it.
 
     Each has ``ok``, a ``value`` for code and ``text`` for the workbook.
     """
@@ -2517,12 +2948,19 @@ def report_states(model: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
         "value": evidence[0],
         "text": evidence[1],
     }
-    if waiting:
+    stale = [entry for entry in waiting if entry.get("list_state") == LIST_UNCHECKED]
+    if stale:
+        source = (
+            "unverified",
+            f"Not verified: {len(stale)} result file(s) read before rows were checked against the benchmark's "
+            "list of checks, to be uploaded again",
+        )
+    elif waiting:
         source = ("unreconciled", f"Not verified: {len(waiting)} result file(s) read with doubt and not compared")
     elif files:
         source = ("reconciled", f"{len(files)} result file(s) read with doubt, each compared with the script's file")
     else:
-        source = ("clean", "Read with no doubt")
+        source = ("clean", "Every row is a check the benchmark's script writes, read with no doubt")
     states["source"] = {"label": "Result files", "ok": not waiting, "value": source[0], "text": source[1]}
     return states
 
@@ -2571,10 +3009,19 @@ def coverage_lines(model: Mapping[str, Any]) -> List[str]:
     unverified = int(model.get("external_unverified") or 0)
     if unverified:
         lines.append(
-            f"{unverified} long-details file(s) were kept before files were tied to one check and could belong "
-            "to another check of the same name. They are not delivered until each is attached to its check again."
+            f"{unverified} long-details file(s) were kept before files were tied to one check, so whose file "
+            "each is was never recorded. They are not delivered until each is attached to its check again."
         )
     waiting = list(model.get("unreconciled_files") or [])
+    stale = [entry for entry in waiting if entry.get("list_state") == LIST_UNCHECKED]
+    if stale:
+        tabs = ", ".join(str(entry.get("tab")) for entry in stale)
+        lines.append(
+            f"{len(stale)} result file(s) were read before rows were checked against the list of checks the "
+            f"benchmark's script writes ({tabs}). Whether each of their rows is a check is not known until "
+            "they are uploaded again."
+        )
+    waiting = [entry for entry in waiting if entry.get("list_state") != LIST_UNCHECKED]
     if waiting:
         tabs = ", ".join(str(entry.get("tab")) for entry in waiting)
         lines.append(
@@ -2582,6 +3029,12 @@ def coverage_lines(model: Mapping[str, Any]) -> List[str]:
             f"file the script wrote ({tabs}). The checks and counts of those tabs may not be what the script "
             "reported:"
         )
+        unlisted = [entry for entry in waiting if entry.get("list_state") == LIST_NONE]
+        if unlisted:
+            lines.append(
+                f"No list is held of the checks this benchmark's script writes, so the rows of {len(unlisted)} "
+                "result file(s) could not be checked against one."
+            )
         lines.extend(parse_note_lines(model.get("open_parse_notes")))
     return lines
 
@@ -2598,6 +3051,13 @@ def remark_lines(model: Mapping[str, Any]) -> List[str]:
     recorded = [str(entry.get("label")) for entry in model.get("not_assessed") or []]
     if recorded:
         lines.append(f"Recorded by the assessor as not part of this assessment: {'; '.join(recorded)}.")
+    aside = list(model.get("set_aside") or [])
+    if aside:
+        tabs = ", ".join(str(entry.get("tab")) for entry in aside)
+        lines.append(
+            f"{sum(int(entry.get('rows') or 0) for entry in aside)} row(s) of the result files were set aside "
+            f"by the assessor as not being checks ({tabs}). They are on no tab and in no count."
+        )
     compared = [entry for entry in model.get("files") or [] if entry.get("reconciled")]
     if compared:
         tabs = ", ".join(str(entry.get("tab")) for entry in compared)
@@ -2605,6 +3065,12 @@ def remark_lines(model: Mapping[str, Any]) -> List[str]:
             f"{len(compared)} result file(s) were not read with certainty at first and were compared with the "
             f"file the script wrote ({tabs}). What the reader had noted:"
         )
+        unlisted = [entry for entry in compared if entry.get("list_state") == LIST_NONE]
+        if unlisted:
+            lines.append(
+                f"No list is held of the checks this benchmark's script writes, so the rows of {len(unlisted)} "
+                "result file(s) could not be checked against one."
+            )
         notes: Dict[str, int] = {}
         open_notes = model.get("open_parse_notes") or {}
         for key, value in (model.get("parse_notes") or {}).items():

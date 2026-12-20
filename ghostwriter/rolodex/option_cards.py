@@ -320,8 +320,14 @@ def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> L
                 f"{platform.label} benchmark: {benchmarks} benchmark(s) with no result file and no record of "
                 "whether they were assessed"
             )
-        unreconciled = int(results.get("unreconciled_files") or 0)
-        if unreconciled:
+        unchecked = int(results.get("unchecked_files") or 0)
+        if unchecked:
+            missing.append(
+                f"{platform.label} benchmark: {unchecked} result file(s) to upload again, read before rows "
+                "were checked against the benchmark's list of checks"
+            )
+        unreconciled = int(results.get("unreconciled_files") or 0) - unchecked
+        if unreconciled > 0:
             missing.append(
                 f"{platform.label} benchmark: {unreconciled} result file(s) read with doubt and not compared "
                 "with the script's file"
