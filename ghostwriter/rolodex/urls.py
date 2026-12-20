@@ -321,6 +321,11 @@ urlpatterns += [
         name="project_benchmark_reviews",
     ),
     path(
+        "projects/<int:pk>/benchmarks/<str:platform>/records/",
+        views_benchmarks.BenchmarkRecords.as_view(),
+        name="project_benchmark_records",
+    ),
+    path(
         "projects/<int:pk>/benchmarks/<str:platform>/preview/",
         views_benchmarks.BenchmarkPreview.as_view(),
         name="project_benchmark_preview",

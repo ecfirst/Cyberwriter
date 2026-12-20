@@ -33,7 +33,7 @@
    * Returns {entry} to send, {skip: true} when nothing was changed, or
    * {error} with the words to show beside the row.
    */
-  function reviewEntry(check, chosen, note, finalStatuses) {
+  function reviewEntry(check, chosen, note, finalStatuses, withoutDetails) {
     var status = String(chosen || '');
     var text = String(note || '').trim();
     var unchanged = status === String(check.review_status || '') && text === String(check.review_note || '');
@@ -45,7 +45,21 @@
     if ((finalStatuses || []).indexOf(status) < 0) { return {error: 'Choose a final status for this check.'}; }
     if (!text) { return {error: 'Give the evidence or the reason for this status.'}; }
     if (text.length > NOTE_MAX) { return {error: 'Keep the note to ' + NOTE_MAX + ' characters.'}; }
-    return {entry: {check: check.id, status: status, note: text}};
+    // The evidence the decision was made on: the server refuses it when the
+    // check's result file or long-details file has been replaced since.
+    var entry = {check: check.id, status: status, note: text, evidence: check.evidence};
+    if (detailsOwed(check)) {
+      if (!withoutDetails) {
+        return {error: 'Attach the long-details file, or tick that the decision rests on other evidence.'};
+      }
+      entry.without_details = true;
+    }
+    return {entry: entry};
+  }
+
+  /* Whether a check says its details are in a file of their own and no such file is held for it. */
+  function detailsOwed(check) {
+    return Boolean(check && check.wants_details_file && (!check.has_details_file || check.details_unverified));
   }
 
   /* Every changed row as one request body, or the rows that cannot be sent. */
@@ -53,7 +67,7 @@
     var reviews = [];
     var errors = [];
     (rows || []).forEach(function (row) {
-      var result = reviewEntry(row.check, row.status, row.note, finalStatuses);
+      var result = reviewEntry(row.check, row.status, row.note, finalStatuses, row.withoutDetails);
       if (result.error) { errors.push({check: row.check.id, error: result.error}); }
       if (result.entry) { reviews.push(result.entry); }
     });
@@ -82,14 +96,21 @@
     return 'Decided as ' + check.prior_status +
       (check.prior_by ? ' by ' + check.prior_by : '') +
       (check.prior_at ? ' on ' + String(check.prior_at).slice(0, 10) : '') +
-      ', before the result file was replaced. The script\u2019s details for this check have changed since, ' +
-      'so the decision was not carried over' +
+      ', before the evidence for this check changed (its result file or its long-details file was replaced). ' +
+      'The decision is no longer the check\u2019s status' +
       (check.prior_note ? '. The note was: ' + check.prior_note : '.');
   }
 
   /** What the long-details line of a check says, and whether a file is still owed. */
   function detailsFileState(check) {
     if (!check || !check.wants_details_file) { return {owed: false, text: ''}; }
+    if (check.has_details_file && check.details_unverified) {
+      return {
+        owed: true,
+        text: 'A file was kept for this check before files were tied to one check, and it could belong to ' +
+          'another check of the same name. Attach this check\u2019s file to it again.',
+      };
+    }
     if (check.has_details_file) {
       return {owed: false, text: 'From ' + (check.external_file_name || 'the long-details file') + ':'};
     }
@@ -97,6 +118,24 @@
       owed: true,
       text: 'The script wrote this check\u2019s details to a file of their own, and it has not been uploaded.',
     };
+  }
+
+  /* A result file the reader was unsure of, as one sentence about where it stands. */
+  function fileLine(file) {
+    if (!file) { return ''; }
+    if (!file.reconciled) { return 'Not yet compared with the file the script wrote.'; }
+    return 'Compared with the file the script wrote' +
+      (file.reconciled_by ? ' by ' + file.reconciled_by : '') +
+      (file.reconciled_at ? ' on ' + String(file.reconciled_at).slice(0, 10) : '') +
+      (file.reconciled_note ? ': ' + file.reconciled_note : '.');
+  }
+
+  /* What a record sends: the note, checked, or why it cannot be sent. */
+  function recordNote(note) {
+    var text = String(note || '').trim();
+    if (!text) { return {error: 'Say what the record rests on.'}; }
+    if (text.length > NOTE_MAX) { return {error: 'Keep the note to ' + NOTE_MAX + ' characters.'}; }
+    return {note: text};
   }
 
   function queryString(params) {
@@ -117,6 +156,9 @@
     doubtLine: doubtLine,
     priorLine: priorLine,
     detailsFileState: detailsFileState,
+    detailsOwed: detailsOwed,
+    fileLine: fileLine,
+    recordNote: recordNote,
     NOTE_MAX: NOTE_MAX
   };
   if (typeof module !== 'undefined' && module.exports) { module.exports = logic; }
@@ -219,6 +261,58 @@
   function getJson(url, params, fallback) {
     return fetch(url + queryString(params), {headers: {'Accept': 'application/json'}, credentials: 'same-origin'})
       .then(function (response) { return readJson(response, fallback); });
+  }
+
+  function postJson(url, csrf, body, fallback) {
+    return root.fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf || ''},
+      body: JSON.stringify(body)
+    }).then(function (response) { return readJson(response, fallback); });
+  }
+
+  /*
+   * A button that opens a note box. Nothing is recorded without a note
+   * saying what the record rests on. send(note) returns a promise.
+   */
+  function recordControl(label, placeholder, send) {
+    var holder = el('div', 'mt-1');
+    var open = button('btn btn-sm btn-outline-secondary', label, function () {
+      open.style.display = 'none';
+      form.style.display = '';
+      note.focus();
+    });
+    var form = el('div');
+    form.style.display = 'none';
+    var note = el('textarea', 'form-control form-control-sm mb-1');
+    note.rows = 2;
+    note.maxLength = NOTE_MAX;
+    note.placeholder = placeholder;
+    note.setAttribute('aria-label', placeholder);
+    var problem = el('div', 'small text-danger');
+    var save = button('btn btn-sm btn-primary mr-1', 'Record', function () {
+      var checked = recordNote(note.value);
+      problem.textContent = checked.error || '';
+      if (checked.error) { return; }
+      save.disabled = true;
+      send(checked.note).catch(function (error) {
+        save.disabled = false;
+        problem.textContent = error.message || 'Unable to record that.';
+      });
+    });
+    var cancel = button('btn btn-sm btn-link', 'Cancel', function () {
+      form.style.display = 'none';
+      open.style.display = '';
+      problem.textContent = '';
+    });
+    form.appendChild(note);
+    form.appendChild(problem);
+    form.appendChild(save);
+    form.appendChild(cancel);
+    holder.appendChild(open);
+    holder.appendChild(form);
+    return holder;
   }
 
   /* ---- review ---- */
@@ -324,6 +418,10 @@
       var doubt = doubtLine(check);
       if (doubt) { card.appendChild(el('div', 'alert alert-warning py-1 px-2 small mb-1', doubt)); }
       card.appendChild(preBlock(check.details, check.details_cut));
+      if (check.text_cut) {
+        card.appendChild(el('div', 'small text-muted',
+          'Part of this check\u2019s row was longer than Cyberwriter keeps and was cut where the text says so.'));
+      }
       var file = detailsFileState(check);
       if (file.text) {
         card.appendChild(el('div', 'small ' + (file.owed ? 'text-danger' : 'text-muted'), file.text));
@@ -383,9 +481,24 @@
           'Decided by ' + check.reviewed_by +
           (check.reviewed_at ? ' on ' + String(check.reviewed_at).slice(0, 10) : '')));
       }
+      var without = null;
+      if (detailsOwed(check)) {
+        // Deciding a check whose details nobody here has seen is said out loud, and recorded.
+        var tick = el('div', 'form-check small');
+        without = el('input', 'form-check-input');
+        without.type = 'checkbox';
+        without.id = 'ca-benchmark-without-' + check.id;
+        var tickLabel = el('label', 'form-check-label',
+          'The decision rests on other evidence than this check\u2019s long-details file, which is not held.');
+        tickLabel.setAttribute('for', without.id);
+        tick.appendChild(without);
+        tick.appendChild(tickLabel);
+        noteCol.appendChild(tick);
+      }
       if (!data.can_edit) {
         select.disabled = true;
         note.disabled = true;
+        if (without) { without.disabled = true; }
       }
       var prior = priorLine(check);
       if (prior) {
@@ -405,7 +518,7 @@
       form.appendChild(statusCol);
       form.appendChild(noteCol);
       card.appendChild(form);
-      state.rows.push({check: check, select: select, note: note, problem: problem});
+      state.rows.push({check: check, select: select, note: note, problem: problem, without: without});
       return card;
     }
 
@@ -427,12 +540,52 @@
       if (data.pages > 1) { pager.appendChild(buttons); }
     }
 
-    function drawReading(lines) {
+    function record(body, done) {
+      return postJson(options.urls.records, options.csrf(), body, 'Unable to record that.').then(function (data) {
+        if (data.workbook_data) { state.saved = data; }
+        return load().then(function () { say(done, 'success'); });
+      });
+    }
+
+    /*
+     * What the reader was unsure of, then each file it was unsure of: who
+     * compared it with the script's own file, or a way to record that.
+     */
+    function drawReading(lines, files, canEdit) {
       clear(reading);
-      if (!(lines || []).length) { return; }
-      var box = el('div', 'alert alert-warning py-2 small');
+      if (!(lines || []).length && !(files || []).length) { return; }
+      var open = (files || []).some(function (file) { return !file.reconciled; });
+      var box = el('div', 'alert py-2 small ' + (open ? 'alert-warning' : 'alert-secondary'));
       box.appendChild(el('div', 'font-weight-bold', 'How the result files were read'));
-      lines.forEach(function (line) { box.appendChild(el('div', null, line)); });
+      // File by file where the files are listed; the same notes added up are said once, not twice.
+      if (!(files || []).length) {
+        (lines || []).forEach(function (line) { box.appendChild(el('div', null, line)); });
+      }
+      (files || []).forEach(function (file) {
+        var row = el('div', 'border-top mt-2 pt-1');
+        row.setAttribute('data-file', file.id);
+        row.appendChild(el('div', 'font-weight-bold text-break', file.file_name));
+        (file.notes || []).forEach(function (line) { row.appendChild(el('div', null, line)); });
+        var where = el('div', file.reconciled ? 'text-success' : 'text-danger', fileLine(file));
+        where.style.whiteSpace = 'pre-wrap';
+        row.appendChild(where);
+        if (canEdit && options.urls.records) {
+          if (file.reconciled) {
+            row.appendChild(button('btn btn-sm btn-link p-0', 'Take that record back', function () {
+              if (dirty() && !root.confirm(LEAVE_QUESTION)) { return; }
+              record({reconcile: {file: file.id, reset: true}}, 'The record was taken back.')
+                .catch(function (error) { say(error.message || 'Unable to record that.', 'danger'); });
+            }));
+          } else {
+            row.appendChild(recordControl('Record that it was compared with the script\u2019s file',
+              'What was compared, and what was found (required)', function (note) {
+                if (dirty() && !root.confirm(LEAVE_QUESTION)) { return Promise.reject(new Error('Not recorded.')); }
+                return record({reconcile: {file: file.id, note: note}}, 'The comparison was recorded.');
+              }));
+          }
+        }
+        box.appendChild(row);
+      });
       reading.appendChild(box);
     }
 
@@ -453,7 +606,12 @@
           throw new Error((refused && refused.reason) || data.error || 'Unable to upload the file.');
         }
         state.saved = data;
-        return load().then(function () { say('The file was kept against the check.', 'success'); });
+        // What became of a decision made on the check before this file is said, not left to be found.
+        var kept = (data.accepted || [])[0];
+        var notes = (kept && kept.notes) || [];
+        return load().then(function () {
+          say(['The file was kept against the check.'].concat(notes).join(' '), notes.length ? 'danger' : 'success');
+        });
       }).catch(function (error) {
         say(error.message || 'Unable to upload the file.', 'danger');
       });
@@ -464,7 +622,7 @@
       state.rows = [];
       drawTabs(data.counts);
       drawRuns(data.runs);
-      drawReading(data.reading_notes);
+      drawReading(data.reading_notes, data.files, data.can_edit);
       clear(list);
       if (!data.checks.length) {
         list.appendChild(el('p', 'text-muted mb-0',
@@ -477,7 +635,12 @@
 
     function unsaved() {
       return reviewPayload(state.rows.map(function (row) {
-        return {check: row.check, status: row.select.value, note: row.note.value};
+        return {
+          check: row.check,
+          status: row.select.value,
+          note: row.note.value,
+          withoutDetails: Boolean(row.without && row.without.checked),
+        };
       }), state.data ? state.data.final_statuses : []);
     }
 
@@ -576,10 +739,10 @@
     row.appendChild(el('td', 'text-right', (counts.unknown || 0) + (counts.manual || 0)));
   }
 
-  /* options: {label, urls: {preview}, workbook(run), onClose()}. */
+  /* options: {label, urls: {preview, records}, csrf(), workbook(run), onClose(data)}. */
   function openPreview(options) {
     var parts = dialog('ca-benchmark-preview-modal', options.label + ': preview of the workbook');
-    var state = {run: ''};
+    var state = {run: '', saved: null};
     var message = el('div', 'small text-muted mb-2');
     var holder = el('div');
     parts.body.appendChild(message);
@@ -678,15 +841,24 @@
       }
       holder.appendChild(el('h6', 'font-weight-bold', data.file_name));
       holder.appendChild(el('div', 'small text-muted mb-2', data.run_label + ': ' + data.run));
-      // The same lines the workbook's own summary carries.
+      // Four answers, never one: the same lines the workbook's own summary carries.
+      var status = el('div', 'alert py-2 ' + (data.complete ? 'alert-success' : 'alert-warning'));
+      status.appendChild(el('div', 'font-weight-bold', data.complete ? 'Status: FINAL' : 'Status: DRAFT'));
+      (data.states || []).forEach(function (entry) {
+        status.appendChild(el('div', entry.ok ? null : 'text-danger', entry.label + ': ' + entry.text));
+      });
+      holder.appendChild(status);
       if ((data.coverage || []).length) {
         var gaps = el('div', 'alert alert-warning py-2');
         data.coverage.forEach(function (line) { gaps.appendChild(el('div', null, line)); });
         holder.appendChild(gaps);
-      } else {
-        holder.appendChild(el('div', 'alert alert-success py-2',
-          'All ' + data.total + ' checks have a final status, and every area of this workbook has its result file.'));
       }
+      if ((data.remarks || []).length) {
+        var remarks = el('div', 'alert alert-secondary py-2 small');
+        data.remarks.forEach(function (line) { remarks.appendChild(el('div', null, line)); });
+        holder.appendChild(remarks);
+      }
+      drawCoverage(data);
       holder.appendChild(el('div', 'small text-muted mb-2',
         data.decided + ' of ' + data.total + ' checks have a final status. The three counts below and the ' +
         'workbook\u2019s charts cover those only.'));
@@ -708,6 +880,53 @@
       });
     }
 
+    function record(body) {
+      return postJson(options.urls.records, options.csrf ? options.csrf() : '', body, 'Unable to record that.')
+        .then(function (data) {
+          if (data.workbook_data) { state.saved = data; }
+          return load(state.run);
+        });
+    }
+
+    /*
+     * What has no result file: recorded as not part of the assessment, or
+     * not recorded either way. The files cannot say which, so a person does.
+     */
+    function drawCoverage(data) {
+      var gaps = data.coverage_gaps || [];
+      var recorded = data.not_assessed || [];
+      if (!gaps.length && !recorded.length) { return; }
+      var box = el('div', 'border rounded p-2 mb-2 small');
+      box.appendChild(el('div', 'font-weight-bold', 'Areas and benchmarks with no result file'));
+      gaps.forEach(function (gap) {
+        var row = el('div', 'border-top mt-1 pt-1');
+        row.appendChild(el('div', 'text-danger', gap.label + ': not recorded whether it was assessed.'));
+        if (data.can_edit && options.urls.records) {
+          row.appendChild(recordControl('Record that it was not part of this assessment',
+            'Why it was not assessed (required)', function (note) {
+              return record({coverage: {run: data.run, benchmark: gap.benchmark, area: gap.area, note: note}});
+            }));
+        }
+        box.appendChild(row);
+      });
+      recorded.forEach(function (entry) {
+        var row = el('div', 'border-top mt-1 pt-1');
+        var words = el('div', null, entry.label + ': recorded as not part of this assessment' +
+          (entry.by ? ' by ' + entry.by : '') + (entry.at ? ' on ' + String(entry.at).slice(0, 10) : '') +
+          (entry.note ? ': ' + entry.note : '.'));
+        words.style.whiteSpace = 'pre-wrap';
+        row.appendChild(words);
+        if (data.can_edit && options.urls.records) {
+          row.appendChild(button('btn btn-sm btn-link p-0', 'Take that record back', function () {
+            record({coverage: {run: data.run, benchmark: entry.benchmark, area: entry.area, reset: true}})
+              .catch(function (error) { message.textContent = error.message || 'Unable to record that.'; });
+          }));
+        }
+        box.appendChild(row);
+      });
+      holder.appendChild(box);
+    }
+
     function load(run) {
       message.textContent = 'Loading\u2026';
       download.disabled = true;
@@ -720,7 +939,9 @@
       });
     }
 
-    show(parts.modal, options.onClose);
+    show(parts.modal, function () {
+      if (typeof options.onClose === 'function') { options.onClose(state.saved); }
+    });
     load('');
   }
 
@@ -732,6 +953,9 @@
     queryString: queryString,
     doubtLine: doubtLine,
     priorLine: priorLine,
-    detailsFileState: detailsFileState
+    detailsFileState: detailsFileState,
+    detailsOwed: detailsOwed,
+    fileLine: fileLine,
+    recordNote: recordNote
   };
 })(typeof window !== 'undefined' ? window : globalThis);

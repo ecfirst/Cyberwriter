@@ -164,7 +164,13 @@ class SupplementalDocumentBuilder:
         # raises once it has tried them all.
         self.failures: List[str] = []
         self.artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
-        self.client_name = getattr(getattr(project, "client", None), "name", "Client")
+        # Only ever part of a file's name. A client's name is typed by a
+        # person and can hold a slash or a colon, which in an archive would
+        # make a folder or a name a file system refuses.
+        from ghostwriter.rolodex.benchmark_results import CLIENT_NAME_BYTES, clean_file_part
+
+        name = getattr(getattr(project, "client", None), "name", "")
+        self.client_name = clean_file_part(name, CLIENT_NAME_BYTES) or "Client"
         data_files = getattr(project, "data_files", None)
         if data_files is not None:
             self.data_files_by_slug = {
@@ -202,13 +208,45 @@ class SupplementalDocumentBuilder:
         self._append_sql_upload(files)
         self._append_uploaded_nexpose(files)
         self._append_option_uploads(files)
+        # Every name is settled here, before the benchmark workbooks are
+        # written: their cells quote the names of the files beside them, so
+        # no name may change after that.
+        self._settle_names(files)
         if is_ca_model:
             self._append_benchmark_workbooks(files)
+        self._check_names(files)
 
         if self.failures:
             # Never a bundle that looks whole with a document missing.
             raise SupplementalBuildError(self.failures)
         return files
+
+    @staticmethod
+    def _settle_names(files: List[Tuple[str, bytes]]) -> None:
+        """Give every file a name an archive can safely hold: flat, bounded, portable and unique."""
+
+        from ghostwriter.rolodex.benchmark_results import unique_name
+
+        taken: set = set()
+        for index, (name, content) in enumerate(files):
+            files[index] = (unique_name(str(name), taken), content)
+
+    def _check_names(self, files: List[Tuple[str, bytes]]) -> None:
+        """Refuse the bundle when a name in it is not one an archive can safely hold, or is held twice."""
+
+        from ghostwriter.rolodex.benchmark_results import is_safe_member_name, name_key
+
+        seen: set = set()
+        for name, _content in files:
+            key = name_key(name)
+            if not is_safe_member_name(name) or key in seen:
+                logger.error(
+                    "A supplemental document of project %s has a name an archive cannot safely hold",
+                    getattr(self.project, "id", None),
+                )
+                self.failures.append("a document whose file name could not be made safe")
+                return
+            seen.add(key)
 
     def _options_in_scope(self) -> set:
         from ghostwriter.rolodex.scoring.apply import definitions_in_scope
@@ -239,7 +277,7 @@ class SupplementalDocumentBuilder:
         in_scope = self._options_in_scope()
         # Two tenants whose names differ only by case, or by a character a
         # file name cannot hold, still get a workbook each.
-        taken = {name.lower() for name, _content in files}
+        taken = benchmark_results.taken_names(name for name, _content in files)
         for platform_key, platform in benchmark_catalog.PLATFORMS.items():
             option_id = f"cloud.{platform_key}"
             definition = registry.definition_by_id(option_id)

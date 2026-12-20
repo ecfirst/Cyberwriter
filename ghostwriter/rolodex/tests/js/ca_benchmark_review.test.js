@@ -11,8 +11,8 @@ const review = require('../../../static/js/ca_benchmark_review.js');
 const cards = require('../../../static/js/ca_option_cards.js');
 
 const FINAL = ['Compliant', 'Not-Compliant', 'N/A'];
-const open = {id: 7, review_status: '', review_note: ''};
-const decided = {id: 8, review_status: 'Compliant', review_note: 'Seen in the portal'};
+const open = {id: 7, review_status: '', review_note: '', evidence: 'e7'};
+const decided = {id: 8, review_status: 'Compliant', review_note: 'Seen in the portal', evidence: 'e8'};
 
 test('a row nobody touched is not sent', () => {
   assert.deepEqual(review.reviewEntry(open, '', '', FINAL), {skip: true});
@@ -28,11 +28,11 @@ test('a decision needs both a final status and a note', () => {
 
 test('a decision is sent trimmed, and clearing a decided row resets it', () => {
   assert.deepEqual(review.reviewEntry(open, 'N/A', '  No such feature  ', FINAL), {
-    entry: {check: 7, status: 'N/A', note: 'No such feature'},
+    entry: {check: 7, status: 'N/A', note: 'No such feature', evidence: 'e7'},
   });
   assert.deepEqual(review.reviewEntry(decided, '', 'Seen in the portal', FINAL), {entry: {check: 8, reset: true}});
   assert.deepEqual(review.reviewEntry(decided, 'Not-Compliant', 'Two found', FINAL), {
-    entry: {check: 8, status: 'Not-Compliant', note: 'Two found'},
+    entry: {check: 8, status: 'Not-Compliant', note: 'Two found', evidence: 'e8'},
   });
 });
 
@@ -45,7 +45,7 @@ test('one page of rows becomes one request, and a bad row is named', () => {
     ],
     FINAL
   );
-  assert.deepEqual(payload.reviews, [{check: 7, status: 'Compliant', note: 'Checked'}]);
+  assert.deepEqual(payload.reviews, [{check: 7, status: 'Compliant', note: 'Checked', evidence: 'e7'}]);
   assert.deepEqual(payload.errors.map((problem) => problem.check), [9]);
 });
 
@@ -101,9 +101,10 @@ test('an earlier decision is offered in words and is never the status', () => {
     prior_at: '2026-12-01T10:00:00+00:00',
     prior_note: 'Reviewed the list',
   });
-  assert.match(line, /^Decided as Compliant by A\. Analyst on 2026-12-01, before the result file was replaced/);
-  assert.match(line, /was not carried over\. The note was: Reviewed the list$/);
-  assert.match(review.priorLine({prior_status: 'N/A'}), /not carried over\.$/);
+  assert.match(line, /^Decided as Compliant by A\. Analyst on 2026-12-01, before the evidence for this check changed/);
+  assert.match(line, /its result file or its long-details file was replaced/);
+  assert.match(line, /no longer the check\u2019s status\. The note was: Reviewed the list$/);
+  assert.match(review.priorLine({prior_status: 'N/A'}), /no longer the check\u2019s status\.$/);
   // Offering it sends nothing: the row is as untouched as any other.
   const check = {
     id: 9, review_status: '', review_note: '', prior_status: 'Compliant', prior_note: 'Reviewed the list',
@@ -122,4 +123,70 @@ test('a check whose details are in a file says whether the file is held', () => 
     review.detailsFileState({wants_details_file: true, has_details_file: true, external_file_name: 'EC2.txt'}),
     {owed: false, text: 'From EC2.txt:'}
   );
+});
+
+test('a decision says which evidence it was made on', () => {
+  const check = {id: 11, review_status: '', review_note: '', evidence: 'abc123'};
+  assert.equal(review.reviewEntry(check, 'Compliant', 'Seen', FINAL).entry.evidence, 'abc123');
+  // Taking a decision off needs none: there is nothing it could be wrong about.
+  const taken = review.reviewEntry({...check, review_status: 'N/A', review_note: 'x'}, '', '', FINAL);
+  assert.deepEqual(taken, {entry: {check: 11, reset: true}});
+});
+
+test('a check whose long-details file is not held is decided only by saying so', () => {
+  const owed = {
+    id: 12, review_status: '', review_note: '', evidence: 'e12', wants_details_file: true, has_details_file: false,
+  };
+  assert.equal(review.detailsOwed(owed), true);
+  assert.match(review.reviewEntry(owed, 'Compliant', 'Seen', FINAL).error, /rests on other evidence/);
+  assert.deepEqual(review.reviewEntry(owed, 'Compliant', 'Seen', FINAL, true), {
+    entry: {check: 12, status: 'Compliant', note: 'Seen', evidence: 'e12', without_details: true},
+  });
+  // With its file held the tick is neither asked for nor sent.
+  const held = {...owed, has_details_file: true};
+  assert.equal(review.detailsOwed(held), false);
+  assert.deepEqual(review.reviewEntry(held, 'Compliant', 'Seen', FINAL, true), {
+    entry: {check: 12, status: 'Compliant', note: 'Seen', evidence: 'e12'},
+  });
+  assert.equal(review.detailsOwed({wants_details_file: false}), false);
+  const payload = review.reviewPayload(
+    [
+      {check: owed, status: 'N/A', note: 'Not licensed', withoutDetails: true},
+      {check: owed, status: 'N/A', note: 'x'},
+    ],
+    FINAL
+  );
+  assert.equal(payload.reviews.length, 1);
+  assert.equal(payload.errors.length, 1);
+});
+
+test('a file kept before files were tied to one check is still owed', () => {
+  const check = {
+    wants_details_file: true, has_details_file: true, details_unverified: true, external_file_name: 'a.txt',
+  };
+  assert.equal(review.detailsOwed(check), true);
+  const state = review.detailsFileState(check);
+  assert.equal(state.owed, true);
+  assert.match(state.text, /could belong to another check of the same name/);
+});
+
+test('a result file read with doubt says whether it was compared with the script\u2019s', () => {
+  assert.equal(review.fileLine(null), '');
+  assert.equal(review.fileLine({reconciled: false}), 'Not yet compared with the file the script wrote.');
+  assert.equal(
+    review.fileLine({
+      reconciled: true,
+      reconciled_by: 'A. Analyst',
+      reconciled_at: '2026-12-19T09:00:00+00:00',
+      reconciled_note: '12 checks',
+    }),
+    'Compared with the file the script wrote by A. Analyst on 2026-12-19: 12 checks'
+  );
+  assert.equal(review.fileLine({reconciled: true}), 'Compared with the file the script wrote.');
+});
+
+test('a record needs a note saying what it rests on', () => {
+  assert.match(review.recordNote('   ').error, /what the record rests on/);
+  assert.match(review.recordNote('x'.repeat(review.NOTE_MAX + 1)).error, /2000/);
+  assert.deepEqual(review.recordNote('  Not purchased  '), {note: 'Not purchased'});
 });

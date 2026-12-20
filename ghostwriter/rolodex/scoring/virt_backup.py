@@ -686,15 +686,27 @@ def _read_inventory_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+# What a zone may be written with: an interface's name or number, as an
+# operating system prints it.
+_ZONE_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
+
+
 def canonical_address(value: Any) -> Optional[str]:
     """Return an IP address in the one form every way of writing it shares, or ``None``.
 
     ``2001:db8:0:0:0:0:0:1``, ``2001:DB8::1`` and ``2001:db8::1`` are one
     address, and so are ``::ffff:10.0.0.5`` and ``10.0.0.5`` (the same host
-    reached over either protocol). A zone (``fe80::1%eth0``) stays part of
-    the address: the same link-local address on two links is two systems.
-    Text that is not an address (a host name, a range, a typing slip) has
-    no form here. Host names are never matched.
+    reached over either protocol). Text that is not an address (a host name,
+    a range, a typing slip) has no form here. Host names are never matched.
+
+    A zone (``fe80::1%eth0``) is part of the address: the same link-local
+    address on two links is two systems. Only the address is put in one
+    form. The zone is kept exactly as written, because an interface's name
+    is its own and ``ethA`` and ``etha`` can be two links; the same zone
+    written two ways cannot be told from two zones, and is not guessed at.
+    A zone that is not an interface's name or number, or one on an address
+    that names an IPv4 host, says nothing that can be relied on, so such an
+    address has no form and is matched to nothing.
     """
 
     text = str(value or "").strip()
@@ -704,6 +716,12 @@ def canonical_address(value: Any) -> Optional[str]:
         address = ipaddress.ip_address(text)
     except ValueError:
         return None
+    zone = getattr(address, "scope_id", None)
+    if zone is not None:
+        if getattr(address, "ipv4_mapped", None) is not None or not _ZONE_RE.match(zone):
+            return None
+        # The address without its zone, in its one form, then the zone as written.
+        return f"{str(ipaddress.IPv6Address(int(address))).lower()}%{zone}"
     mapped = getattr(address, "ipv4_mapped", None)
     if mapped is not None:
         address = mapped

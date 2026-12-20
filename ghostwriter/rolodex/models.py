@@ -4730,5 +4730,6 @@ class WhiteCard(models.Model):
 from ghostwriter.rolodex.models_benchmarks import (  # noqa: E402,F401  pylint: disable=wrong-import-position
     BenchmarkCheck,
     BenchmarkCheckEvent,
+    BenchmarkCoverageNote,
     BenchmarkResultFile,
 )

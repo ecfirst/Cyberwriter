@@ -399,6 +399,8 @@ class BenchmarkCheckEventAdmin(admin.ModelAdmin):
         "position",
         "from_file_sha256",
         "from_position",
+        "evidence_sha256",
+        "details_sha256",
         "by",
         "at",
     )

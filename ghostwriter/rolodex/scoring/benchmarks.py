@@ -247,12 +247,25 @@ def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> Lis
         if without and run.get("benchmarks"):
             warnings.append(
                 f"{run.get('run')}: no result file at all for {', '.join(without)}. If those benchmarks were "
-                "assessed, upload their files; the workbook says it holds no results for them."
+                "assessed, upload their files. If they were not, record that in Preview report; until then "
+                "the workbook says its coverage is not verified."
             )
     external = int(results.get("external_missing") or 0)
     if external:
         warnings.append(
             f'{external} check(s) say "See external results" and their .txt file is not uploaded.'
+        )
+    unverified = int(results.get("external_unverified") or 0)
+    if unverified:
+        warnings.append(
+            f"{unverified} long-details file(s) were kept before files were tied to one check and could belong "
+            "to another check of the same name. Attach each to its check again in Review checks."
+        )
+    unreconciled = int(results.get("unreconciled_files") or 0)
+    if unreconciled:
+        warnings.append(
+            f"{unreconciled} result file(s) were not read with certainty. Compare each with the file the "
+            "script wrote and record that in Review checks; until then the workbook is marked DRAFT."
         )
     # What the files' reader was unsure of. It is kept with each file, so it
     # is said here every time the card is drawn, not only when the file arrives.
@@ -276,6 +289,16 @@ def result_warnings(entry: Mapping[str, Any], results: Mapping[str, Any]) -> Lis
             )
         if int(notes.get("odd_rows") or 0):
             warnings.append(f"{int(notes['odd_rows'])} check(s) are not laid out as the scripts write them.")
+        if int(notes.get("split_doubt") or 0):
+            warnings.append(
+                f"{int(notes['split_doubt'])} check(s) hold more quoted columns than a row has, so where they "
+                "or the check before them end is not certain."
+            )
+        if int(notes.get("number_breaks") or 0):
+            warnings.append(
+                f"{int(notes['number_breaks'])} check(s) carry no CIS number or one from another section than "
+                "most of their file. Compare them with the script's file."
+            )
         if int(notes.get("cut_rows") or 0):
             warnings.append(f"{int(notes['cut_rows'])} check(s) were longer than Cyberwriter keeps and were cut.")
     elif int(results.get("unread_statuses") or 0):
@@ -370,7 +393,7 @@ def derive_cloud_benchmarks(
 
 # What a run's entry says about who uploaded a file and which row of the
 # database holds it. It is for the card, and is in no report or AI input.
-_ANALYST_KEYS = frozenset({"uploaded_by", "uploaded_at", "file_id"})
+_ANALYST_KEYS = frozenset({"uploaded_by", "uploaded_at", "file_id", "reconciled"})
 
 
 def platforms_of_project(project: Any) -> List[str]:

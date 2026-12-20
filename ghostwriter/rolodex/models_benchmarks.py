@@ -33,6 +33,17 @@ EVENT_DROPPED = "dropped"
 EVENT_HELD = "not carried"
 # A long-details file was kept against a check, or replaced.
 EVENT_DETAILS = "details file"
+# A decision stopped being the check's status because the evidence it was made
+# on was replaced: the check's long-details file changed, or was first supplied.
+EVENT_INVALIDATED = "invalidated"
+# An analyst recorded that a result file was compared with the script's own
+# file, or took that record back. About a file, not one check.
+EVENT_RECONCILED = "reconciled"
+# An analyst recorded that an area or a benchmark with no result file was not
+# part of the assessment, or the record was taken back.
+EVENT_COVERAGE = "coverage"
+# Entries of the history were written to a file and removed, by an administrator.
+EVENT_ARCHIVED = "archived"
 EVENT_ACTIONS = (
     EVENT_SET,
     EVENT_CHANGED,
@@ -41,6 +52,10 @@ EVENT_ACTIONS = (
     EVENT_DROPPED,
     EVENT_HELD,
     EVENT_DETAILS,
+    EVENT_INVALIDATED,
+    EVENT_RECONCILED,
+    EVENT_COVERAGE,
+    EVENT_ARCHIVED,
 )
 
 
@@ -64,6 +79,12 @@ class BenchmarkResultFile(models.Model):
     parse_notes = models.JSONField(default=dict, blank=True)
     uploaded_by = models.CharField(max_length=150, blank=True)
     uploaded_at = models.DateTimeField(auto_now_add=True)
+    # An analyst's record that this file was compared with the file the
+    # script wrote, where the reader was unsure of something in it. The
+    # reader's notes stay: this says they were looked into, by whom and how.
+    reconciled_note = models.TextField(blank=True)
+    reconciled_by = models.CharField(max_length=150, blank=True)
+    reconciled_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["platform", "run", "benchmark", "id"]
@@ -93,9 +114,22 @@ class BenchmarkCheck(models.Model):
     status_as_read = models.CharField(max_length=16, blank=True)
     details = models.TextField(blank=True)
     cis_controls = models.TextField(blank=True)
+    # A digest of the whole row as the file held it (title, status, details
+    # and CIS Controls), taken before any of it was cut to what is kept. Two
+    # rows say the same only when this is the same. Empty on a row stored
+    # before it was kept: what such a row said in full is not known.
+    evidence_sha256 = models.CharField(max_length=64, blank=True)
+    # Part of the row was longer than is kept and was cut.
+    text_cut = models.BooleanField(default=False)
     # A check whose details the script wrote to a file of its own.
     external_file_name = models.CharField(max_length=255, blank=True)
     external_details = models.TextField(blank=True)
+    # A digest of that file's whole text, taken before it was cut. Empty for
+    # a file kept before the digest was, whose whole text is not known.
+    external_sha256 = models.CharField(max_length=64, blank=True)
+    # The file held has text a person can read. A name with no text, or text
+    # of nothing but spaces and characters that do not show, is no evidence.
+    external_usable = models.BooleanField(default=False)
     review_status = models.CharField(max_length=16, blank=True)
     review_note = models.TextField(blank=True)
     reviewed_by = models.CharField(max_length=150, blank=True)
@@ -162,6 +196,11 @@ class BenchmarkCheckEvent(models.Model):
     position = models.PositiveIntegerField(null=True, blank=True)
     from_file_sha256 = models.CharField(max_length=64, blank=True)
     from_position = models.PositiveIntegerField(null=True, blank=True)
+    # What the check's evidence was when the event was written: the digest
+    # of its row, and of its long-details file where it has one. A decision
+    # can be read against the evidence it was made on after both are gone.
+    evidence_sha256 = models.CharField(max_length=64, blank=True)
+    details_sha256 = models.CharField(max_length=64, blank=True)
 
     class Meta:
         ordering = ["id"]
@@ -171,3 +210,30 @@ class BenchmarkCheckEvent(models.Model):
 
     def __str__(self):
         return f"{self.action}: {self.item_number or self.item[:40]}"
+
+
+class BenchmarkCoverageNote(models.Model):
+    """An analyst's record that an area, or a whole benchmark, was not part of a run's assessment.
+
+    The result files cannot say why one is missing: not assessed, or not
+    uploaded. Until someone records which, the workbook says its coverage is
+    not verified. ``area`` is empty for a whole benchmark.
+    """
+
+    project = models.ForeignKey("rolodex.Project", on_delete=models.CASCADE, related_name="benchmark_coverage_notes")
+    platform = models.CharField(max_length=16)
+    run = models.CharField(max_length=255)
+    benchmark = models.CharField(max_length=32)
+    area = models.CharField(max_length=64, blank=True)
+    note = models.TextField()
+    by = models.CharField(max_length=150, blank=True)
+    at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["platform", "run", "benchmark", "area"]
+        unique_together = (("project", "platform", "run", "benchmark", "area"),)
+        verbose_name = "Benchmark coverage note"
+        verbose_name_plural = "Benchmark coverage notes"
+
+    def __str__(self):
+        return f"{self.project_id}: {self.platform} {self.run} {self.benchmark} {self.area}".strip()

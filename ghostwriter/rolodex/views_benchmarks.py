@@ -90,10 +90,14 @@ def checks_for_list(checks):
     )
 
 
-def check_payload(check, platform):
-    """One check as the review list shows it. ``check`` comes from :func:`checks_for_list`."""
+def check_payload(check, platform, unverified=frozenset()):
+    """One check as the review list shows it. ``check`` comes from :func:`checks_for_list`.
+
+    ``unverified`` holds the checks whose long-details file cannot be said to be theirs.
+    """
 
     stored = check.result_file
+    held = bool(check.external_usable and check.external_chars)
     benchmark = platform.benchmark(stored.benchmark)
     area = benchmark.area(stored.area) if benchmark else None
     details, details_cut = _shown(check.details_part)
@@ -116,11 +120,18 @@ def check_payload(check, platform):
         "status_as_read": check.status_as_read,
         "details": details,
         "details_cut": details_cut,
+        "text_cut": check.text_cut,
         "wants_details_file": wants_file,
-        "has_details_file": bool(check.external_chars),
-        "external_file_name": check.external_file_name if check.external_chars else "",
-        "external_details": external,
+        "has_details_file": held,
+        # Kept before files were tied to one check, where another check of
+        # the same name could have been meant: to be attached again.
+        "details_unverified": wants_file and check.pk in unverified,
+        "external_file_name": check.external_file_name if held else "",
+        "external_details": external if held else "",
         "external_cut": external_cut,
+        # What this check's evidence is now. A decision hands it back, and
+        # is refused when the evidence has changed since the list was loaded.
+        "evidence": results.check_token(check, check.external_chars),
         "cis_controls": results.controls_for_display(check.cis_controls),
         "review_status": check.review_status,
         "review_note": check.review_note,
@@ -247,10 +258,8 @@ class BenchmarkFilesUpload(BenchmarkView):
                 _stem, extension = catalog.split_extension(name)
                 if extension == catalog.EXTERNAL_EXTENSION:
                     text = results.clean_external_text(results.decode_result_bytes(raw))
-                    if not text.strip():
-                        raise results.ResultFileError(
-                            "The file is empty. A long-details file has to hold the details the script wrote."
-                        )
+                    if not results.has_readable_text(text):
+                        raise results.ResultFileError(results.EMPTY_DETAILS_MESSAGE)
                     external_files.append((name, text))
                     continue
                 if check_id is not None:
@@ -307,6 +316,13 @@ class BenchmarkFilesUpload(BenchmarkView):
                 refused.append({"file": name, "reason": str(exc)})
                 continue
             notes = []
+            if getattr(kept, "details_same", False):
+                notes.append("The check already held this text. Nothing about its decision changed.")
+            if getattr(kept, "decision_invalidated", ""):
+                notes.append(
+                    f"The check had been decided as {kept.decision_invalidated} before this file was kept. That "
+                    "decision is no longer its status: decide the check again on this file in Review checks."
+                )
             if getattr(kept, "external_cut", False):
                 notes.append(
                     f"The file is longer than the {results.MAX_EXTERNAL_CHARS} characters kept for one check. "
@@ -349,9 +365,13 @@ class BenchmarkFilesRemove(BenchmarkView):
         error = self.lock(project)
         if error:
             return error
-        removed = results.remove_result_files(
-            project, platform.key, file_id=file_id, run=None if file_id is not None else run, user=request.user
-        )
+        try:
+            removed = results.remove_result_files(
+                project, platform.key, file_id=file_id, run=None if file_id is not None else run, user=request.user
+            )
+        except results.ResultFileError as exc:
+            # The history has no room for what the removal has to record. Nothing was removed.
+            return JsonResponse({"error": str(exc)}, status=exc.status)
         if not removed:
             return JsonResponse({"error": "That file is no longer held. Load the page again."}, status=404)
         return self.changed_response(project, removed=removed)
@@ -402,17 +422,28 @@ class BenchmarkChecks(BenchmarkView):
         # A list gets shorter as checks are decided: the last page is the furthest one can be on.
         page = min(page, pages)
         checks = checks.order_by("result_file__run", "result_file_id", "position")
+        unverified = frozenset(
+            results.unverified_details(
+                BenchmarkCheck.objects.filter(result_file__project=project, result_file__platform=platform.key)
+            )
+        )
         rows = [
-            check_payload(check, platform) for check in checks_for_list(checks)[(page - 1) * size : page * size]
+            check_payload(check, platform, unverified)
+            for check in checks_for_list(checks)[(page - 1) * size : page * size]
         ]
         # What the reader was unsure of, file by file, for the tenant or account shown.
         files = results.BenchmarkResultFile.objects.filter(project=project, platform=platform.key)
         if run:
             files = files.filter(run=run)
         reading_notes = {}
-        for notes in files.values_list("parse_notes", flat=True):
-            for key, value in results.clean_parse_notes(notes).items():
+        read_with_doubt = []
+        for stored in files:
+            notes = results.clean_parse_notes(stored.parse_notes)
+            if not notes:
+                continue
+            for key, value in notes.items():
                 reading_notes[key] = reading_notes.get(key, 0) + value
+            read_with_doubt.append(file_payload(stored))
         return JsonResponse(
             {
                 "checks": rows,
@@ -424,6 +455,8 @@ class BenchmarkChecks(BenchmarkView):
                 "counts": counts,
                 "runs": results.runs_of(project, platform.key),
                 "reading_notes": results.parse_note_lines(reading_notes),
+                # Each file the reader was unsure of, and whether someone compared it with the script's.
+                "files": read_with_doubt,
                 "final_statuses": list(FINAL_STATUSES),
                 "can_edit": project.user_can_edit(request.user),
             }
@@ -445,12 +478,96 @@ class BenchmarkReviews(BenchmarkView):
         if error:
             return error
         try:
-            saved = results.apply_reviews(project, platform.key, payload.get("reviews"), request.user)
+            # A page is loaded some time before it is saved: each decision
+            # names the evidence it was made on, and one made on evidence
+            # that has since been replaced is refused.
+            saved = results.apply_reviews(
+                project, platform.key, payload.get("reviews"), request.user, require_evidence=True
+            )
         except results.ReviewError as exc:
             return JsonResponse({"error": str(exc), "check": exc.check}, status=exc.status)
         if not saved:
             return JsonResponse({"saved": 0})
         return self.changed_response(project, saved=saved)
+
+
+def file_payload(stored):
+    """A result file the reader was unsure of: what it noted, and who compared it with the script's file."""
+
+    return {
+        "id": stored.pk,
+        "run": stored.run,
+        "file_name": stored.file_name,
+        "notes": results.parse_note_lines(stored.parse_notes),
+        "reconciled": bool(stored.reconciled_at),
+        "reconciled_by": stored.reconciled_by,
+        "reconciled_at": stored.reconciled_at.isoformat() if stored.reconciled_at else None,
+        "reconciled_note": stored.reconciled_note,
+    }
+
+
+class BenchmarkRecords(BenchmarkView):
+    """Record what the result files cannot say for themselves, or take a record back.
+
+    ``{"reconcile": {"file": id, "note": ...}}``: a file the reader was
+    unsure of was compared with the file the script wrote.
+    ``{"coverage": {"run": ..., "benchmark": ..., "area": ..., "note": ...}}``:
+    an area or a benchmark with no result file was not part of the
+    assessment. Either with ``"reset": true`` takes the record back.
+    """
+
+    def post(self, request, *args, **kwargs):
+        project = self.get_object()
+        platform, _definition, error = self.platform_or_error(project)
+        if error:
+            return error
+        payload = self.json_body()
+        bad_form = JsonResponse({"error": "The request is not in the form the page sends."}, status=400)
+        if payload is None:
+            return bad_form
+        reconcile, coverage = payload.get("reconcile"), payload.get("coverage")
+        if isinstance(reconcile, dict) == isinstance(coverage, dict):
+            return bad_form
+        entry = reconcile if isinstance(reconcile, dict) else coverage
+        if entry.get("reset") not in (None, True, False):
+            return bad_form
+        if isinstance(reconcile, dict):
+            file_id = reconcile.get("file")
+            if isinstance(file_id, bool) or not isinstance(file_id, int) or not 0 < file_id < 2**62:
+                return bad_form
+        else:
+            for key in ("run", "benchmark"):
+                if not isinstance(coverage.get(key), str) or not coverage.get(key):
+                    return bad_form
+            if not isinstance(coverage.get("area") or "", str):
+                return bad_form
+        error = self.lock(project)
+        if error:
+            return error
+        try:
+            if isinstance(reconcile, dict):
+                results.reconcile_file(
+                    project,
+                    platform.key,
+                    reconcile["file"],
+                    reconcile.get("note"),
+                    reset=reconcile.get("reset") is True,
+                    user=request.user,
+                )
+            else:
+                results.record_coverage(
+                    project,
+                    platform.key,
+                    results.clean_run(coverage["run"]) or "",
+                    results.clean_run(coverage["benchmark"]) or "",
+                    results.clean_run(coverage.get("area")) or "",
+                    coverage.get("note"),
+                    reset=coverage.get("reset") is True,
+                    user=request.user,
+                )
+        except results.ResultFileError as exc:
+            return JsonResponse({"error": str(exc)}, status=exc.status)
+        return self.changed_response(project, recorded=True)
 
 
 def _preview_model(model):
@@ -504,10 +621,16 @@ def _preview_model(model):
         "total": model["total"],
         "decided": model["decided"],
         "unresolved": model["unresolved"],
+        # Every question answered, and each of the four on its own.
         "complete": model["complete"],
+        "states": [dict(model["states"][key], key=key) for key in results.STATE_KEYS],
         # The same lines the workbook's summary carries.
         "coverage": list(model["coverage"]),
+        "remarks": list(model["remarks"]),
         "reading_notes": results.parse_note_lines(model["parse_notes"]),
+        "files": list(model["files"]),
+        "coverage_gaps": list(model["coverage_gaps"]),
+        "not_assessed": list(model["not_assessed"]),
         "benchmarks": benchmarks,
         "external_files": [entry["name"] for entry in model["external"]],
     }
@@ -565,6 +688,7 @@ class BenchmarkPreview(BenchmarkView):
         preview = _preview_model(model)
         preview["runs"] = runs
         preview["file_name"] = file_name
+        preview["can_edit"] = project.user_can_edit(request.user)
         return JsonResponse(preview)
 
 

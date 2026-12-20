@@ -5161,6 +5161,7 @@
                     checks: actions.benchmark_checks,
                     reviews: actions.benchmark_reviews,
                     files: actions.benchmark_files,
+                    records: actions.benchmark_records,
                   },
                   csrf: getCsrfToken,
                   onClose: backToAreaModal,
@@ -5171,12 +5172,14 @@
               overAreaModal(function() {
                 window.caBenchmarkReview.openPreview({
                   label: schema.label,
-                  urls: {preview: actions.benchmark_preview},
+                  urls: {preview: actions.benchmark_preview, records: actions.benchmark_records},
+                  csrf: getCsrfToken,
                   workbook: function(run) {
                     const url = benchmarkWorkbookUrl(schema, run);
                     return url ? downloadOptionDocument(url, 'GET') : Promise.resolve();
                   },
-                  onClose: function() { backToAreaModal(null); },
+                  // A record made in the preview changes the card: it is drawn again from the answer.
+                  onClose: function(saved) { backToAreaModal(saved || null); },
                 });
               });
             },

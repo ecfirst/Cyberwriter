@@ -74,8 +74,9 @@ def bundle(project):
     return dict(SupplementalDocumentBuilder(Project.objects.get(pk=project.pk)).build())
 
 
-def decide(project, check, status, note, platform="m365", user=None):
-    results.apply_reviews(project, platform, [{"check": check.pk, "status": status, "note": note}], user)
+def decide(project, check, status, note, platform="m365", user=None, **more):
+    entry = dict({"check": check.pk, "status": status, "note": note}, **more)
+    results.apply_reviews(project, platform, [entry], user)
 
 
 def checks_of(project, **filters):
@@ -233,7 +234,7 @@ class DecisionCarryOverTests(TestCase):
         self.assertTrue(check.prior_by)
         self.assertEqual(stored.carry["held"], 1)
         held = BenchmarkCheckEvent.objects.get(project=project, action="not carried")
-        self.assertIn("details for this check changed", held.note)
+        self.assertIn("what the script wrote for this check changed", held.note)
         self.assertEqual((held.from_position, held.position), (2, 2))
         # Decided again: the offer is gone, the history keeps both.
         decide(project, check, "Not-Compliant", "Public groups not approved", user=self.user)
@@ -840,11 +841,11 @@ class StoredSizeLimitTests(BenchmarkHttpCase):
             self.assertEqual(self.send(upload(DETAILS_NAME, "y" * 50)).status_code, 200)
             # Replaced by one of the same size: only the difference is new.
             self.assertEqual(self.send(upload(DETAILS_NAME, "z" * 60)).status_code, 200)
+            check = self.consent_check()
+            entry = {"check": check.pk, "status": "Compliant", "note": "n" * 900}
             answer = self.http.post(
                 self.url("reviews"),
-                json.dumps(
-                    {"reviews": [{"check": self.consent_check().pk, "status": "Compliant", "note": "n" * 900}]}
-                ),
+                json.dumps({"reviews": [dict(entry, evidence=results.check_token(check))]}),
                 content_type="application/json",
             )
             self.assertEqual(answer.status_code, 413, answer.content)
@@ -854,7 +855,9 @@ class StoredSizeLimitTests(BenchmarkHttpCase):
     def test_the_history_is_bounded_and_a_full_one_changes_nothing(self):
         self.send(upload(ENTRA, result_text(*ENTRA_ROWS)))
         check = self.consent_check()
-        payload = {"reviews": [{"check": check.pk, "status": "Compliant", "note": "first"}]}
+        # Its long-details file is not held: the decision says it rests on other evidence.
+        entry = {"check": check.pk, "status": "Compliant", "note": "first", "without_details": True}
+        payload = {"reviews": [dict(entry, evidence=results.check_token(check))]}
         with mock.patch.object(results, "MAX_PROJECT_EVENTS", 1):
             first = self.http.post(self.url("reviews"), json.dumps(payload), content_type="application/json")
             self.assertEqual(first.status_code, 200, first.content)
@@ -1038,7 +1041,10 @@ class SummaryCompletenessTests(TestCase):
         content = self.workbook(project, "Amazon")
         self.assertEqual(completeness(content)["Checks with a final status"], 7)
         cells = [str(cell) for cell in summary_cells(content)]
-        self.assertIn("All 7 checks have a final status, and every area of this workbook has its result file.", cells)
+        self.assertIn("Status: FINAL", cells)
+        self.assertIn("Checks decided: Yes: all 7", cells)
+        self.assertIn("Coverage: Every area has its result file", cells)
+        self.assertIn("Result files: Read with no doubt", cells)
         self.assertFalse(any(cell.startswith("DRAFT") or "No result file" in cell for cell in cells))
         self.assertEqual(chart_titles(content), ["Compliance Status", "Compliance by Area"])
         sheet = load_workbook(io.BytesIO(content))["ExecSummary"]

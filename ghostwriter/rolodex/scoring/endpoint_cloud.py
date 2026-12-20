@@ -13,12 +13,15 @@ typed; the card posts it back.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Mapping, Optional
 
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import as_int, norm
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
+
+logger = logging.getLogger(__name__)
 
 OPTION_ID = "internal.endpoint"
 WORKBOOK_KEY = "endpoint"
@@ -99,6 +102,8 @@ def scope_endpoint_summary(summary: Any, workbook_data: Any) -> Any:
 # Where else an open wireless figure is held, beside the summary above.
 WIFI_FIGURE = "open_wifi"
 WIFI_METRIC_KEYS = ("wifi_count",)
+# Every name an open wireless figure, its risk or its evidence is held under.
+WIFI_KEYS = frozenset({"wifi_count", "open_wifi", "wifi_count_str", "wifi_risk_string", "wifi_risk", "ssids"})
 WIFI_CAP_ISSUES = ("Systems connecting to Open WiFi networks",)
 # The workbook made from an Active Directory endpoint file. It has a sheet of
 # the open networks each computer joined, so it goes where the figures go.
@@ -123,8 +128,17 @@ def project_wifi_assessed(project: Any, workbook_data: Any = None) -> bool:
         return True
     try:
         flags = project._ca_resolved().get("option_flags")  # pylint: disable=protected-access
-    except Exception:  # pragma: no cover - a scope that cannot be read gives no mode
-        return True
+    except Exception as exc:
+        # No mode is stored and the scope cannot say one. Whether open
+        # wireless history was collected is then not known, and a figure
+        # nobody can vouch for is not reported: it is held back, and the
+        # log says why. What is stored is untouched.
+        logger.warning(
+            "The scope of project %s could not be read (%s): open wireless figures are held back",
+            getattr(project, "pk", None),
+            type(exc).__name__,
+        )
+        return False
     scoped = flags.get(OPTION_ID) if isinstance(flags, Mapping) else None
     return (scoped.get("endpoint_mode") if isinstance(scoped, Mapping) else None) != MODE_CLOUD
 
@@ -158,40 +172,86 @@ def scope_endpoint_workbook(workbook_data: Any, assessed: bool) -> Any:
     return scoped
 
 
+def is_wifi_key(key: Any) -> bool:
+    """Whether a key of the endpoint figures names an open wireless figure or the evidence for one."""
+
+    name = str(key or "").strip().lower()
+    return name in WIFI_KEYS or name.startswith(("wifi", "open_wifi", "ssid"))
+
+
+def _without_wifi(entry: Mapping[str, Any], depth: int = 0) -> Dict[str, Any]:
+    """One block of figures without the open wireless ones and without the workbook made from the file."""
+
+    kept: Dict[str, Any] = {}
+    for key, value in entry.items():
+        if key in AD_WORKBOOK_KEYS or is_wifi_key(key):
+            continue
+        kept[key] = _without_wifi(value, depth + 1) if isinstance(value, Mapping) and depth < 3 else value
+    return kept
+
+
 def scope_endpoint_metrics(metrics: Any, assessed: bool) -> Any:
     """Return the figures read from each domain's endpoint file, without the open wireless ones.
 
     The workbook made from the file is left out with them: it lists the
     networks. The security software figures stay.
+
+    The figures are held one block per domain. An older project holds one
+    flat block instead, with the figures, their summary and the workbook
+    side by side. Both are handled the same way, so that neither shape
+    lets a figure through: a value that is not a block of its own is a
+    figure and is dropped when its name is an open wireless one, and every
+    block, whatever it is called, loses its open wireless figures. A domain
+    is always a block, so a domain is never mistaken for a figure by its name.
     """
 
     if assessed or not isinstance(metrics, Mapping):
         return metrics
     scoped: Dict[str, Any] = {}
-    for domain, entry in metrics.items():
-        if domain in AD_WORKBOOK_KEYS:
+    for key, entry in metrics.items():
+        if key in AD_WORKBOOK_KEYS:
             # An older, flat payload keeps the workbook beside the figures.
             continue
-        if not isinstance(entry, Mapping):
-            scoped[domain] = entry
-            continue
-        kept = {key: value for key, value in entry.items() if key not in AD_WORKBOOK_KEYS + WIFI_METRIC_KEYS}
-        summary = kept.get("summary")
-        if isinstance(summary, Mapping):
-            kept["summary"] = {key: value for key, value in summary.items() if key not in WIFI_METRIC_KEYS}
-        scoped[domain] = kept
+        if isinstance(entry, Mapping):
+            scoped[key] = _without_wifi(entry)
+        elif not is_wifi_key(key):
+            scoped[key] = entry
     return scoped
 
 
+def _without_networks(record: Any) -> Any:
+    """A domain's record of its computers, without the open networks each one joined."""
+
+    if not isinstance(record, Mapping):
+        return record
+    kept = {key: value for key, value in record.items() if not is_wifi_key(key)}
+    computers = record.get("computers")
+    if isinstance(computers, list):
+        kept["computers"] = [
+            {key: value for key, value in computer.items() if not is_wifi_key(key)}
+            if isinstance(computer, Mapping)
+            else computer
+            for computer in computers
+        ]
+    return kept
+
+
 def scope_endpoint_artifacts(artifacts: Any, assessed: bool) -> Any:
-    """Return the artifacts with the endpoint file's open wireless evidence left out, on a copy."""
+    """Return the artifacts with the endpoint file's open wireless evidence left out, on a copy.
+
+    That is the figures, the workbook made from the file, and the names of
+    the open networks kept with each computer of each domain.
+    """
 
     held = artifacts.get("endpoint") if isinstance(artifacts, Mapping) else None
     if assessed or not isinstance(held, Mapping):
         return artifacts
-    scoped_held = dict(held)
+    scoped_held = {key: value for key, value in held.items() if not is_wifi_key(key)}
     if "metrics" in held:
         scoped_held["metrics"] = scope_endpoint_metrics(held.get("metrics"), False)
+    domains = held.get("domains")
+    if isinstance(domains, list):
+        scoped_held["domains"] = [_without_networks(record) for record in domains]
     scoped = dict(artifacts)
     scoped["endpoint"] = scoped_held
     return scoped

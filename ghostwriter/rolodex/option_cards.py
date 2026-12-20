@@ -82,6 +82,7 @@ BENCHMARK_ACTIONS = {
     "benchmark_files_remove": "rolodex:project_benchmark_files_remove",
     "benchmark_checks": "rolodex:project_benchmark_checks",
     "benchmark_reviews": "rolodex:project_benchmark_reviews",
+    "benchmark_records": "rolodex:project_benchmark_records",
     "benchmark_preview": "rolodex:project_benchmark_preview",
     "benchmark_workbook": "rolodex:project_benchmark_workbook",
 }
@@ -305,9 +306,26 @@ def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> L
         external = int(results.get("external_missing") or 0)
         if external:
             missing.append(f"{platform.label} benchmark: {external} long-details file(s) not uploaded")
+        unverified = int(results.get("external_unverified") or 0)
+        if unverified:
+            missing.append(
+                f"{platform.label} benchmark: {unverified} long-details file(s) to attach to their check again"
+            )
         areas = int(results.get("missing_areas") or 0)
         if areas:
             missing.append(f"{platform.label} benchmark: {areas} area(s) with no result file")
+        benchmarks = int(results.get("missing_benchmarks") or 0)
+        if benchmarks:
+            missing.append(
+                f"{platform.label} benchmark: {benchmarks} benchmark(s) with no result file and no record of "
+                "whether they were assessed"
+            )
+        unreconciled = int(results.get("unreconciled_files") or 0)
+        if unreconciled:
+            missing.append(
+                f"{platform.label} benchmark: {unreconciled} result file(s) read with doubt and not compared "
+                "with the script's file"
+            )
         doubtful = int(results.get("doubtful_checks") or 0)
         if doubtful:
             missing.append(

@@ -273,16 +273,19 @@ class ParserTests(SimpleTestCase):
         )
         self.assertEqual((parsed.notes["stray_lines"], parsed.notes["doubtful_checks"]), (1, 2))
 
-    def test_a_file_written_without_quotes_is_read_a_line_at_a_time(self):
+    def test_a_file_written_without_quotes_is_read_a_line_at_a_time_and_held(self):
         text = HEADER + "\n1.1 A\tCompliant\tok\tc1\n1.2 B\tNot-Compliant\tbad\tc2\n1.3 C\tUnknown\t\tc3\n"
         parsed = self.parse(text)
         self.assertEqual(
-            [(check["item"], check["script_status"], check["details"]) for check in parsed.checks],
+            [(check["item"], check["status_as_read"], check["details"]) for check in parsed.checks],
             [("1.1 A", "Compliant", "ok"), ("1.2 B", "Not-Compliant", "bad"), ("1.3 C", "Unknown", "")],
         )
-        # Each row is one line, so none is in doubt; the layout is still not the scripts'.
-        self.assertFalse(any(check["boundary_doubt"] for check in parsed.checks))
-        self.assertEqual(parsed.notes, {"odd_rows": 3})
+        # The scripts quote Details and CIS Controls in every row. A row with
+        # neither is not one they wrote, so what it says is not taken as
+        # their answer: each is held as Unknown for an analyst.
+        self.assertEqual({check["script_status"] for check in parsed.checks}, {"Unknown"})
+        self.assertTrue(all(check["boundary_doubt"] for check in parsed.checks))
+        self.assertEqual(parsed.notes, {"doubtful_checks": 3, "odd_rows": 3})
         self.assertTrue(any("not laid out as the scripts write them" in warning for warning in parsed.warnings))
 
     def test_a_file_with_a_null_character_is_refused_whatever_its_encoding(self):
@@ -817,10 +820,14 @@ class BenchmarkViewTests(TestCase):
         garbled = self.http.post(self.url("reviews"), "not json", content_type="application/json")
         self.assertEqual(garbled.status_code, 400)
 
-        saved = self.post_json(
-            "reviews",
-            {"reviews": [{"check": check.pk, "status": "Compliant", "note": "Seen in the portal", "by": "x"}]},
-        )
+        entry = {"check": check.pk, "status": "Compliant", "note": "Seen in the portal", "by": "x"}
+        # A page says which evidence a decision was made on. One that does not is not saved.
+        untied = self.post_json("reviews", {"reviews": [entry]})
+        self.assertEqual((untied.status_code, untied.json()["check"]), (409, check.pk))
+        listed = self.http.get(self.url("checks"), {"state": "unresolved"}).json()["checks"]
+        token = next(shown["evidence"] for shown in listed if shown["id"] == check.pk)
+        self.assertEqual(token, results.check_token(check))
+        saved = self.post_json("reviews", {"reviews": [dict(entry, evidence=token)]})
         self.assertEqual(saved.status_code, 200, saved.content)
         platform = saved.json()["workbook_data"]["cloud_config"]["platforms"]["m365"]
         self.assertEqual((platform["pass"], platform["unresolved"]), (2, 0))

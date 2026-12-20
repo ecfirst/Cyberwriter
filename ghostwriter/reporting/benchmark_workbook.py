@@ -14,10 +14,14 @@ What differs from those workbooks, on purpose:
 * a tab is written only for an area a result file was uploaded for;
 * the pie is flat (the library has no three-dimensional pie);
 * the summary has a completeness block the hand-filled workbooks had no need
-  of: how many checks the files hold, how many have a final status, and what
-  the workbook does not cover (areas with no result file, checks nobody has
-  decided, long details not supplied). The three counted statuses and both
-  charts leave undecided checks out, so the block and the chart titles say so.
+  of: how many checks the files hold, how many have a final status, and four
+  answers that are never folded into one: whether every check is decided,
+  whether what the workbook covers is known, whether every long-details
+  file is held, and whether the result files were read with certainty. Then
+  what it does not cover or settle, and what the files' reader was unsure
+  of, whether or not someone has since compared the file with the script's.
+  The three counted statuses and both charts leave undecided checks out, so
+  the block and the chart titles say so.
 
 Every text cell is written as a string, with formulas and links switched
 off: nothing a script copied from a tenant can turn into a formula.
@@ -107,11 +111,17 @@ def workbook_stem(project: Any, definition: Any, run: str, several: bool = False
 
     The name the report's appendix gives the benchmark. The run is added
     only where the platform has more than one, so that each has its own file.
+
+    Every part is made safe for a file name here, the client's name
+    included: it is typed by a person and can hold a slash, which in an
+    archive would put the workbook in a folder of its own, away from the
+    files its cells say are delivered with it.
     """
 
-    stem = f"{client_name(project)} {definition.export_label}"
-    suffix = clean_file_part(run) if several else ""
-    return f"{stem} - {suffix}" if suffix else stem
+    client = clean_file_part(client_name(project), results.CLIENT_NAME_BYTES) or "Client"
+    stem = f"{client} {clean_file_part(definition.export_label, 80)}"
+    suffix = clean_file_part(run, results.RUN_NAME_BYTES) if several else ""
+    return results.safe_member_name(f"{stem} - {suffix}" if suffix else stem)
 
 
 def workbook_file_name(project: Any, definition: Any, run: str, several: bool = False) -> str:
@@ -297,15 +307,32 @@ def _write_completeness(sheet: Any, formats: _Formats, model: Mapping[str, Any],
         row += 1
         sheet.merge_range(row, 8, row, last_column - 1, label, formats.table_text)
         sheet.write_number(row, last_column, value, formats.table_number)
-    lines = list(model.get("coverage") or [])
-    if not lines:
-        lines = [f"All {total} checks have a final status, and every area of this workbook has its result file."]
-    for line in lines:
+
+    def line(text: str, fmt: Any) -> None:
+        nonlocal row
         row += 1
-        text = _cell_text(line)
-        fmt = formats.warning if model.get("coverage") else formats.note
+        text = _cell_text(text)
         sheet.merge_range(row, 8, row, last_column, text, fmt)
         sheet.set_row(row, NOTE_LINE_HEIGHT * max(1, math.ceil(len(text) / NOTE_LINE_CHARS)))
+
+    # Four answers, each on its own line: a workbook can have every check
+    # decided and still not say what it covers, or rest on a file that was
+    # not read with certainty.
+    states = model.get("states") or {}
+    for key in results.STATE_KEYS:
+        state = states.get(key)
+        if state:
+            line(f"{state['label']}: {state['text']}", formats.note if state.get("ok") else formats.warning)
+    final = bool(model.get("complete"))
+    line(
+        "Status: FINAL" if final else "Status: DRAFT. Not for delivery as final results until the lines below "
+        "are settled.",
+        formats.note if final else formats.warning,
+    )
+    for text in model.get("coverage") or []:
+        line(text, formats.warning)
+    for text in model.get("remarks") or []:
+        line(text, formats.note)
     return row
 
 
@@ -441,5 +468,10 @@ def build_run_bundle(
         return None
     content = build_benchmark_workbook(project, model)
     companions = results.companion_files(model)
+    for name in [file_name, *(name for name, _data in companions)]:
+        if not results.is_safe_member_name(name):
+            # Every name was made safe where it was settled. One that is not
+            # is a fault here, and the bundle is not written with it.
+            raise ValueError("A file of the benchmark bundle has a name an archive cannot safely hold.")
     taken.update(names)
     return file_name, content, companions, model
