@@ -3465,6 +3465,49 @@ def projection_current(project: Any) -> bool:
     return isinstance(stored, str) and stored == projection_stamp(project)
 
 
+def held_platforms(project: Any) -> List[str]:
+    """The platforms in the project's scope that hold result files, read from the files themselves."""
+
+    from ghostwriter.rolodex.scoring.benchmarks import platforms_of_project
+
+    if not getattr(project, "is_ca_model", False) or not getattr(project, "pk", None):
+        return []
+    held = set(BenchmarkResultFile.objects.filter(project=project).order_by().values_list("platform", flat=True))
+    return [platform for platform in platforms_of_project(project) if platform in held]
+
+
+def withheld_projection(project: Any, workbook: Any = None, artifacts: Any = None) -> Tuple[Any, Any]:
+    """Return the project's workbook data and artifacts as they may be read when the counts are not current.
+
+    For a request on which :func:`refresh_projection` failed. Both are
+    copies, and nothing stored is changed. In the workbook data, the counts
+    of every platform that holds result files are left out and the platform
+    is marked provisional (``scoring.benchmarks.withhold_file_counts``). In
+    the artifacts, the stored summary and its mark are taken out, and each
+    platform that holds files gets an entry saying only that: which
+    platforms hold files is read from the files, not from what was stored,
+    so a platform whose summary an upgrade took out is not taken for one
+    with no file, and one whose summary is old is not read for its counts.
+
+    ``workbook`` and ``artifacts`` default to the project's own. Give them
+    when the caller has already put them in another form.
+    """
+
+    from ghostwriter.rolodex.scoring.benchmarks import withhold_file_counts
+
+    workbook = getattr(project, "workbook_data", None) if workbook is None else workbook
+    artifacts = getattr(project, "data_artifacts", None) if artifacts is None else artifacts
+    held = held_platforms(project)
+    if isinstance(workbook, Mapping) and isinstance(workbook.get("cloud_config"), Mapping):
+        workbook = dict(workbook)
+        workbook["cloud_config"] = withhold_file_counts(workbook["cloud_config"], held)
+    if isinstance(artifacts, Mapping):
+        artifacts = {key: value for key, value in artifacts.items() if key not in (SUMMARY_KEY, STAMP_KEY)}
+        if held:
+            artifacts[SUMMARY_KEY] = {platform: {catalog.UNAVAILABLE_KEY: True} for platform in held}
+    return workbook, artifacts
+
+
 def refresh_projection(project: Any) -> bool:
     """Work the project's stored counts out again where the rows have moved on. Returns whether they are current.
 

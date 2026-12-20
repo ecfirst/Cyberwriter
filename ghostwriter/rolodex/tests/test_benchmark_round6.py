@@ -20,6 +20,7 @@ Every row here is synthetic. The titles are the ones the scripts write.
 import importlib
 import io
 import json
+import re
 import uuid
 from datetime import timedelta
 from unittest import mock
@@ -38,6 +39,7 @@ from ghostwriter.factories import MgrFactory, ProjectFactory
 from ghostwriter.modules.custom_serializers import ProjectSerializer
 from ghostwriter.reporting.views2.report import ReportDetailView
 from ghostwriter.rolodex import benchmark_results as results
+from ghostwriter.rolodex import option_cards
 from ghostwriter.rolodex import views as rolodex_views
 from ghostwriter.rolodex.models import Project, ProjectBusyError
 from ghostwriter.rolodex.models_benchmarks import (
@@ -963,6 +965,240 @@ class StoredCountsTests(BenchmarkHttpCase):
                 # Nothing stored was changed by leaving them out.
                 again = self.stored()
                 self.assertEqual((again.workbook_data, again.data_artifacts), kept)
+
+    # --- the seventh review: every reader of the page and the checklist, when the counts cannot be refreshed
+
+    FAILURES = {
+        "the rebuild fails": lambda: mock.patch.object(
+            Project, "rebuild_data_artifacts", side_effect=ValueError("row text")
+        ),
+        "the project is busy": lambda: mock.patch.object(
+            Project, "lock_for_data_update", side_effect=ProjectBusyError("x")
+        ),
+    }
+    HELD_LINE = (
+        "Microsoft 365 benchmark: result files are held, and what is still open in them could not be worked out"
+    )
+
+    def with_old_counts(self):
+        """Stored counts no row stands behind any more: 333 compliant, 7 still open, one tenant named."""
+
+        project = self.as_before_the_upgrade()
+        workbook = json.loads(json.dumps(project.workbook_data))
+        workbook["cloud_config"]["platforms"]["m365"].update({"pass": 333, "fail": 44, "unresolved": 7})
+        artifacts = json.loads(json.dumps(project.data_artifacts))
+        artifacts[results.SUMMARY_KEY]["m365"].update({"compliant": 333, "not_compliant": 44, "unresolved": 7})
+        Project.objects.filter(pk=project.pk).update(workbook_data=workbook, data_artifacts=artifacts)
+        return self.stored()
+
+    def page(self):
+        answer = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        self.assertEqual(answer.status_code, 200)
+        return answer
+
+    def embedded(self, answer, name):
+        found = re.search(
+            rf'<script id="{name}" type="application/json">(.*?)</script>', answer.content.decode(), re.S
+        )
+        self.assertIsNotNone(found, name)
+        return json.loads(found.group(1))
+
+    def assert_withheld_page(self, answer):
+        marker = {"m365": {"unavailable": True}}
+        for artifacts in (
+            answer.context["project_data_artifacts_json"],
+            self.embedded(answer, "project-data-artifacts"),
+        ):
+            self.assertEqual(artifacts.get(results.SUMMARY_KEY), marker)
+            self.assertNotIn(results.STAMP_KEY, artifacts)
+        for workbook in (answer.context["workbook_data_json"], self.embedded(answer, "project-workbook-data")):
+            card = workbook["cloud_config"]["platforms"]["m365"]
+            self.assertEqual((card["pass"], card["fail"], card["unresolved"], card["runs"]), (None, None, None, []))
+            self.assertEqual((card["source"], card["provisional"], card["stale"]), ("files", True, True))
+        for text in (
+            json.dumps(self.embedded(answer, "project-data-artifacts")),
+            json.dumps(answer.context["data_questions"], default=str),
+        ):
+            self.assertNotIn("333", text)
+            self.assertNotIn(TENANT, text)
+        self.assertIn(benchmarks.STALE_COUNTS_WARNING, [str(message) for message in answer.context["messages"]])
+
+    def test_a_failed_refresh_leaves_no_old_count_in_anything_the_page_embeds(self):
+        fresh_cards = self.page().context["option_cards_json"]
+        self.assertIn("cloud.m365", fresh_cards)
+        for case, failing in self.FAILURES.items():
+            with self.subTest(case=case):
+                project = self.with_old_counts()
+                kept = (project.workbook_data, project.data_artifacts)
+                events = events_of(self.project)
+                with failing(), mock.patch.object(results, "logger"):
+                    answer = self.page()
+                    # The page's second way of filling in the artifacts, after the processed cards were saved.
+                    with mock.patch.object(rolodex_views, "_build_processed_cards", return_value=([], True)):
+                        with mock.patch.object(rolodex_views, "_save_processed_cards", return_value=[]) as saved:
+                            after_save = self.page()
+                    saved.assert_called()
+                for shown in (answer, after_save):
+                    self.assert_withheld_page(shown)
+                    # The cards are laid out for a platform that holds files, as they are when the counts are current.
+                    self.assertEqual(shown.context["option_cards_json"], fresh_cards)
+                again = self.stored()
+                self.assertEqual((again.workbook_data, again.data_artifacts), kept)
+                self.assertEqual(events_of(self.project), events)
+                self.assertEqual(of(self.project, "5.1.5.1").prior_status, "")
+
+    def test_a_failed_refresh_leaves_no_old_count_and_no_missing_file_on_the_checklist(self):
+        for case, failing in self.FAILURES.items():
+            with self.subTest(case=case):
+                project = self.with_old_counts()
+                kept = (project.workbook_data, project.data_artifacts)
+                with failing(), mock.patch.object(results, "logger"):
+                    missing = ReportDetailView._build_missing_supplemental_files(self.stored())
+                about = [line for line in missing if line.startswith("Microsoft 365 benchmark")]
+                self.assertEqual(len(about), 1, missing)
+                self.assertTrue(about[0].startswith(self.HELD_LINE), about)
+                self.assertFalse(any("7 check(s)" in line or "333" in line for line in missing), missing)
+                # A platform in scope that holds no file is still named as missing its files.
+                self.assertIn("Microsoft Azure benchmark result files", missing)
+                self.assertIn("Amazon Web Services benchmark result files", missing)
+                again = self.stored()
+                self.assertEqual((again.workbook_data, again.data_artifacts), kept)
+
+    def test_a_summary_the_upgrade_took_out_is_not_read_as_no_files(self):
+        self.as_before_the_upgrade()
+        MIGRATION.withhold_stored_counts(django_apps, None)
+        project = self.stored()
+        self.assertNotIn(results.SUMMARY_KEY, project.data_artifacts)
+        kept = (project.workbook_data, project.data_artifacts)
+        fresh = rebuilt(Project.objects.get(pk=self.project.pk))
+        fresh_cards = option_cards.build_option_cards(fresh)
+        Project.objects.filter(pk=self.project.pk).update(workbook_data=kept[0], data_artifacts=kept[1])
+        self.assertEqual(results.held_platforms(self.stored()), ["m365"])
+        # As stored, with nothing saying files are held, the card is laid out for typed counts.
+        self.assertNotEqual(option_cards.build_option_cards(self.stored()), fresh_cards)
+        for case, failing in self.FAILURES.items():
+            with self.subTest(case=case):
+                with failing(), mock.patch.object(results, "logger"):
+                    missing = ReportDetailView._build_missing_supplemental_files(self.stored())
+                    answer = self.page()
+                    data = ProjectSerializer(self.stored()).data
+                self.assertNotIn("Microsoft 365 benchmark result files", missing)
+                self.assertTrue(any(line.startswith(self.HELD_LINE) for line in missing), missing)
+                self.assertIn("Amazon Web Services benchmark result files", missing)
+                self.assert_withheld_page(answer)
+                self.assertEqual(answer.context["option_cards_json"], fresh_cards)
+                self.assertIsNone(data["workbook_data"]["cloud_config"]["platforms"]["m365"]["pass"])
+                again = self.stored()
+                self.assertEqual((again.workbook_data, again.data_artifacts), kept)
+
+    def test_what_is_unrelated_is_read_as_it_is_stored(self):
+        project = self.stored()
+        workbook = dict(project.workbook_data)
+        cloud = dict(workbook["cloud_config"])
+        cloud["platforms"] = dict(cloud["platforms"], aws={"pass": 40, "fail": 2})
+        workbook["cloud_config"] = cloud
+        project.workbook_data = workbook
+        project = rebuilt(project)
+        self.kept = (project.workbook_data, project.data_artifacts)
+        current = ReportDetailView._build_missing_supplemental_files(self.stored())
+        project = self.with_old_counts()
+        with self.FAILURES["the rebuild fails"](), mock.patch.object(results, "logger"):
+            missing = ReportDetailView._build_missing_supplemental_files(self.stored())
+            answer = self.page()
+        # Every line that is not about the platform whose counts are unavailable is as it was.
+        self.assertEqual(
+            [line for line in missing if not line.startswith("Microsoft 365 benchmark")],
+            [line for line in current if not line.startswith("Microsoft 365 benchmark")],
+        )
+        typed = answer.context["workbook_data_json"]["cloud_config"]["platforms"]["aws"]
+        self.assertEqual((typed["pass"], typed["fail"], typed["source"]), (40, 2, "typed"))
+        self.assertEqual(answer.context["workbook_data_json"]["cloud_config"]["pass"], 40)
+        shown = answer.context["project_data_artifacts_json"]
+        stored = self.stored().data_artifacts
+        unrelated = [key for key in stored if key not in (results.SUMMARY_KEY, results.STAMP_KEY)]
+        self.assertTrue(unrelated)
+        self.assertEqual({key: shown.get(key) for key in unrelated}, {key: stored[key] for key in unrelated})
+        # The database benchmark's line does not depend on any count.
+        held = {results.SUMMARY_KEY: {"m365": {"unavailable": True}}}
+        self.assertEqual(
+            option_cards.missing_benchmark_evidence(held, {"cloud.m365", "cloud.aws", "internal.db_benchmark"}),
+            [
+                f"Microsoft 365 benchmark: {option_cards.BENCHMARK_UNAVAILABLE_LINE}",
+                "Amazon Web Services benchmark result files",
+                option_cards.DB_BENCHMARK_EVIDENCE_LINE,
+            ],
+        )
+
+    def test_once_the_refresh_works_every_reader_has_the_counts_and_no_warning(self):
+        self.with_old_counts()
+        with self.FAILURES["the project is busy"](), mock.patch.object(results, "logger"):
+            self.assert_withheld_page(self.page())
+        answer = self.page()
+        self.assert_current(answer.context["workbook_data_json"]["cloud_config"]["platforms"]["m365"])
+        self.assertNotIn(benchmarks.STALE_COUNTS_WARNING, [str(message) for message in answer.context["messages"]])
+        summary = answer.context["project_data_artifacts_json"][results.SUMMARY_KEY]["m365"]
+        self.assertEqual((summary["compliant"], summary["unresolved"], bool(summary["runs"])), (1, 1, True))
+        self.assertNotIn("unavailable", summary)
+        missing = ReportDetailView._build_missing_supplemental_files(self.stored())
+        self.assertIn("Microsoft 365 benchmark: 1 check(s) still Unknown or Manual", missing)
+        self.assertFalse(any("could not be worked out" in line for line in missing), missing)
+        self.assert_current(
+            ProjectSerializer(self.stored()).data["workbook_data"]["cloud_config"]["platforms"]["m365"]
+        )
+        project = self.stored()
+        project.benchmark_counts_stale = not results.refresh_projection(project)
+        prompts = {"cloud_management_rt": {"instruction": "Write about the cloud.", "footer": ""}}
+        prompt = rolodex_views._build_ai_review_prompt(
+            "cloud_management", project, project.workbook_data, project.data_artifacts, prompt_texts=prompts
+        )
+        self.assertIn('"pass": 1', prompt)
+        # The preview and the workbook were the rows' own all along.
+        self.assertEqual(self.http.get(self.url("preview")).json()["unresolved"], 1)
+
+    def test_a_platform_that_holds_files_has_no_count_whatever_was_stored_for_it(self):
+        area = {
+            "pass": 9,
+            "platforms": {
+                "m365": {"source": "typed", "pass": 5, "fail": 1},
+                "aws": {"source": "typed", "pass": 4, "fail": 2},
+            },
+            "benchmarks": [
+                {"platform": "m365", "source": "typed", "pass": 5, "fail": 1},
+                {"platform": "aws", "source": "typed", "pass": 4, "fail": 2},
+            ],
+        }
+        held = benchmarks.withhold_file_counts(area, ["m365"])
+        card = held["platforms"]["m365"]
+        self.assertEqual(
+            (card["source"], card["pass"], card["stale"], card["provisional"]), ("files", None, True, True)
+        )
+        self.assertEqual((held["platforms"]["aws"], held["pass"], held["fail"]), (area["platforms"]["aws"], 4, 2))
+        self.assertIs(benchmarks.withhold_file_counts(area), area)
+        scoped = benchmarks.scope_cloud_config(area, ["m365", "aws"], counts_only=True, stale=True, held=["m365"])
+        self.assertEqual((scoped["platforms"]["m365"]["pass"], scoped["platforms"]["aws"]["pass"]), (None, 4))
+        # Worked out from a summary that says only that files are held: no count, and nothing typed in its place.
+        entry = benchmarks._platform_entry({"pass": 5, "fail": 1}, None, {"unavailable": True}, "m365")
+        self.assertEqual(
+            (entry["source"], entry["pass"], entry["fail"], entry["checked"]), ("files", None, None, None)
+        )
+        self.assertEqual((entry["stale"], entry["provisional"], entry["runs"]), (True, True, []))
+        self.assertEqual(entry["result_warnings"], [benchmarks.STALE_COUNTS_WARNING])
+
+    def test_the_withheld_copies_are_copies_and_a_project_with_no_file_keeps_everything(self):
+        project = self.with_old_counts()
+        before = json.dumps([project.workbook_data, project.data_artifacts], sort_keys=True)
+        workbook, artifacts = results.withheld_projection(project)
+        self.assertEqual(json.dumps([project.workbook_data, project.data_artifacts], sort_keys=True), before)
+        self.assertEqual(artifacts[results.SUMMARY_KEY], {"m365": {"unavailable": True}})
+        self.assertIsNone(workbook["cloud_config"]["platforms"]["m365"]["pass"])
+        empty = cloud_project()
+        empty.workbook_data = {"cloud_config": {"platforms": {"m365": {"pass": 7, "fail": 1}}}}
+        empty = rebuilt(empty)
+        workbook, artifacts = results.withheld_projection(empty)
+        self.assertEqual(workbook, empty.workbook_data)
+        self.assertNotIn(results.SUMMARY_KEY, artifacts)
+        self.assertEqual(results.held_platforms(empty), [])
+        self.assertEqual(results.held_platforms(ProjectFactory()), [])
 
     def test_the_migration_takes_the_old_counts_out_and_the_first_read_works_them_out(self):
         project = self.stored()

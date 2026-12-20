@@ -302,14 +302,30 @@ SUMMARY_KEY = "cloud_benchmark_results"
 MAX_FILES_PER_UPLOAD = 100
 
 
+# In a platform's summary: result files are held, and what they come to
+# could not be worked out for this request. Never stored.
+UNAVAILABLE_KEY = "unavailable"
+
+
 def platform_summary(artifacts: Any, platform: str) -> Optional[Mapping[str, Any]]:
-    """The summary of one platform as the rebuild left it, or ``None`` with no result file."""
+    """The summary of one platform as the rebuild left it, or ``None`` with no result file.
+
+    An entry marked :data:`UNAVAILABLE_KEY` stands for result files that
+    are held and not counted (:func:`summary_unavailable`): it is returned
+    too, so the platform is not taken for one with no file.
+    """
 
     held = artifacts.get(SUMMARY_KEY) if isinstance(artifacts, Mapping) else None
     entry = held.get(platform) if isinstance(held, Mapping) else None
-    if isinstance(entry, Mapping) and entry.get("runs"):
+    if isinstance(entry, Mapping) and (entry.get("runs") or entry.get(UNAVAILABLE_KEY)):
         return entry
     return None
+
+
+def summary_unavailable(results: Any) -> bool:
+    """Whether a platform's summary says only that files are held, with no count of them."""
+
+    return isinstance(results, Mapping) and bool(results.get(UNAVAILABLE_KEY))
 
 
 class UnknownResultFile(ValueError):

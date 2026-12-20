@@ -51,7 +51,7 @@ import re
 from datetime import date
 
 from django.utils import timezone
-from typing import Any, Dict, Iterable, List, Mapping, MutableMapping
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Tuple
 
 from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMARY_KEY
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number_between
@@ -153,20 +153,32 @@ def _upload_payload(spec: UploadSpec) -> Dict[str, Any]:
     }
 
 
-def build_option_cards(project: Any) -> Dict[str, Any]:
+def _read_from(project: Any, workbook: Any, artifacts: Any) -> Tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """The workbook data and artifacts to read: the ones given, or the project's own."""
+
+    workbook = getattr(project, "workbook_data", None) if workbook is None else workbook
+    artifacts = getattr(project, "data_artifacts", None) if artifacts is None else artifacts
+    return (
+        workbook if isinstance(workbook, Mapping) else {},
+        artifacts if isinstance(artifacts, Mapping) else {},
+    )
+
+
+def build_option_cards(project: Any, *, workbook: Any = None, artifacts: Any = None) -> Dict[str, Any]:
     """Return the cards the project page draws, keyed by ``"area.option"``.
 
-    Empty for a project scoped by tier.
+    Empty for a project scoped by tier. ``workbook`` and ``artifacts`` stand
+    in for the project's own where the caller may not read those as stored
+    (``benchmark_results.withheld_projection``).
     """
 
     if not getattr(project, "is_ca_model", False):
         return {}
     # Of the artifacts, a card's layout reads only whether a cloud platform's
     # benchmark results were uploaded as files.
-    held = getattr(project, "data_artifacts", None)
-    held = held if isinstance(held, Mapping) else {}
+    workbook, held = _read_from(project, workbook, artifacts)
     artifacts = {BENCHMARK_SUMMARY_KEY: held.get(BENCHMARK_SUMMARY_KEY)}
-    context = build_scoring_context(project, getattr(project, "workbook_data", None), artifacts)
+    context = build_scoring_context(project, workbook, artifacts)
     cards: Dict[str, Any] = {}
     modes = load_scoring_modes()
     for definition in definitions_in_scope(project, context.get("scoping")):
@@ -218,15 +230,18 @@ def build_option_scoring(project: Any) -> Dict[str, Any]:
     return scoring
 
 
-def missing_required_uploads(project: Any) -> List[str]:
-    """Name each required file of an in-scope option that has not been uploaded."""
+def missing_required_uploads(project: Any, *, workbook: Any = None, artifacts: Any = None) -> List[str]:
+    """Name each required file of an in-scope option that has not been uploaded.
+
+    ``workbook`` and ``artifacts`` stand in for the project's own, as for :func:`build_option_cards`.
+    """
 
     from ghostwriter.rolodex.option_uploads import upload_present
 
     if not getattr(project, "is_ca_model", False):
         return []
-    artifacts = project.data_artifacts if isinstance(getattr(project, "data_artifacts", None), Mapping) else {}
-    context = build_scoring_context(project, getattr(project, "workbook_data", None), artifacts)
+    workbook, artifacts = _read_from(project, workbook, artifacts)
+    context = build_scoring_context(project, workbook, artifacts)
     missing: List[str] = []
     for definition in definitions_in_scope(project, context.get("scoping")):
         for spec in definition.uploads:
@@ -246,7 +261,7 @@ DB_BENCHMARK_EVIDENCE_LINE = (
 )
 
 
-def missing_option_evidence(project: Any) -> List[str]:
+def missing_option_evidence(project: Any, *, workbook: Any = None, artifacts: Any = None) -> List[str]:
     """Name the evidence an option needs that no single required file stands for.
 
     Two cases. Virtualization & Backup is in scope and none of its blocks
@@ -254,6 +269,9 @@ def missing_option_evidence(project: Any) -> List[str]:
     And a domain is synchronized to Entra ID (the Entra Connect file has
     rows) while the Entra identity baseline is neither uploaded nor an
     option of the project, whose own required file would be listed.
+
+    ``workbook`` and ``artifacts`` stand in for the project's own, as for
+    :func:`build_option_cards`.
     """
 
     from ghostwriter.rolodex.option_uploads import upload_present
@@ -261,8 +279,7 @@ def missing_option_evidence(project: Any) -> List[str]:
 
     if not getattr(project, "is_ca_model", False):
         return []
-    artifacts = project.data_artifacts if isinstance(getattr(project, "data_artifacts", None), Mapping) else {}
-    workbook = project.workbook_data if isinstance(getattr(project, "workbook_data", None), Mapping) else {}
+    workbook, artifacts = _read_from(project, workbook, artifacts)
     context = build_scoring_context(project, workbook, artifacts)
     in_scope = {definition.option_id for definition in definitions_in_scope(project, context.get("scoping"))}
     missing: List[str] = []
@@ -282,6 +299,11 @@ def missing_option_evidence(project: Any) -> List[str]:
     return missing
 
 
+BENCHMARK_UNAVAILABLE_LINE = (
+    "result files are held, and what is still open in them could not be worked out just now. Load the page again."
+)
+
+
 def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> List[str]:
     """Name what each benchmark in scope still lacks for its detailed workbook.
 
@@ -290,6 +312,10 @@ def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> L
     Unknown or Manual, or a long-details file is not uploaded. The database
     benchmark is run through the scanner and has no result file the app can
     read, so its workbook is not produced: the line says so every time.
+
+    A platform whose files are held and could not be counted for this
+    request (``benchmark_results.withheld_projection``) gets one line saying
+    that, and none that names a count or says its files are missing.
     """
 
     from ghostwriter.rolodex import benchmark_catalog
@@ -301,6 +327,9 @@ def missing_benchmark_evidence(artifacts: Mapping[str, Any], in_scope: Any) -> L
         results = benchmark_catalog.platform_summary(artifacts, key)
         if results is None:
             missing.append(f"{platform.label} benchmark result files")
+            continue
+        if benchmark_catalog.summary_unavailable(results):
+            missing.append(f"{platform.label} benchmark: {BENCHMARK_UNAVAILABLE_LINE}")
             continue
         unresolved = int(results.get("unresolved") or 0)
         if unresolved:

@@ -829,7 +829,10 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             if isinstance(workbook_data, dict) and isinstance(workbook_data.get("cloud_config"), dict):
                 workbook_data = dict(workbook_data)
                 workbook_data["cloud_config"] = scope_cloud_config(
-                    workbook_data["cloud_config"], cloud_platforms, stale=benchmark_counts_stale
+                    workbook_data["cloud_config"],
+                    cloud_platforms,
+                    stale=benchmark_counts_stale,
+                    held=benchmark_results.held_platforms(instance) if benchmark_counts_stale else (),
                 )
                 data["workbook_data"] = workbook_data
             artifacts = data.get("data_artifacts")

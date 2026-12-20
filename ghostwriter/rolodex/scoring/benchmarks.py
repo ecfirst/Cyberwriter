@@ -12,7 +12,12 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
-from ghostwriter.rolodex.benchmark_catalog import MAX_FILES_PER_UPLOAD, default_benchmark_title, platform_summary
+from ghostwriter.rolodex.benchmark_catalog import (
+    MAX_FILES_PER_UPLOAD,
+    default_benchmark_title,
+    platform_summary,
+    summary_unavailable,
+)
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import OptionDefinition
@@ -179,6 +184,19 @@ def _apply_result_files(entry: Dict[str, Any], results: Any, platform: Optional[
     untouched = entry.get("benchmark") is None or entry.get("benchmark") == filled
     # Counts are worked out here: whatever was said of them while they could not be is over.
     entry.pop("stale", None)
+    if summary_unavailable(results):
+        # Files are held and were not counted: no count, and nothing typed in their place.
+        entry["source"] = SOURCE_FILES
+        for key in COUNT_KEYS:
+            entry[key] = None
+        entry["failed_cis_refs"] = None
+        entry["not_applicable"] = None
+        entry["unresolved"] = None
+        entry["provisional"] = True
+        entry["stale"] = True
+        entry["runs"] = []
+        entry["result_warnings"] = [STALE_COUNTS_WARNING]
+        return
     if not isinstance(results, Mapping):
         if entry.get("source") == SOURCE_FILES:
             for key in COUNT_KEYS:
@@ -470,8 +488,12 @@ STALE_COUNTS_WARNING = (
 )
 
 
-def withhold_file_counts(area: Any) -> Any:
+def withhold_file_counts(area: Any, held: Any = ()) -> Any:
     """Return the cloud benchmark area without the counts taken from result files, on a copy.
+
+    ``held`` names platforms known to hold result files. Their counts are
+    left out whatever the stored entry says of where they came from: counts
+    typed before the files arrived are not the files' counts either.
 
     For when those counts could not be brought up to date with the rows
     (``benchmark_results.refresh_projection``): a count worked out before a
@@ -483,11 +505,16 @@ def withhold_file_counts(area: Any) -> Any:
 
     if not isinstance(area, Mapping):
         return area
+    with_files = set(held or ())
     held: Dict[str, Any] = dict(area)
     withheld: List[str] = []
 
+    def from_files(key: Any, entry: Any) -> bool:
+        return isinstance(entry, Mapping) and (entry.get("source") == SOURCE_FILES or key in with_files)
+
     def blank(entry: Mapping[str, Any]) -> Dict[str, Any]:
         entry = dict(entry)
+        entry["source"] = SOURCE_FILES
         for key in _FILE_COUNT_KEYS:
             if key in entry:
                 entry[key] = None
@@ -503,7 +530,7 @@ def withhold_file_counts(area: Any) -> Any:
     if isinstance(stored, Mapping):
         platforms: Dict[str, Any] = {}
         for key, entry in stored.items():
-            if isinstance(entry, Mapping) and entry.get("source") == SOURCE_FILES:
+            if from_files(key, entry):
                 entry = blank(entry)
                 entry["result_warnings"] = [STALE_COUNTS_WARNING]
                 if "runs" in entry:
@@ -513,14 +540,10 @@ def withhold_file_counts(area: Any) -> Any:
         held["platforms"] = platforms
     listed = area.get("benchmarks")
     if isinstance(listed, list):
-        held["benchmarks"] = [
-            blank(entry) if isinstance(entry, Mapping) and entry.get("source") == SOURCE_FILES else entry
-            for entry in listed
-        ]
+        of_files = [isinstance(entry, Mapping) and from_files(entry.get("platform"), entry) for entry in listed]
+        held["benchmarks"] = [blank(entry) if files else entry for entry, files in zip(listed, of_files)]
         withheld.extend(
-            entry.get("platform")
-            for entry in listed
-            if isinstance(entry, Mapping) and entry.get("source") == SOURCE_FILES and entry.get("platform")
+            entry.get("platform") for entry, files in zip(listed, of_files) if files and entry.get("platform")
         )
     if not withheld:
         return area
@@ -536,7 +559,9 @@ def withhold_file_counts(area: Any) -> Any:
     return held
 
 
-def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False, stale: bool = False) -> Any:
+def scope_cloud_config(
+    area: Any, in_scope: Any, *, counts_only: bool = False, stale: bool = False, held: Any = ()
+) -> Any:
     """Return the cloud benchmark area as a report may read it, on a copy.
 
     Only the platforms in scope are in it. The list of benchmarks and the
@@ -550,13 +575,14 @@ def scope_cloud_config(area: Any, in_scope: Any, *, counts_only: bool = False, s
 
     ``stale`` says the stored counts could not be brought up to date with
     the result rows: the counts taken from result files are then left out
-    (:func:`withhold_file_counts`).
+    (:func:`withhold_file_counts`), with those of the platforms ``held``
+    names as holding files.
     """
 
     if not isinstance(area, Mapping):
         return area
     if stale:
-        area = withhold_file_counts(area)
+        area = withhold_file_counts(area, held)
     wanted = [platform for platform in PLATFORMS if platform in set(in_scope or ())]
     scoped: Dict[str, Any] = dict(area)
     stored = area.get("platforms")

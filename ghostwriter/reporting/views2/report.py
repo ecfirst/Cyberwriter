@@ -231,11 +231,17 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
         missing: list[str] = []
         # What the benchmark results lack is read from counts kept with the
         # project: brought up to date with the result rows before anything is read.
-        benchmark_counts_current = benchmark_results.refresh_projection(project)
+        # Where that fails, copies without those counts are read here: each
+        # platform that holds result files is then said to be unavailable,
+        # and no stored count or missing file is said of it.
+        if benchmark_results.refresh_projection(project):
+            stored_workbook, stored_artifacts = getattr(project, "workbook_data", {}), project.data_artifacts
+        else:
+            stored_workbook, stored_artifacts = benchmark_results.withheld_projection(project)
 
         scoping = normalize_project_scoping(getattr(project, "scoping", {}))
-        workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
-        artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
+        workbook = normalize_workbook_payload(stored_workbook)
+        artifacts = stored_artifacts if isinstance(stored_artifacts, dict) else {}
         artifacts = artifacts or {}
         data_files_by_slug = {
             data_file.requirement_slug: data_file
@@ -399,12 +405,8 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
         # project's scope and has not been uploaded.
         from ghostwriter.rolodex.option_cards import missing_option_evidence, missing_required_uploads
 
-        if not benchmark_counts_current:
-            missing.append(
-                "Cloud benchmark results: what is still open could not be worked out just now. Load the page again."
-            )
-        missing.extend(missing_required_uploads(project))
-        missing.extend(missing_option_evidence(project))
+        missing.extend(missing_required_uploads(project, workbook=stored_workbook, artifacts=stored_artifacts))
+        missing.extend(missing_option_evidence(project, workbook=stored_workbook, artifacts=stored_artifacts))
 
         return missing
 

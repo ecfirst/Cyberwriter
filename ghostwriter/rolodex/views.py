@@ -222,7 +222,6 @@ from ghostwriter.rolodex.scoring.benchmarks import (
     STALE_COUNTS_WARNING,
     platforms_of_project,
     scope_cloud_config,
-    withhold_file_counts,
 )
 from ghostwriter.rolodex.scoring.endpoint_cloud import (
     endpoint_wifi_assessed,
@@ -705,6 +704,7 @@ def _build_ai_review_prompt(
                 platforms_of_project(project),
                 counts_only=True,
                 stale=bool(getattr(project, "benchmark_counts_stale", False)),
+                held=getattr(project, "benchmark_platforms_held", ()),
             )
         grades = workbook.get("external_internal_grades") if isinstance(workbook, Mapping) else {}
         cloud_section = grades.get("cloud") if isinstance(grades, Mapping) else {}
@@ -2183,6 +2183,8 @@ class ProjectAiReviewGenerate(RoleBasedAccessControlMixin, SingleObjectMixin, Vi
             # The benchmark counts are brought up to date with the result
             # rows first. Where that fails they are left out of the prompt.
             project.benchmark_counts_stale = not benchmark_results.refresh_projection(project)
+            if project.benchmark_counts_stale:
+                project.benchmark_platforms_held = benchmark_results.held_platforms(project)
             workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
             artifacts = normalize_nexpose_artifacts_map(
                 getattr(project, "data_artifacts", {}) or {}
@@ -3647,6 +3649,20 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         # The counts of the cloud benchmark results, worked out again where
         # the result rows have moved on since they were stored.
         benchmark_counts_stale = not benchmark_results.refresh_projection(object)
+        # What this page reads of the project. Where the counts could not be
+        # brought up to date, copies without them: of the workbook data, of
+        # the artifacts, and so of everything below that is built from
+        # either. Nothing stored is changed, and what is saved further down
+        # is the project's own artifacts, never these.
+        shown_workbook, shown_artifacts = object.workbook_data, object.data_artifacts
+        if benchmark_counts_stale:
+            shown_workbook, shown_artifacts = benchmark_results.withheld_projection(object)
+
+        def shown(artifacts):
+            if not benchmark_counts_stale:
+                return artifacts
+            return benchmark_results.withheld_projection(object, shown_workbook, artifacts)[1]
+
         ctx = super().get_context_data(object=object, **kwargs)
         ctx["project_extra_fields_spec"] = ExtraFieldSpec.objects.filter(target_model=Project._meta.label)
         ctx["export_templates"] = ReportTemplate.objects.filter(
@@ -3655,15 +3671,15 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         project_type_name = getattr(getattr(object, "project_type", None), "project_type", None)
         scoping_state = normalize_project_scoping(object.scoping)
         questions, required_files = build_data_configuration(
-            object.workbook_data,
+            shown_workbook,
             project_type_name,
-            data_artifacts=object.data_artifacts,
+            data_artifacts=shown_artifacts,
             project_risks=object.current_risks(),
             scoping=scoping_state,
         )
         _log_memory_checkpoint("after build_data_configuration")
         ctx["workbook_form"] = ProjectWorkbookForm()
-        normalized_workbook = normalize_workbook_payload(object.workbook_data)
+        normalized_workbook = normalize_workbook_payload(shown_workbook)
         _log_memory_checkpoint("after normalize_workbook_payload")
         # build_workbook_sections() does a full recursive deep-walk of the
         # entire workbook_data tree (see _normalise_workbook_value in
@@ -3717,7 +3733,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             if object.is_ca_model
             else None
         )
-        ctx["option_cards_json"] = build_option_cards(object)
+        ctx["option_cards_json"] = build_option_cards(object, workbook=shown_workbook, artifacts=shown_artifacts)
         ctx["option_scoring_json"] = build_option_scoring(object)
         # The attack-path metrics and context file added with the new model:
         # the page draws their upload rows and rubric from these.
@@ -3758,10 +3774,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             "overall_exponent": float(scoring_settings.overall_score_exponent),
             "wireless_overall_weight": float(scoring_settings.wireless_overall_weight),
         }
-        if benchmark_counts_stale and isinstance(normalized_workbook.get("cloud_config"), Mapping):
-            # Shown without the counts that could not be brought up to date. Nothing stored is changed.
-            normalized_workbook = dict(normalized_workbook)
-            normalized_workbook["cloud_config"] = withhold_file_counts(normalized_workbook["cloud_config"])
+        if benchmark_counts_stale and benchmark_results.held_platforms(object):
             messages.warning(self.request, STALE_COUNTS_WARNING)
         ctx["workbook_data_json"] = normalized_workbook
         ctx["ad_threshold_map_json"] = load_ad_threshold_map()
@@ -3784,7 +3797,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         _log_memory_checkpoint("after normalize_nexpose_artifacts_map")
         artifacts_updated = False
         object.data_artifacts = artifacts
-        ctx["project_data_artifacts_json"] = _strip_large_unused_artifacts(artifacts)
+        ctx["project_data_artifacts_json"] = shown(_strip_large_unused_artifacts(artifacts))
         _log_memory_checkpoint("after _strip_large_unused_artifacts")
         matrix_gap_summary = summarize_nexpose_matrix_gaps(artifacts)
         ctx["nexpose_matrix_gap_summary"] = matrix_gap_summary
@@ -3800,7 +3813,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             processed_cards = _save_processed_cards(
                 object, required_file_lookup, processed_cards, self.request.user
             )
-            ctx["project_data_artifacts_json"] = _strip_large_unused_artifacts(object.data_artifacts or {})
+            ctx["project_data_artifacts_json"] = shown(_strip_large_unused_artifacts(object.data_artifacts or {}))
         ctx["processed_data_cards"] = processed_cards
         cap_payload = object.cap if isinstance(object.cap, dict) else {}
         nexpose_section = cap_payload.get("nexpose") if isinstance(cap_payload, dict) else None
