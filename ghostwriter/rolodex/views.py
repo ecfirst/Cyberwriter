@@ -127,6 +127,7 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     ATTACK_PATHS_CONTEXT_LABELS,
     ATTACK_PATHS_NEW_CELL_RULES,
     ATTACK_PATHS_NEW_CSV_HEADER_MAP,
+    DEFERRED_CHECK_LOG_KEYS,
     ATTACK_PATHS_NEW_FREE_TEXT_HEADERS,
     ATTACK_PATHS_NEW_FILE_HINTS,
     ATTACK_PATHS_NEW_METRIC_LABELS,
@@ -233,13 +234,14 @@ from ghostwriter.rolodex.scoring.endpoint_cloud import (
 from ghostwriter.rolodex.password_scope import (
     CRACKING_AREA_KEYS,
     CRACKING_POLICY_KEYS,
-    DUPLICATES_HEADERS,
-    build_duplicate_hash_rows,
-    duplicates_table_rows,
+    EXCLUSION_REASONS,
+    duplicate_entry,
+    group_duplicate_hashes,
     password_cracking_in_scope,
     scope_password_summary,
     scope_password_workbook,
 )
+from ghostwriter.rolodex.password_workbook import render_password_workbook
 from ghostwriter.rolodex.scoring.types import UploadSpec
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
@@ -3746,11 +3748,18 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
                     "label": label,
                     "hint": ATTACK_PATHS_NEW_FILE_HINTS.get(key, ""),
                     "unknown": key in ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS,
+                    # The deferred AD checks say how the audit run went (``<metric>_run_status``).
+                    "run_status": key in DEFERRED_CHECK_LOG_KEYS.values(),
                 }
                 for key, label in ATTACK_PATHS_NEW_METRIC_LABELS.items()
             ],
             "context": [
-                {"key": key, "label": label, "hint": ATTACK_PATHS_NEW_FILE_HINTS.get(key, "")}
+                {
+                    "key": key,
+                    "label": label,
+                    "hint": ATTACK_PATHS_NEW_FILE_HINTS.get(key, ""),
+                    "run_status": key in DEFERRED_CHECK_LOG_KEYS.values(),
+                }
                 for key, label in ATTACK_PATHS_CONTEXT_LABELS.items()
             ],
         }
@@ -5213,8 +5222,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 if row_value(entry, "lm hash")
             ]
 
-            # By NTLM hash over every account of the domain, as passwordProcessing.ps1 does.
-            duplicates_rows = build_duplicate_hash_rows(domain_rows)
+            # By NTLM hash over every account of the domain, as passwordProcessing.ps1 does,
+            # counting accounts and only valid hashes (password_scope.group_duplicate_hashes).
+            duplicate_groups, duplicates_excluded = group_duplicate_hashes(domain_rows)
+            duplicates_rows = [duplicate_entry(group) for group in duplicate_groups]
 
             processed_domains[domain_key] = {
                 "domain": domain_label,
@@ -5230,6 +5241,8 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 "enabled": enabled_rows,
                 "lanman": lanman_rows,
                 "duplicates": duplicates_rows,
+                # How many rows could not be grouped, and why: numbers only.
+                "duplicates_excluded": duplicates_excluded,
             }
 
             metrics[domain_key] = {
@@ -5247,140 +5260,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         raw_rows: list[dict[str, str]],
         domains: dict[str, dict[str, Any]],
     ) -> Optional[bytes]:
-        """Create an XLSX workbook for processed password data."""
+        """Create the analyst's XLSX workbook for processed password data (``rolodex/password_workbook.py``)."""
 
-        buffer = io.BytesIO()
-        workbook = Workbook(buffer, {"in_memory": True})
-
-        header_format = workbook.add_format(
-            {"bold": True, "border": 1, "bg_color": "#0066CC", "font_color": "white"}
-        )
-        text_format = workbook.add_format({"text_wrap": True, "border": 1})
-        banded_text_format = workbook.add_format(
-            {"text_wrap": True, "border": 1, "bg_color": "#99CCFF"}
-        )
-
-        def _write_table(
-            worksheet: Worksheet, headers: list[str], data_rows: list[list[str]]
-        ) -> None:
-            for col, header in enumerate(headers):
-                worksheet.write(0, col, header, header_format)
-
-            column_widths: list[int] = [len(header) for header in headers]
-            for row_idx, row_values in enumerate(data_rows, start=1):
-                row_format = banded_text_format if row_idx % 2 == 0 else text_format
-                for col_idx, value in enumerate(row_values):
-                    worksheet.write(row_idx, col_idx, value, row_format)
-                    if col_idx >= len(column_widths):
-                        column_widths.append(0)
-                    column_widths[col_idx] = max(column_widths[col_idx], len(str(value)))
-
-            for col, width in enumerate(column_widths):
-                worksheet.set_column(col, col, min(max(width + 2, 10), 60))
-
-        def _row_value(entry: dict[str, str], key: str) -> str:
-            for current_key, value in entry.items():
-                if (current_key or "").lower().strip() == key:
-                    return (value or "").strip()
-            return ""
-
-        raw_headers = [
-            "Domain",
-            "Username",
-            "NTLM Hash",
-            "NTLM Password",
-            "NTLM State",
-            "User Info",
-            "Last Changed Time",
-            "Lockout",
-            "Disabled",
-            "Expired",
-            "No Expire",
-            "LM Hash",
-        ]
-
-        raw_sheet = workbook.add_worksheet("raw")
-        raw_data_rows = [
-            [_row_value(row, header.lower()) for header in raw_headers]
-            for row in raw_rows
-        ]
-        _write_table(raw_sheet, raw_headers, raw_data_rows)
-
-        cracked_headers = [
-            "Domain",
-            "Username",
-            "NTLM Hash",
-            "NTLM Password",
-            "NTLM State",
-            "User Info",
-            "Last Changed Time",
-            "Lockout",
-            "Disabled",
-            "Expired",
-            "No Expire",
-        ]
-        enabled_headers = [
-            "Domain",
-            "Username",
-            "NTLM Password",
-            "User Info",
-            "Last Changed Time",
-            "Lockout",
-            "Disabled",
-            "Expired",
-            "No Expire",
-        ]
-        lanman_headers = ["Username", "LM Hash"]
-        duplicates_headers = list(DUPLICATES_HEADERS)
-
-        for domain_key, domain_payload in domains.items():
-            if not isinstance(domain_payload, dict):
-                continue
-            sheet_names = domain_payload.get("sheets") if isinstance(domain_payload.get("sheets"), dict) else {}
-            domain_name = (domain_payload.get("domain") or "NoDomain")[:31] or "NoDomain"
-
-            cracked_sheet = workbook.add_worksheet(sheet_names.get("cracked") or f"cracked-{domain_name}")
-            cracked_rows = [
-                [_row_value(row, header.lower()) for header in cracked_headers]
-                for row in domain_payload.get("cracked", [])
-                if isinstance(row, dict)
-            ]
-            _write_table(cracked_sheet, cracked_headers, cracked_rows)
-
-            admin_sheet = workbook.add_worksheet(sheet_names.get("admin") or f"admin-{domain_name}")
-            admin_rows = [
-                [_row_value(row, header.lower()) for header in cracked_headers]
-                for row in domain_payload.get("admin", [])
-                if isinstance(row, dict)
-            ]
-            _write_table(admin_sheet, cracked_headers, admin_rows)
-
-            enabled_sheet = workbook.add_worksheet(sheet_names.get("enabled") or f"enabled-{domain_name}")
-            enabled_rows = [
-                [_row_value(row, header.lower()) for header in enabled_headers]
-                for row in domain_payload.get("enabled", [])
-                if isinstance(row, dict)
-            ]
-            _write_table(enabled_sheet, enabled_headers, enabled_rows)
-
-            lanman_sheet = workbook.add_worksheet(sheet_names.get("lanman") or f"LANMAN-{domain_name}")
-            lanman_rows = [
-                [_row_value(row, header.lower()) for header in lanman_headers]
-                for row in domain_payload.get("lanman", [])
-                if isinstance(row, dict)
-            ]
-            _write_table(lanman_sheet, lanman_headers, lanman_rows)
-
-            # No tab when no hash is shared, as in passwordProcessing.ps1.
-            duplicates_rows = duplicates_table_rows(domain_key, domain_payload, raw_rows)
-            if duplicates_rows:
-                duplicates_sheet = workbook.add_worksheet(
-                    sheet_names.get("duplicates") or f"duplicates-{domain_name}"
-                )
-                _write_table(duplicates_sheet, duplicates_headers, duplicates_rows)
-
-        workbook.close()
-        return buffer.getvalue()
+        return render_password_workbook(raw_rows, domains, include_ntlm_state=True)
 
     @staticmethod
     def _extract_ad_domains(payload: Optional[dict[str, Any]]) -> set[str]:
@@ -6081,6 +5963,13 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         password_artifacts["raw"] = processed.get("raw", [])
         password_artifacts["domains"] = processed.get("domains", {})
         password_artifacts["metrics"] = processed.get("metrics", {})
+        # Rows the duplicates tab could not use, over every domain, for the page to say so.
+        excluded_totals = {reason: 0 for reason in EXCLUSION_REASONS}
+        for domain_payload in (processed.get("domains") or {}).values():
+            for reason, count in ((domain_payload or {}).get("duplicates_excluded") or {}).items():
+                if reason in excluded_totals:
+                    excluded_totals[reason] += int(count or 0)
+        password_artifacts["duplicates_excluded"] = excluded_totals
 
         client_short = ""
         try:
@@ -8287,35 +8176,45 @@ class ProjectPasswordDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             messages.error(request, "No password data file is available for download.")
             return HttpResponseRedirect(self.get_success_url(project))
 
-        workbook_b64 = payload.get("xlsx_base64")
-        if not workbook_b64:
-            messages.error(request, "The password data file is not available for download yet.")
-            return HttpResponseRedirect(self.get_success_url(project))
+        client_short = (project.client.short_name or project.client.name or "Client").strip()
+        fallback_name = re.sub(r"\s+", "_", client_short or "Client") + "_Password_Report.xlsx"
+        filename = payload.get("xlsx_filename") or fallback_name
 
-        try:
-            workbook_bytes = base64.b64decode(workbook_b64)
-        except (ValueError, binascii.Error):  # pragma: no cover - defensive guard
-            logger.exception("Failed to decode password XLSX payload")
-            messages.error(request, "Unable to decode the password data file.")
-            return HttpResponseRedirect(self.get_success_url(project))
-
-        # Built again from the stored rows of the cracking file where they are
-        # kept, so a workbook stored before a change to its tabs (the
-        # ``duplicates`` tab by NTLM hash) is downloaded in the current layout.
+        # Built from the stored rows of the cracking file whenever they are
+        # kept: the workbook stored at upload may be in an older layout, or
+        # hold cells written before every cell was written literally. A
+        # workbook that cannot be built is not replaced by that older one.
         raw_rows = payload.get("raw") if isinstance(payload.get("raw"), list) else []
         domains = payload.get("domains") if isinstance(payload.get("domains"), dict) else {}
         if raw_rows and domains:
-            workbook_bytes = (
-                ProjectWorkbookDataUpdate._render_password_workbook(raw_rows, domains) or workbook_bytes
-            )
+            try:
+                workbook_bytes = ProjectWorkbookDataUpdate._render_password_workbook(raw_rows, domains)
+            except Exception as exc:  # pragma: no cover - defensive guard
+                # The type only: the message could quote a cell of the file.
+                logger.error("Unable to build the password workbook: %s", type(exc).__name__)
+                workbook_bytes = None
+            if not workbook_bytes:
+                messages.error(request, "Unable to build the password data file.")
+                return HttpResponseRedirect(self.get_success_url(project))
+        else:
+            # Only the workbook stored at upload is kept: it is served as that, and named so.
+            workbook_b64 = payload.get("xlsx_base64")
+            if not workbook_b64:
+                messages.error(request, "The password data file is not available for download yet.")
+                return HttpResponseRedirect(self.get_success_url(project))
+            try:
+                workbook_bytes = base64.b64decode(workbook_b64)
+            except (ValueError, binascii.Error):  # pragma: no cover - defensive guard
+                logger.exception("Failed to decode password XLSX payload")
+                messages.error(request, "Unable to decode the password data file.")
+                return HttpResponseRedirect(self.get_success_url(project))
+            stem = filename[:-5] if filename.lower().endswith(".xlsx") else filename
+            filename = f"{stem} (as stored at upload).xlsx"
 
         response = HttpResponse(
             workbook_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        client_short = (project.client.short_name or project.client.name or "Client").strip()
-        fallback_name = re.sub(r"\s+", "_", client_short or "Client") + "_Password_Report.xlsx"
-        filename = payload.get("xlsx_filename") or fallback_name
         add_content_disposition_header(response, filename)
         return response
 

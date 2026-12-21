@@ -26,7 +26,9 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
 )
 from ghostwriter.rolodex.scoring.types import OptionDefinition, OptionScore
 
-VERSION = "code-1"
+# code-2 (2026-12-21): the four deferred AD checks, and tier-0 operator rows
+# scored as any other principal when the group has an enabled member.
+VERSION = "code-2"
 # Where the rebuild leaves the result it has already worked out, so the
 # domains are scored once.
 CONTEXT_RESULT_KEY = "attack_paths_result"
@@ -60,6 +62,10 @@ def _explanations(result: Mapping[str, Any], area: Mapping[str, Any], artifacts:
                     if score is None
                     else f"{name}: {count} found, score {score}"
                 )
+            # How the audit run reported a deferred AD check, when not a plain count (a run-wide value).
+            status = entry.get(f"{metric_key}_run_status")
+            if isinstance(status, str) and status and not status.isdigit():
+                parts[-1] = f"{parts[-1]} (audit run: {status})"
         notes[metric_key] = "; ".join(parts) if parts else "No file was uploaded for any domain."
     return notes
 

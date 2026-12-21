@@ -14,7 +14,8 @@ are used again as soon as the item is back in scope.
 from __future__ import annotations
 
 # Standard Libraries
-from typing import Any, Dict, Mapping, Optional, Tuple
+import re
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 OPTION_ID = "iam.password"
 FLAG = "hashes_cracked"
@@ -239,11 +240,27 @@ def scoped_response(
 # The ``duplicates`` tab of the password workbook, as ``passwordProcessing.ps1``
 # writes it: accounts that share an NTLM hash share a password, cracked or
 # not, so reuse is found by hash over every account of the domain.
+#
+# Two rules are stricter than the script, and agree with it on a normal
+# cracking file (each account once, each with its hash):
+#
+# * Only a 32-character hexadecimal value is a hash. A blank, ``N/A`` or any
+#   other text held by two accounts says nothing about their passwords.
+# * Count is the number of distinct accounts (the username, whatever its
+#   case), the same set Usernames lists. A row repeated for one account is
+#   one account, and an account listed with two different hashes is in no
+#   group: the file does not say which is its password.
 EMPTY_NT_HASH = "31d6cfe0d16ae931b73c59d7e0c089c0"  # the NTLM hash of an empty password
 BLANK_PASSWORD_LABEL = "(blank password)"
 NOT_CRACKED_LABEL = "Not Cracked"
+# The accounts of a group were cracked to more than one password: one hash
+# cannot have two, so the file contradicts itself and neither is reported.
+CONFLICTING_PASSWORD_LABEL = "(conflicting values in the file)"
 DUPLICATES_HEADERS: Tuple[str, ...] = ("NTLM Hash", "NTLM Password", "Count", "Usernames")
 USERNAME_SEPARATOR = "; "
+NTLM_HASH_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+# Why rows of the cracking file were left out of the ``duplicates`` tab. Counts only, never values.
+EXCLUSION_REASONS: Tuple[str, ...] = ("invalid_hash", "no_username", "ambiguous_account")
 
 
 def _csv_value(row: Any, key: str) -> str:
@@ -263,66 +280,119 @@ def password_domain_key(row: Any) -> str:
     return _csv_value(row, "domain").lower() or "nodomain"
 
 
-def build_duplicate_hash_rows(domain_rows: Any) -> list:
-    """Return one row for each NTLM hash that two or more of a domain's accounts hold.
+def rows_by_domain(raw_rows: Any) -> Dict[str, list]:
+    """Split the rows of the cracking file by the key their domain is filed under, once."""
 
-    Every account counts: disabled, machine and uncracked ones too. Each row
-    has the hash, the recovered password (``(blank password)`` for the empty
-    hash, ``Not Cracked`` when no account holding it was cracked), how many
-    accounts hold it, and their usernames. Most shared first.
+    grouped: Dict[str, list] = {}
+    for row in raw_rows or []:
+        if isinstance(row, Mapping):
+            grouped.setdefault(password_domain_key(row), []).append(row)
+    return grouped
+
+
+def group_duplicate_hashes(domain_rows: Any) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Return the hashes two or more of a domain's accounts hold, and the rows that could not be used.
+
+    Each group is ``{"hash", "password", "accounts"}``, ``accounts`` being
+    the usernames (first spelling seen) sorted without regard to case. Most
+    shared first, then by hash. The second value counts, per reason in
+    ``EXCLUSION_REASONS``, the rows left out: no valid hash, no username, or
+    an account listed with more than one hash. Disabled, machine and
+    uncracked accounts are grouped like any other.
     """
 
-    groups: Dict[str, list] = {}
+    excluded = {reason: 0 for reason in EXCLUSION_REASONS}
+    accounts: Dict[str, Dict[str, Any]] = {}
     for row in domain_rows or []:
+        if not isinstance(row, Mapping):
+            continue
         ntlm_hash = _csv_value(row, "ntlm hash").lower()
-        if ntlm_hash:
-            groups.setdefault(ntlm_hash, []).append(row)
+        if not NTLM_HASH_PATTERN.match(ntlm_hash):
+            excluded["invalid_hash"] += 1
+            continue
+        username = _csv_value(row, "username")
+        if not username:
+            excluded["no_username"] += 1
+            continue
+        account = accounts.setdefault(username.lower(), {"name": username, "hashes": set(), "rows": []})
+        account["hashes"].add(ntlm_hash)
+        account["rows"].append(row)
 
-    duplicates = []
-    for ntlm_hash, members in groups.items():
+    holders: Dict[str, list] = {}
+    for key in sorted(accounts):
+        account = accounts[key]
+        if len(account["hashes"]) > 1:
+            excluded["ambiguous_account"] += len(account["rows"])
+            continue
+        holders.setdefault(next(iter(account["hashes"])), []).append(account)
+
+    groups: List[Dict[str, Any]] = []
+    for ntlm_hash, members in holders.items():
         if len(members) < 2:
             continue
         if ntlm_hash == EMPTY_NT_HASH:
             password = BLANK_PASSWORD_LABEL
         else:
-            password = next(
-                (
-                    _csv_value(member, "ntlm password")
-                    for member in members
-                    if _csv_value(member, "ntlm state").lower() != "not cracked"
-                    and _csv_value(member, "ntlm password")
-                ),
-                NOT_CRACKED_LABEL,
-            )
-        usernames: Dict[str, str] = {}
-        for member in members:
-            username = _csv_value(member, "username")
-            usernames.setdefault(username.lower(), username)
-        duplicates.append(
-            {
-                "NTLM Hash": ntlm_hash,
-                "NTLM Password": password,
-                "Count": len(members),
-                "Usernames": USERNAME_SEPARATOR.join(usernames[key] for key in sorted(usernames)),
+            cracked = {
+                _csv_value(row, "ntlm password")
+                for member in members
+                for row in member["rows"]
+                if _csv_value(row, "ntlm state").lower() != "not cracked" and _csv_value(row, "ntlm password")
             }
-        )
-    duplicates.sort(key=lambda entry: (-entry["Count"], entry["NTLM Hash"]))
-    return duplicates
+            if len(cracked) == 1:
+                password = next(iter(cracked))
+            elif cracked:
+                password = CONFLICTING_PASSWORD_LABEL
+            else:
+                password = NOT_CRACKED_LABEL
+        groups.append({"hash": ntlm_hash, "password": password, "accounts": [member["name"] for member in members]})
+    groups.sort(key=lambda group: (-len(group["accounts"]), group["hash"]))
+    return groups, excluded
 
 
-def duplicates_table_rows(domain_key: Any, domain_payload: Any, raw_rows: Any) -> list:
-    """Return the cells of a domain's ``duplicates`` tab, in ``DUPLICATES_HEADERS`` order.
+def duplicate_entry(group: Mapping[str, Any]) -> Dict[str, Any]:
+    """One row of the ``duplicates`` tab, keyed by ``DUPLICATES_HEADERS``, from a group."""
 
-    Artifacts stored before the tab was grouped by hash hold a count for each
-    cracked password instead. Those are worked out again from the stored rows
-    of the cracking file, so the tab has one layout whenever it was uploaded.
+    accounts = list(group.get("accounts") or [])
+    return {
+        "NTLM Hash": group.get("hash", ""),
+        "NTLM Password": group.get("password", ""),
+        "Count": len(accounts),
+        "Usernames": USERNAME_SEPARATOR.join(accounts),
+    }
+
+
+def build_duplicate_hash_rows(domain_rows: Any) -> list:
+    """Return one row for each NTLM hash that two or more of a domain's accounts hold.
+
+    Each row has the hash, the recovered password (``(blank password)`` for
+    the empty hash, ``Not Cracked`` when no account holding it was cracked),
+    how many accounts hold it, and their usernames. Most shared first. The
+    rules are those of :func:`group_duplicate_hashes`.
+    """
+
+    return [duplicate_entry(group) for group in group_duplicate_hashes(domain_rows)[0]]
+
+
+def stored_duplicate_groups(domain_payload: Any) -> List[Dict[str, Any]]:
+    """The groups a domain's stored ``duplicates`` list holds, for a domain whose rows are not kept.
+
+    Only entries in the current layout are read. An older entry (a count per
+    cracked password) is not a group by hash, and an older empty list does
+    not say no hash was shared: neither is turned into a group.
     """
 
     stored = domain_payload.get("duplicates") if isinstance(domain_payload, Mapping) else None
-    entries = [entry for entry in stored if isinstance(entry, Mapping)] if isinstance(stored, list) else []
-    if not isinstance(stored, list) or any("NTLM Hash" not in entry for entry in entries):
-        key = str(domain_key or "").strip().lower() or "nodomain"
-        entries = build_duplicate_hash_rows(
-            [row for row in raw_rows or [] if password_domain_key(row) == key]
+    groups: List[Dict[str, Any]] = []
+    for entry in stored if isinstance(stored, list) else []:
+        if not isinstance(entry, Mapping) or "NTLM Hash" not in entry:
+            continue
+        usernames = str(entry.get("Usernames") or "")
+        groups.append(
+            {
+                "hash": str(entry.get("NTLM Hash") or ""),
+                "password": str(entry.get("NTLM Password") or ""),
+                "accounts": [name for name in usernames.split(USERNAME_SEPARATOR) if name],
+            }
         )
-    return [[entry.get(header, "") for header in DUPLICATES_HEADERS] for entry in entries]
+    return groups

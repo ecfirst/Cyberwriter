@@ -116,6 +116,10 @@ ATTACK_PATHS_DOMAIN_COUNT_FIELDS = {
     "entra_connect_footprint",
     "esx_admins_group",
     "backup_account_risks",
+    "pre_win2000_access",
+    "ds_heuristics",
+    "operator_group_members",
+    "orphaned_admin_count",
 }
 
 AD_OLD_PASSWORD_COUNT_FIELDS = {

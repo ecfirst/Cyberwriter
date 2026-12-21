@@ -376,7 +376,7 @@ class AttackPathsRegistryTests(ModeViewBase):
         definition = registry.get_definition("iam", "ad_attack_paths")
         self.assertIsNotNone(definition)
         self.assertEqual((definition.default_mode, definition.version, definition.risk_words),
-                         ("prefill", "code-1", False))
+                         ("prefill", "code-2", False))
         self.assertTrue(self.project.scoping["iam"]["ad_attack_paths"])
         self.assertEqual(build_option_scoring(self.project)["iam.ad_attack_paths"]["mode"], "prefill")
         self.assertNotIn("iam.ad_attack_paths", build_option_cards(self.project))
@@ -389,10 +389,10 @@ class AttackPathsRegistryTests(ModeViewBase):
         self.assertIsNone(grade["score"])
         self.assertIsNone(grade["risk"])
         self.assertIsNone(grade["computed_score"])
-        self.assertEqual(len(grade["not_assessed"]), 20)
+        self.assertEqual(len(grade["not_assessed"]), 24)
         self.assertEqual(set(grade["metric_scores"].values()), {None})
         self.assertEqual((grade["score_source"], grade["score_mode"], grade["rule_version"]),
-                         ("computed", "prefill", "code-1"))
+                         ("computed", "prefill", "code-2"))
         # Never a 1: the area's total is what the two typed scores give.
         self.assertEqual(iam["total"], 2.0)
 
@@ -403,7 +403,7 @@ class AttackPathsRegistryTests(ModeViewBase):
         self.assertEqual(grade["metric_scores"]["kerberoastable"], 3)
         self.assertEqual((grade["score"], grade["computed_score"], grade["score_source"]), (3.0, 3.0, "computed"))
         self.assertNotIn("kerberoastable", grade["not_assessed"])
-        self.assertEqual(len(grade["not_assessed"]), 19)
+        self.assertEqual(len(grade["not_assessed"]), 23)
         self.assertIn("4 found, score 3", grade["explanations"]["kerberoastable"])
         self.assertIn(self.DOMAIN, grade["explanations"]["kerberoastable"])
         self.assertIn("no file", grade["explanations"]["asrep_roastable"])
@@ -417,7 +417,7 @@ class AttackPathsRegistryTests(ModeViewBase):
         grade = self.grade("iam", "ad_attack_paths")
         self.assertEqual(grade["metric_scores"]["kerberoastable"], 1)
         self.assertEqual(grade["score"], 1.0)
-        self.assertEqual(len(grade["not_assessed"]), 19)
+        self.assertEqual(len(grade["not_assessed"]), 23)
 
     def test_the_total_can_be_overridden_with_a_reason_and_handed_back(self):
         self.attack_upload(self.rows(4))

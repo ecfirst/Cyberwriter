@@ -2176,9 +2176,33 @@
         (attackPathsExtra.metrics || []).forEach(function(metric) {
           ATTACK_PATHS_METRICS.push({
             key: metric.key, label: metric.label, hint: metric.hint, unknown: !!metric.unknown,
+            runStatus: !!metric.run_status,
           });
         });
         const ATTACK_PATHS_CONTEXT_FILES = attackPathsExtra.context || [];
+
+        // How the audit run reported a deferred AD check, from the domain's
+        // _AD.log, when it is not a plain count. The value is the run's, not
+        // the domain's, so it is shown as a note and never as the count.
+        function attackPathsRunStatusLine(domain, key) {
+          const status = domain ? domain[key + '_run_status'] : null;
+          if (typeof status !== 'string' || !status || /^\d+$/.test(status)) {
+            return null;
+          }
+          const line = document.createElement('div');
+          line.className = 'small text-warning';
+          let text = 'Audit run: ' + status + '.';
+          if (/incomplete/i.test(status)) {
+            text += ' Part of the check could not be read; the file may not list everything.';
+            if (key === 'orphaned_admin_count') {
+              text += ' Some accounts listed may still be protected.';
+            }
+          } else if (/^not run/i.test(status)) {
+            text += ' The log is from a run without this check.';
+          }
+          line.textContent = text;
+          return line;
+        }
 
         function ensureAttackPathsState() {
           const attackPathsState = (workbookState && typeof workbookState.ad_attack_paths === 'object')
@@ -6219,7 +6243,21 @@
             const name = (passwordArtifacts && typeof passwordArtifacts === 'object')
               ? (passwordArtifacts.file_name || '').toString().trim()
               : '';
-            passwordFileInfo.textContent = name ? 'Last uploaded: ' + name : '';
+            let text = name ? 'Last uploaded: ' + name : '';
+            // Rows the duplicates tab could not group, and why (counts only).
+            const excluded = (passwordArtifacts && typeof passwordArtifacts === 'object')
+              ? (passwordArtifacts.duplicates_excluded || {})
+              : {};
+            const reasons = [
+              ['invalid_hash', 'no valid NTLM hash'],
+              ['no_username', 'no username'],
+              ['ambiguous_account', 'an account listed with more than one hash'],
+            ].filter(function(pair) { return Number(excluded[pair[0]]) > 0; })
+              .map(function(pair) { return Number(excluded[pair[0]]) + ' with ' + pair[1]; });
+            if (name && reasons.length) {
+              text += '. Left out of the duplicates tab: ' + reasons.join(', ') + '.';
+            }
+            passwordFileInfo.textContent = text;
           };
           updatePasswordFileInfo();
           target.appendChild(passwordFileInfo);
@@ -7854,6 +7892,10 @@
                     + ' not read as clean: check the file before relying on this score.';
                   group.appendChild(unknown);
                 }
+                const runStatusLine = metric.runStatus ? attackPathsRunStatusLine(domain, metric.key) : null;
+                if (runStatusLine) {
+                  group.appendChild(runStatusLine);
+                }
                 metricsRow.appendChild(group);
               });
               wrapper.appendChild(metricsRow);
@@ -7903,13 +7945,29 @@
                 info.className = 'small text-muted mt-1';
                 if (fileName) {
                   const parts = ['Uploaded: ' + fileName];
-                  if (typeof domain.virt_backup_computers === 'number') {
+                  if (contextFile.key === 'acl_principal_members'
+                      && typeof domain.acl_principal_members === 'number') {
+                    // Who the DCSync and tier-0 principals stand for (D-5).
+                    parts.push(domain.acl_principal_members + ' enabled accounts that are not administrators hold '
+                      + 'these rights (DCSync ' + (domain.acl_principal_members_dcsync || 0) + ', tier-0 '
+                      + (domain.acl_principal_members_tier0 || 0) + ')');
+                    if (domain.acl_principal_members_truncated) {
+                      parts.push('a group has more than 500 members, so not all are listed');
+                    }
+                    if (typeof domain.acl_principal_members_unknown === 'number'
+                        && domain.acl_principal_members_unknown > 0) {
+                      parts.push(domain.acl_principal_members_unknown + ' principals or members could not be read');
+                    }
+                  }
+                  if (contextFile.key === 'virt_backup_inventory'
+                      && typeof domain.virt_backup_computers === 'number') {
                     parts.push(domain.virt_backup_computers + ' virtualization or backup systems');
                     parts.push((domain.virt_backup_hypervisors || 0) + ' hypervisors');
                     parts.push((domain.virt_backup_low_confidence || 0) + ' low-confidence matches to review before use');
                     parts.push('ESXi hosts joined to the domain: ' + (domain.virt_backup_esxi_joined || 'No'));
                   }
-                  if (typeof domain.virt_backup_unknown === 'number' && domain.virt_backup_unknown > 0) {
+                  if (contextFile.key === 'virt_backup_inventory'
+                      && typeof domain.virt_backup_unknown === 'number' && domain.virt_backup_unknown > 0) {
                     parts.push(domain.virt_backup_unknown + ' rows that could not be read and are left out of these counts');
                   }
                   info.textContent = parts.join('; ');
@@ -7917,6 +7975,12 @@
                   info.textContent = contextFile.hint;
                 }
                 block.appendChild(info);
+                const contextRunStatus = contextFile.run_status
+                  ? attackPathsRunStatusLine(domain, contextFile.key)
+                  : null;
+                if (contextRunStatus) {
+                  block.appendChild(contextRunStatus);
+                }
                 wrapper.appendChild(block);
               });
 

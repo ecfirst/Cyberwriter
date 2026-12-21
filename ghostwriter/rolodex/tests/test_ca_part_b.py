@@ -185,9 +185,11 @@ class AttackPathsNewMetricUploadTests(TestCase):
         self.assertEqual(response.status_code, 200)
         extra = response.context["attack_paths_extra_json"]
         self.assertEqual([metric["key"] for metric in extra["metrics"]], list(ATTACK_PATHS_NEW_METRIC_LABELS))
-        self.assertEqual([entry["key"] for entry in extra["context"]], ["virt_backup_inventory"])
+        self.assertEqual(
+            [entry["key"] for entry in extra["context"]], ["virt_backup_inventory", "acl_principal_members"]
+        )
         self.assertContains(response, "DCSync Rights")
-        self.assertEqual(len(response.context["attack_paths_new_rubric"]), 8)
+        self.assertEqual(len(response.context["attack_paths_new_rubric"]), 12)
         for row in response.context["attack_paths_new_rubric"]:
             self.assertEqual(len(row["cells"]), 6)
 
@@ -496,8 +498,12 @@ class ReportContextTests(TestCase):
                 row = next(row for row in seed.ROWS if row["issue_text"] == issue)
                 self.assertEqual(row["recommendation_text"], entry["recommendation"])
                 self.assertEqual(row["score"], entry["score"])
+        # The deferred AD checks seed theirs in a later migration (0119).
+        from ghostwriter.rolodex.migrations import _ad_deferred_cap_rows as deferred_seed
+
+        seeded = issues | {row["issue_text"] for row in deferred_seed.ROWS}
         for entry in ATTACK_PATHS_NEW_CAP_ENTRIES.values():
-            self.assertIn(entry["issue"], issues)
+            self.assertIn(entry["issue"], seeded)
         for row in seed.ROWS:
             self.assertTrue(row["short_action"])
             self.assertLessEqual(len(row["short_action"]), 140, row["issue_text"])

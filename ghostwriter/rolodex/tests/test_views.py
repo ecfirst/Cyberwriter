@@ -1747,7 +1747,8 @@ class ProjectPasswordDataDownloadTests(TestCase):
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
         self.assertTrue(response.content.startswith(b"PK"))
-        self.assertIn("client_Password_Report.xlsx", response["Content-Disposition"])
+        # Only the workbook stored at upload is kept (no rows to build it from): served as that, and named so.
+        self.assertIn("client_Password_Report (as stored at upload).xlsx", response["Content-Disposition"])
 
     def test_download_redirects_when_missing(self):
         self.project.data_artifacts = {}

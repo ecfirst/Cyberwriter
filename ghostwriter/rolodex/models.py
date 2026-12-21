@@ -2029,6 +2029,7 @@ class Project(models.Model):
         )
         from ghostwriter.rolodex.ad_attack_paths_scoring import (
             ATTACK_PATHS_METRIC_KEYS,
+            deferred_check_run_statuses,
             derived_domain_values,
             score_attack_paths,
         )
@@ -2155,9 +2156,12 @@ class Project(models.Model):
         # What a domain's attack-path files add to its entry beyond the
         # counts the page posts (rows a file could not read, the
         # virtualization and backup inventory, whether the domain is synced
-        # to Entra ID) is worked out again here from the stored rows.
+        # to Entra ID) is worked out again here from the stored rows. So is
+        # how the audit run reported each deferred AD check, from the
+        # domain's stored ``_AD.log``.
         attack_paths_area = workbook_payload.get("ad_attack_paths")
         attack_paths_rows = artifacts.get("ad_attack_paths")
+        ad_log_artifacts = artifacts.get("ad") if isinstance(artifacts.get("ad"), dict) else {}
         if isinstance(attack_paths_area, dict) and isinstance(attack_paths_area.get("domains"), list):
             for domain_entry in attack_paths_area["domains"]:
                 if not isinstance(domain_entry, dict):
@@ -2165,6 +2169,10 @@ class Project(models.Model):
                 domain_name = str(domain_entry.get("domain") or domain_entry.get("name") or "").strip().lower()
                 domain_rows = attack_paths_rows.get(domain_name) if isinstance(attack_paths_rows, dict) else None
                 domain_entry.update(derived_domain_values(domain_rows))
+                ad_log_entry = ad_log_artifacts.get(domain_name) if isinstance(ad_log_artifacts, dict) else None
+                domain_entry.update(
+                    deferred_check_run_statuses(ad_log_entry.get("ad_log") if isinstance(ad_log_entry, dict) else None)
+                )
 
         # Work the rows uploaded through the option cards into workbook values
         # before anything below reads them.

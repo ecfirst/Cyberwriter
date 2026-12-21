@@ -1,13 +1,19 @@
-"""The ``duplicates`` tab of the password workbook, grouped by NTLM hash.
+"""The ``duplicates`` tab of the password workbook, grouped by NTLM hash, and the workbook around it.
 
-It has to match what ``passwordProcessing.ps1`` writes for the same file: one
-row for each hash that two or more accounts of a domain hold, cracked or not.
-Every hash and password here is made up.
+It has to match what ``passwordProcessing.ps1`` writes for a normal cracking
+file: one row for each hash that two or more accounts of a domain hold,
+cracked or not. Two rules are stricter than the script (review CW-PW-03):
+only a 32-character hex value is a hash, and Count is distinct accounts.
+The workbook writes every cell literally (CW-PW-01), regroups older stored
+lists from the rows (CW-PW-02) and never cuts a username list silently
+(CW-PW-04). Every hash, account and password here is made up.
 """
 
 # Standard Libraries
 import base64
 import io
+import zipfile
+from unittest import mock
 
 # Django Imports
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -21,7 +27,7 @@ from openpyxl import load_workbook
 from ghostwriter.factories import ProjectFactory, UserFactory
 from ghostwriter.modules.linting_utils import LINTER_CONTEXT
 from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
-from ghostwriter.rolodex import password_scope
+from ghostwriter.rolodex import password_scope, password_workbook
 from ghostwriter.rolodex import views as rolodex_views
 
 HEADERS = ["NTLM Hash", "NTLM Password", "Count", "Usernames"]
@@ -38,9 +44,7 @@ CSV_HEADER = (
 )
 
 
-def csv_row(
-    domain, username, ntlm_hash, password="", state="Not Cracked", disabled="N"
-):
+def csv_row(domain, username, ntlm_hash, password="", state="Not Cracked", disabled="N"):
     return f"{domain},{username},,{ntlm_hash},{password},{state},,2026-01-01,N,{disabled},N,N\n"
 
 
@@ -79,9 +83,7 @@ EXPECTED_LAB = [[HASH_LAB, "Synthetic-Pass-4", 2, "xia; yan"]]
 
 def processed():
     view = rolodex_views.ProjectWorkbookDataUpdate
-    rows, error = view._parse_password_csv(
-        SimpleUploadedFile("hashes.csv", PASSWORD_CSV.encode("utf-8"))
-    )
+    rows, error = view._parse_password_csv(SimpleUploadedFile("hashes.csv", PASSWORD_CSV.encode("utf-8")))
     assert error is None, error
     return view._process_password_csv(rows, {})
 
@@ -100,9 +102,7 @@ def sheet_names(workbook_bytes):
 
 
 def analyst_workbook(payload):
-    return rolodex_views.ProjectWorkbookDataUpdate._render_password_workbook(
-        payload["raw"], payload["domains"]
-    )
+    return rolodex_views.ProjectWorkbookDataUpdate._render_password_workbook(payload["raw"], payload["domains"])
 
 
 def client_workbook(payload):
@@ -136,9 +136,7 @@ class DuplicateHashRowsTests(SimpleTestCase):
             ("a", HASH_LAB, "Synthetic-Pass-4", "Cracked"),
             ("b", HASH_LAB, "Synthetic-Pass-4", "Cracked"),
         )
-        self.assertEqual(
-            list(password_scope.build_duplicate_hash_rows(rows)[0]), HEADERS
-        )
+        self.assertEqual(list(password_scope.build_duplicate_hash_rows(rows)[0]), HEADERS)
 
     def test_a_hash_held_once_is_not_listed(self):
         rows = self.rows(
@@ -152,9 +150,7 @@ class DuplicateHashRowsTests(SimpleTestCase):
         self.assertEqual(password_scope.build_duplicate_hash_rows(None), [])
 
     def test_uncracked_accounts_are_grouped(self):
-        rows = self.rows(
-            (name, HASH_UNCRACKED, "", "Not Cracked") for name in ("a", "b")
-        )
+        rows = self.rows((name, HASH_UNCRACKED, "", "Not Cracked") for name in ("a", "b"))
         self.assertEqual(
             as_cells(password_scope.build_duplicate_hash_rows(rows)),
             [[HASH_UNCRACKED, "Not Cracked", 2, "a; b"]],
@@ -197,7 +193,7 @@ class DuplicateHashRowsTests(SimpleTestCase):
                     [[HASH_BLANK, "(blank password)", 2, "a; b"]],
                 )
 
-    def test_count_is_accounts_and_usernames_are_sorted_and_unique(self):
+    def test_count_is_distinct_accounts_the_same_set_the_usernames_list(self):
         rows = self.rows(
             ("zoe", HASH_LAB, "", "Not Cracked"),
             ("Adam", HASH_LAB, "", "Not Cracked"),
@@ -205,7 +201,7 @@ class DuplicateHashRowsTests(SimpleTestCase):
             ("ZOE", HASH_LAB, "", "Not Cracked"),
         )
         entry = password_scope.build_duplicate_hash_rows(rows)[0]
-        self.assertEqual(entry["Count"], 4)
+        self.assertEqual(entry["Count"], 3)
         self.assertEqual(entry["Usernames"], "Adam; bea; zoe")
 
     def test_most_shared_first(self):
@@ -217,10 +213,7 @@ class DuplicateHashRowsTests(SimpleTestCase):
                 ("d", HASH_MIXED, "", "Not Cracked"),
             ]
         )
-        listed = [
-            (entry["NTLM Hash"], entry["Count"])
-            for entry in password_scope.build_duplicate_hash_rows(rows)
-        ]
+        listed = [(entry["NTLM Hash"], entry["Count"]) for entry in password_scope.build_duplicate_hash_rows(rows)]
         self.assertEqual(listed, [(HASH_UNCRACKED, 3), (HASH_MIXED, 2), (HASH_LAB, 2)])
 
     def test_header_case_and_spacing_do_not_matter(self):
@@ -269,9 +262,7 @@ class ProcessedPasswordCsvTests(SimpleTestCase):
                     sheet_rows(content, "duplicates-corp.test"),
                     [HEADERS] + EXPECTED_CORP,
                 )
-                self.assertEqual(
-                    sheet_rows(content, "duplicates-lab.test"), [HEADERS] + EXPECTED_LAB
-                )
+                self.assertEqual(sheet_rows(content, "duplicates-lab.test"), [HEADERS] + EXPECTED_LAB)
 
     def test_no_tab_for_a_domain_where_no_hash_is_shared(self):
         for label, render in RENDERERS:
@@ -294,9 +285,7 @@ class ProcessedPasswordCsvTests(SimpleTestCase):
                     sheet_rows(content, "duplicates-corp.test"),
                     [HEADERS] + EXPECTED_CORP,
                 )
-                self.assertEqual(
-                    sheet_rows(content, "duplicates-lab.test"), [HEADERS] + EXPECTED_LAB
-                )
+                self.assertEqual(sheet_rows(content, "duplicates-lab.test"), [HEADERS] + EXPECTED_LAB)
 
     def test_rows_without_a_domain_are_regrouped_under_nodomain(self):
         rows = [
@@ -309,22 +298,49 @@ class ProcessedPasswordCsvTests(SimpleTestCase):
             }
             for name in ("a", "b")
         ]
-        legacy = {
-            "domain": "NoDomain",
-            "duplicates": [{"NTLM Password": "Synthetic-Pass-4", "Count": 2}],
+        domains = {
+            "nodomain": {"domain": "NoDomain", "duplicates": [{"NTLM Password": "Synthetic-Pass-4", "Count": 2}]}
         }
-        self.assertEqual(
-            password_scope.duplicates_table_rows("nodomain", legacy, rows),
-            [[HASH_LAB, "Not Cracked", 2, "a; b"]],
-        )
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                content = render({"raw": rows, "domains": domains})
+                self.assertEqual(
+                    sheet_rows(content, "duplicates-NoDomain"), [HEADERS, [HASH_LAB, "Not Cracked", 2, "a; b"]]
+                )
+
+    def test_an_older_empty_list_is_not_read_as_no_shared_hash(self):
+        # The older tab counted cracked passwords: with none cracked it stored an empty list.
+        legacy = processed()
+        legacy["domains"]["corp.test"]["duplicates"] = []
+        legacy["domains"]["lab.test"]["duplicates"] = []
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                content = render(legacy)
+                self.assertEqual(sheet_rows(content, "duplicates-corp.test"), [HEADERS] + EXPECTED_CORP)
+                self.assertEqual(sheet_rows(content, "duplicates-lab.test"), [HEADERS] + EXPECTED_LAB)
+                self.assertNotIn("duplicates-single.test", sheet_names(content))
+
+    def test_a_stored_list_is_read_only_for_a_domain_whose_rows_are_not_kept(self):
+        domains = {
+            "kept.test": {
+                "domain": "kept.test",
+                "duplicates": [
+                    {"NTLM Hash": HASH_LAB, "NTLM Password": "Not Cracked", "Count": 2, "Usernames": "a; b"}
+                ],
+            },
+            "old.test": {"domain": "old.test", "duplicates": [{"NTLM Password": "Synthetic-Pass-1", "Count": 3}]},
+        }
+        rows = [{"Domain": "other.test", "Username": "x", "NTLM Hash": HASH_ONCE}]
+        content = password_workbook.render_password_workbook(rows, domains, include_ntlm_state=True)
+        self.assertEqual(sheet_rows(content, "duplicates-kept.test"), [HEADERS, [HASH_LAB, "Not Cracked", 2, "a; b"]])
+        # An older entry is no group by hash, and nothing is made up from it.
+        self.assertNotIn("duplicates-old.test", sheet_names(content))
 
 
 class LintSampleTests(SimpleTestCase):
     def test_the_sample_duplicates_have_the_tab_columns(self):
         domains = LINTER_CONTEXT["project"]["data_artifacts"]["password"]["domains"]
-        entries = [
-            entry for domain in domains.values() for entry in domain["duplicates"]
-        ]
+        entries = [entry for domain in domains.values() for entry in domain["duplicates"]]
         self.assertTrue(entries)
         for entry in entries:
             self.assertEqual(list(entry), HEADERS)
@@ -335,13 +351,58 @@ class StoredWorkbookDownloadTests(TestCase):
 
     LOGIN = "Synthetic-Test-Login-1"
 
+    def download(self, payload):
+        manager = UserFactory(password=self.LOGIN, role="manager")
+        project = ProjectFactory()
+        project.data_artifacts = {"password": payload}
+        project.save(update_fields=["data_artifacts"])
+        client = Client()
+        self.assertTrue(client.login(username=manager.username, password=self.LOGIN))
+        url = reverse("rolodex:project_password_data_download", kwargs={"pk": project.pk})
+        return project, client.get(url)
+
+    def test_an_older_empty_list_downloads_regrouped_and_nothing_stored_changes(self):
+        legacy = processed()
+        legacy["domains"]["corp.test"]["duplicates"] = []
+        legacy["xlsx_base64"] = base64.b64encode(b"PK\x03\x04stale").decode("ascii")
+        legacy["xlsx_filename"] = "client_Password_Report.xlsx"
+        project, response = self.download(legacy)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(sheet_rows(response.content, "duplicates-corp.test"), [HEADERS] + EXPECTED_CORP)
+        project.refresh_from_db()
+        self.assertEqual(project.data_artifacts["password"]["domains"]["corp.test"]["duplicates"], [])
+
+    def test_rows_kept_without_a_stored_workbook_still_download(self):
+        payload = processed()
+        project, response = self.download(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("duplicates-corp.test", sheet_names(response.content))
+
+    def test_only_a_stored_workbook_is_served_as_that_and_named_so(self):
+        stored = analyst_workbook(processed())
+        payload = {
+            "xlsx_base64": base64.b64encode(stored).decode("ascii"),
+            "xlsx_filename": "client_Password_Report.xlsx",
+        }
+        project, response = self.download(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, stored)
+        self.assertIn("client_Password_Report (as stored at upload).xlsx", response["Content-Disposition"])
+
+    def test_a_workbook_that_cannot_be_built_is_not_replaced_by_the_stored_one(self):
+        payload = processed()
+        payload["xlsx_base64"] = base64.b64encode(b"PK\x03\x04stale").decode("ascii")
+        with mock.patch.object(rolodex_views, "render_password_workbook", side_effect=ValueError("cell text")):
+            with mock.patch.object(rolodex_views, "logger") as log:
+                project, response = self.download(payload)
+        self.assertEqual(response.status_code, 302)
+        self.assertNotIn("cell text", str(log.error.call_args))
+
     def test_a_workbook_stored_before_the_change_downloads_grouped_by_hash(self):
         manager = UserFactory(password=self.LOGIN, role="manager")
         project = ProjectFactory()
         legacy = processed()
-        legacy["domains"]["corp.test"]["duplicates"] = [
-            {"NTLM Password": "Synthetic-Pass-1", "Count": 1}
-        ]
+        legacy["domains"]["corp.test"]["duplicates"] = [{"NTLM Password": "Synthetic-Pass-1", "Count": 1}]
         legacy["xlsx_base64"] = base64.b64encode(b"PK\x03\x04stale").decode("ascii")
         legacy["xlsx_filename"] = "client_Password_Report.xlsx"
         project.data_artifacts = {"password": legacy}
@@ -349,9 +410,7 @@ class StoredWorkbookDownloadTests(TestCase):
         client = Client()
         self.assertTrue(client.login(username=manager.username, password=self.LOGIN))
 
-        response = client.get(
-            reverse("rolodex:project_password_data_download", kwargs={"pk": project.pk})
-        )
+        response = client.get(reverse("rolodex:project_password_data_download", kwargs={"pk": project.pk}))
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("client_Password_Report.xlsx", response["Content-Disposition"])
@@ -359,3 +418,270 @@ class StoredWorkbookDownloadTests(TestCase):
             sheet_rows(response.content, "duplicates-corp.test"),
             [HEADERS] + EXPECTED_CORP,
         )
+
+
+class HashValidityAndAccountTests(SimpleTestCase):
+    """Only real hashes and distinct accounts make a reuse finding (CW-PW-03)."""
+
+    def rows(self, *accounts):
+        return [
+            {"Username": username, "NTLM Hash": ntlm_hash, "NTLM Password": password, "NTLM State": state}
+            for username, ntlm_hash, password, state in accounts
+        ]
+
+    def test_one_account_written_twice_is_not_reuse(self):
+        rows = self.rows(("same-user", HASH_LAB, "", "Not Cracked"), ("SAME-USER", HASH_LAB, "", "Not Cracked"))
+        self.assertEqual(password_scope.build_duplicate_hash_rows(rows), [])
+        # Two accounts and repeated copies of them: two accounts.
+        rows += self.rows(("other", HASH_LAB, "", "Not Cracked"), ("Other", HASH_LAB.upper(), "", "Not Cracked"))
+        self.assertEqual(
+            as_cells(password_scope.build_duplicate_hash_rows(rows)),
+            [[HASH_LAB, "Not Cracked", 2, "other; same-user"]],
+        )
+
+    def test_text_that_is_not_a_hash_groups_nothing(self):
+        for value in ("N/A", "n/a", "-", "Not available", "abc123", HASH_LAB[:31], HASH_LAB + "0", "g" * 32):
+            with self.subTest(value=value):
+                rows = self.rows(("alpha", value, "", "Not Cracked"), ("beta", value, "", "Not Cracked"))
+                groups, excluded = password_scope.group_duplicate_hashes(rows)
+                self.assertEqual(groups, [])
+                self.assertEqual(excluded["invalid_hash"], 2)
+
+    def test_rows_with_no_username_are_not_accounts(self):
+        rows = self.rows(("", HASH_LAB, "", "Not Cracked"), ("", HASH_LAB, "", "Not Cracked"))
+        groups, excluded = password_scope.group_duplicate_hashes(rows)
+        self.assertEqual((groups, excluded["no_username"]), ([], 2))
+        rows += self.rows(("a", HASH_LAB, "", "Not Cracked"), ("b", HASH_LAB, "", "Not Cracked"))
+        self.assertEqual(
+            as_cells(password_scope.build_duplicate_hash_rows(rows)), [[HASH_LAB, "Not Cracked", 2, "a; b"]]
+        )
+
+    def test_an_account_listed_with_two_hashes_is_in_no_group(self):
+        rows = self.rows(
+            ("torn", HASH_LAB, "", "Not Cracked"),
+            ("torn", HASH_MIXED, "", "Not Cracked"),
+            ("a", HASH_LAB, "", "Not Cracked"),
+            ("b", HASH_MIXED, "", "Not Cracked"),
+            ("c", HASH_MIXED, "", "Not Cracked"),
+        )
+        groups, excluded = password_scope.group_duplicate_hashes(rows)
+        self.assertEqual([(group["hash"], group["accounts"]) for group in groups], [(HASH_MIXED, ["b", "c"])])
+        self.assertEqual(excluded, {"invalid_hash": 0, "no_username": 0, "ambiguous_account": 2})
+
+    def test_cracked_rows_that_disagree_are_not_reported_as_the_password(self):
+        rows = self.rows(
+            ("a", HASH_MIXED, "Synthetic-Pass-1", "Cracked"),
+            ("b", HASH_MIXED, "Synthetic-Pass-9", "Cracked"),
+            ("c", HASH_MIXED, "", "Not Cracked"),
+        )
+        entry = password_scope.build_duplicate_hash_rows(rows)[0]
+        self.assertEqual(entry["NTLM Password"], password_scope.CONFLICTING_PASSWORD_LABEL)
+        # Agreeing rows give the password, whichever account they are on.
+        rows[1]["NTLM Password"] = "Synthetic-Pass-1"
+        self.assertEqual(password_scope.build_duplicate_hash_rows(rows)[0]["NTLM Password"], "Synthetic-Pass-1")
+
+    def test_disabled_machine_and_uncracked_accounts_still_count(self):
+        groups, _excluded = password_scope.group_duplicate_hashes(processed()["raw"])
+        listed = {group["hash"]: group["accounts"] for group in groups}
+        self.assertIn(["dave", "erin", "WKSTN01$"], listed.values())
+
+    def test_the_upload_keeps_how_many_rows_were_left_out(self):
+        payload = processed()
+        self.assertEqual(
+            payload["domains"]["corp.test"]["duplicates_excluded"],
+            {"invalid_hash": 1, "no_username": 0, "ambiguous_account": 0},
+        )
+        self.assertEqual(
+            payload["domains"]["lab.test"]["duplicates_excluded"],
+            {"invalid_hash": 0, "no_username": 0, "ambiguous_account": 0},
+        )
+
+
+def cells_of(workbook_bytes, name):
+    """The cells of a sheet as stored: openpyxl with formulas kept as formulas."""
+
+    return load_workbook(io.BytesIO(workbook_bytes), data_only=False)[name]
+
+
+def sheet_xml(workbook_bytes):
+    archive = zipfile.ZipFile(io.BytesIO(workbook_bytes))
+    return {name: archive.read(name).decode("utf-8") for name in archive.namelist() if name.startswith("xl/")}
+
+
+TRICKY = ("=1+1", "{=1+1}", "https://example.test/login", "@SUM(1,2)", "+1-1")
+HASH_LEADING_ZEROS = "0012ab00" * 4
+
+
+def tricky_payload():
+    rows = []
+    for index, password in enumerate(TRICKY):
+        for holder in ("a", "b"):
+            rows.append(
+                {
+                    "Domain": "corp.test",
+                    "Username": f"{holder}{index}",
+                    "NTLM Hash": f"{index:02d}" + "e" * 30,
+                    "NTLM Password": password,
+                    "NTLM State": "Cracked",
+                    "User Info": "https://example.test/profile",
+                    "Last Changed Time": "=NOW()",
+                    "Lockout": "N",
+                    "Disabled": "N",
+                    "Expired": "N",
+                    "No Expire": "N",
+                    "LM Hash": "",
+                }
+            )
+    rows += [
+        {"Domain": "corp.test", "Username": name, "NTLM Hash": HASH_LEADING_ZEROS, "NTLM State": "Not Cracked"}
+        for name in ("zero1", "zero2")
+    ]
+    view = rolodex_views.ProjectWorkbookDataUpdate
+    return view._process_password_csv(rows, {"corp.test": {"a0", "b0"}})
+
+
+class LiteralCellTests(SimpleTestCase):
+    """No cell of either copy of the workbook is a formula or a link (CW-PW-01)."""
+
+    def test_every_cell_is_written_as_text_and_the_count_as_a_number(self):
+        payload = tricky_payload()
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                content = render(payload)
+                book = load_workbook(io.BytesIO(content), data_only=False)
+                for sheet in book.worksheets:
+                    self.assertEqual(list(sheet._hyperlinks), [], sheet.title)
+                    for row in sheet.iter_rows():
+                        for cell in row:
+                            if cell.value is not None:
+                                self.assertIn(cell.data_type, ("s", "n"), f"{sheet.title}!{cell.coordinate}")
+                for part, xml in sheet_xml(content).items():
+                    self.assertNotIn("<f>", xml, part)
+                    self.assertNotIn("<f ", xml, part)
+                    self.assertNotIn("hyperlink", xml.lower(), part)
+                duplicates = cells_of(content, "duplicates-corp.test")
+                written = {row[1].value: row for row in duplicates.iter_rows(min_row=2)}
+                for password in TRICKY:
+                    self.assertEqual(written[password][1].data_type, "s")
+                    self.assertEqual((written[password][2].value, written[password][2].data_type), (2, "n"))
+                zeros = [row for row in duplicates.iter_rows(min_row=2) if row[0].value == HASH_LEADING_ZEROS]
+                self.assertEqual(zeros[0][0].data_type, "s")
+                raw = cells_of(content, "raw")
+                self.assertIn("=NOW()", [cell.value for cell in raw[2]])
+
+    def test_the_client_copy_leaves_out_the_ntlm_state_column(self):
+        payload = tricky_payload()
+        self.assertIn("NTLM State", sheet_rows(analyst_workbook(payload), "raw")[0])
+        self.assertNotIn("NTLM State", sheet_rows(client_workbook(payload), "raw")[0])
+        self.assertNotIn("NTLM State", sheet_rows(client_workbook(payload), "cracked-corp.test")[0])
+
+    def test_an_over_long_cell_is_cut_with_a_mark_that_says_so(self):
+        long_text = "x" * 40000
+        fitted = password_workbook.fit_cell_text(long_text)
+        self.assertLessEqual(password_workbook.text_length(fitted), password_workbook.MAX_CELL_CHARS)
+        self.assertRegex(fitted, r" \[cut: \d+ more characters\]$")
+        kept = len(fitted) - len(fitted[fitted.rindex(" [cut:") :])
+        self.assertEqual(int(fitted.rsplit("cut: ", 1)[1].split()[0]), 40000 - kept)
+        self.assertEqual(password_workbook.fit_cell_text("short"), "short")
+        # A character outside the BMP is two units for Excel, and is never split.
+        emoji = "\U0001f600" * 20000
+        fitted = password_workbook.fit_cell_text(emoji)
+        self.assertLessEqual(password_workbook.text_length(fitted), password_workbook.MAX_CELL_CHARS)
+        self.assertTrue(fitted.split(" [cut:")[0].strip("\U0001f600") == "")
+
+    def test_two_domains_whose_tab_names_are_cut_alike_both_get_their_tabs(self):
+        first, second = "a-very-long-domain-name-one.test", "a-very-long-domain-name-two.test"
+        rows = [
+            {"Domain": domain, "Username": name, "NTLM Hash": HASH_LAB, "NTLM State": "Not Cracked"}
+            for domain in (first, second)
+            for name in ("u1", "u2")
+        ]
+        payload = rolodex_views.ProjectWorkbookDataUpdate._process_password_csv(rows, {})
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                names = sheet_names(render(payload))
+                self.assertEqual(len(names), len({name.lower() for name in names}))
+                self.assertEqual(len([name for name in names if name.startswith("duplicates-")]), 2)
+
+
+class UsernameOverflowTests(SimpleTestCase):
+    """A username list too long for one cell points to a sheet that lists every account (CW-PW-04)."""
+
+    def test_two_thousand_machine_accounts_are_all_listed(self):
+        names = [f"workstation-{index:05d}$" for index in range(2000)]
+        rows = [
+            {"Domain": "corp.test", "Username": name, "NTLM Hash": HASH_LAB, "NTLM State": "Not Cracked"}
+            for name in names
+        ]
+        payload = rolodex_views.ProjectWorkbookDataUpdate._process_password_csv(rows, {})
+        stored = payload["domains"]["corp.test"]["duplicates"][0]
+        self.assertEqual(stored["Count"], 2000)
+        self.assertEqual(stored["Usernames"].split("; "), names)
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                content = render(payload)
+                (row,) = sheet_rows(content, "duplicates-corp.test")[1:]
+                self.assertEqual(row[:3], [HASH_LAB, "Not Cracked", 2000])
+                self.assertLessEqual(password_workbook.text_length(row[3]), password_workbook.MAX_CELL_CHARS)
+                listed, suffix = row[3].rsplit("; ", 1)
+                shown = listed.split("; ")
+                self.assertEqual(shown, names[: len(shown)])
+                self.assertEqual(suffix, f"… and {2000 - len(shown)} more: see sheet 'dupaccounts-corp.test'")
+                overflow = sheet_rows(content, "dupaccounts-corp.test")
+                self.assertEqual(overflow[0], ["NTLM Hash", "Username"])
+                self.assertEqual([entry[1] for entry in overflow[1:]], names)
+                self.assertEqual(overflow[-1], [HASH_LAB, "workstation-01999$"])
+
+    def test_the_limit_itself(self):
+        sheet = "dupaccounts-x"
+        limit = password_workbook.MAX_CELL_CHARS
+        # Names that join to exactly the limit fit; one more character does not.
+        exact = ["a" * 16381, "b" * 16384]
+        self.assertEqual(password_workbook.text_length("; ".join(exact)), limit)
+        self.assertEqual(password_workbook.usernames_cell(exact, sheet), ("; ".join(exact), False))
+        over = ["a" * 16382, "b" * 16384]
+        cell, overflowed = password_workbook.usernames_cell(over, sheet)
+        self.assertTrue(overflowed)
+        self.assertLessEqual(password_workbook.text_length(cell), limit)
+        self.assertTrue(cell.endswith("more: see sheet 'dupaccounts-x'"))
+        # A name is shown whole or not at all, and multi-byte names count as Excel counts them.
+        wide = ["\U0001f600" * 9000, "\u00e9" * 9000, "c" * 9000]
+        cell, overflowed = password_workbook.usernames_cell(wide, sheet)
+        self.assertTrue(overflowed)
+        self.assertLessEqual(password_workbook.text_length(cell), limit)
+        # 18,000 units for the first name, 9,000 for the second: both fit whole, the third does not.
+        self.assertEqual(cell.split("; ")[:2], wide[:2])
+        self.assertTrue(cell.endswith("… and 1 more: see sheet 'dupaccounts-x'"))
+
+    def test_several_long_groups_share_one_overflow_sheet_per_domain(self):
+        rows = []
+        for domain in ("one.test", "two.test"):
+            for ntlm_hash in (HASH_LAB, HASH_MIXED):
+                rows += [
+                    {"Domain": domain, "Username": f"{ntlm_hash[:4]}-{'m' * 40}-{index:04d}", "NTLM Hash": ntlm_hash}
+                    for index in range(800)
+                ]
+        payload = rolodex_views.ProjectWorkbookDataUpdate._process_password_csv(rows, {})
+        content = client_workbook(payload)
+        for domain in ("one.test", "two.test"):
+            overflow = sheet_rows(content, f"dupaccounts-{domain}")[1:]
+            self.assertEqual(len(overflow), 1600)
+            self.assertEqual({entry[0] for entry in overflow}, {HASH_LAB, HASH_MIXED})
+
+    def test_a_short_list_is_unchanged_and_gets_no_extra_sheet(self):
+        content = analyst_workbook(processed())
+        self.assertFalse([name for name in sheet_names(content) if name.startswith("dupaccounts-")])
+
+
+class ClientExportTests(TestCase):
+    def test_the_client_zip_holds_the_literal_workbook(self):
+        project = ProjectFactory()
+        project.data_artifacts = {"password": tricky_payload()}
+        project.save(update_fields=["data_artifacts"])
+        files = dict(SupplementalDocumentBuilder(project).build())
+        (name,) = [name for name in files if name.endswith("Detailed Password Strength Findings.xlsx")]
+        content = files[name]
+        for part, xml in sheet_xml(content).items():
+            self.assertNotIn("<f>", xml, part)
+        self.assertNotIn("NTLM State", sheet_rows(content, "raw")[0])
+        self.assertIn("duplicates-corp.test", sheet_names(content))

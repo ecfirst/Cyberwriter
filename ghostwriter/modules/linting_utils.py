@@ -1,7 +1,7 @@
 """This contains utilities and values used by template linting."""
 
 from ghostwriter.reporting.models import RiskScoreRangeMapping
-from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_METRIC_KEYS
+from ghostwriter.rolodex.ad_attack_paths_scoring import ACL_PRINCIPAL_COUNT_KEYS, ATTACK_PATHS_METRIC_KEYS
 from ghostwriter.rolodex.data_parsers import normalize_nexpose_artifacts_map
 
 # Example JSON reporting data for loading into templates for rendering tests
@@ -2444,6 +2444,11 @@ def _build_ad_attack_paths_sample():
         sample[f"total_{metric_key}_count"] = 8
         sample[f"{metric_key}_risk_string"] = "High/Low"
         sample[f"{metric_key}_risk_string_rt"] = "High/Low"
+    # The enabled accounts that are not administrators behind the DCSync and tier-0 principals.
+    for count_key in ACL_PRINCIPAL_COUNT_KEYS:
+        sample[f"{count_key}_string"] = "2 and 0"
+        sample[f"{count_key}_count_str"] = "2/0"
+        sample[f"total_{count_key}_count"] = 2
 
     return sample
 
@@ -2465,6 +2470,8 @@ def _build_ad_attack_paths_workbook_sample():
         for metric_key in ATTACK_PATHS_METRIC_KEYS:
             entry[metric_key] = count
             entry[f"{metric_key}_score_override"] = None
+        for count_key in ACL_PRINCIPAL_COUNT_KEYS:
+            entry[count_key] = count
         return entry
 
     return {
@@ -2684,6 +2691,60 @@ def _build_ad_attack_paths_data_artifacts_sample():
                     "DaysSincePwdSet": "900",
                     "LastLogonDate": "2025-01-12",
                     "SPN": "",
+                }
+            ],
+            # The deferred AD checks (Docs/AD_Deferred_Checks_Spec.md).
+            "pre_win2000_access": [
+                {
+                    "Domain": "DC=corp,DC=example,DC=com",
+                    "Member": "ANONYMOUS LOGON",
+                    "MemberSID": "S-1-5-7",
+                    "Finding": "Yes",
+                    "Severity": "High",
+                }
+            ],
+            "ds_heuristics": [
+                {
+                    "Forest": "DC=corp,DC=example,DC=com",
+                    "dSHeuristics": "0000002",
+                    "AnonymousOperations": "Allowed",
+                    "Finding": "Yes",
+                    "Detail": "The 7th character (fLDAPBlockAnonOps) is 2",
+                }
+            ],
+            "operator_group_members": [
+                {
+                    "Domain": "DC=corp,DC=example,DC=com",
+                    "Group": "Account Operators",
+                    "Member": "helpdesk01",
+                    "MemberType": "User",
+                    "Enabled": "True",
+                    "Via": "Helpdesk Staff",
+                    "DaysSincePwdSet": "120",
+                    "LastLogonDate": "2025-01-10",
+                    "Finding": "Yes",
+                }
+            ],
+            "orphaned_admin_count": [
+                {
+                    "Domain": "DC=corp,DC=example,DC=com",
+                    "Account": "former-admin",
+                    "ObjectClass": "user",
+                    "Enabled": "True",
+                    "InheritanceBlocked": "True",
+                    "DaysSincePwdSet": "400",
+                    "Finding": "Yes",
+                }
+            ],
+            "acl_principal_members": [
+                {
+                    "Source": "Tier0ACL",
+                    "Domain": "DC=corp,DC=example,DC=com",
+                    "Principal": "Helpdesk (S-1-5-21-1-2-3-1105)",
+                    "Member": "helpdesk01",
+                    "MemberType": "User",
+                    "Enabled": "True",
+                    "Tier0": "No",
                 }
             ],
             "virt_backup_inventory": [

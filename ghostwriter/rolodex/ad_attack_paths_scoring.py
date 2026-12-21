@@ -18,11 +18,13 @@ rolls per-domain scores up by taking the worst (maximum) value across
 domains, both per metric and for the overall aggregate — consistent with the
 rubric's own philosophy that an attacker only needs the single easiest path.
 
-Twenty metrics are scored: the twelve of the rubric, six from the IAM_Audit
-ACL / identity checks and two from the virtualization and backup checks. The
-later eight read inventory files, so each has its own count rule
+Twenty-four metrics are scored: the twelve of the rubric, six from the
+IAM_Audit ACL / identity checks, two from the virtualization and backup
+checks and four from the deferred Active Directory checks
+(``Docs/AD_Deferred_Checks_Spec.md``). The later twelve read inventory
+files, so each has its own count rule
 (``ATTACK_PATHS_COUNT_FUNCTIONS``) and an "unknown" count (``unknown_count``)
-of the rows that could not be read in full. One of the later eight whose
+of the rows that could not be read in full. One of the later twelve whose
 file holds rows but no row that could be read is not assessed (``None``): it
 never scores 1 on rows that say nothing. ``ATTACK_PATHS_CONTEXT_KEYS`` names
 the files that are stored for context and never scored.
@@ -495,12 +497,28 @@ _TIER0_ROW_SCORES: Dict[str, Dict[str, int]] = {
 }
 
 
+# The ``Group`` label the operator group members file uses for each operator SID.
+_TIER0_OPERATOR_GROUP_LABELS = {
+    "S-1-5-32-548": "account operators",
+    "S-1-5-32-549": "server operators",
+    "S-1-5-32-550": "print operators",
+    "S-1-5-32-551": "backup operators",
+}
+
+
+def _principal_sid(principal: Any) -> str:
+    """The SID of a ``name (SID)`` or raw SID principal, upper-cased."""
+
+    text = str(principal or "").strip()
+    match = _PRINCIPAL_SID_PATTERN.search(text)
+    return (match.group(1) if match else text).upper()
+
+
 def classify_tier0_principal(principal: Any) -> str:
     """Return ``broad``, ``operators``, ``exchange`` or ``other`` for a ``name (SID)`` or raw SID."""
 
     text = str(principal or "").strip()
-    match = _PRINCIPAL_SID_PATTERN.search(text)
-    sid = (match.group(1) if match else text).upper()
+    sid = _principal_sid(text)
     if sid in _TIER0_BROAD_SIDS or _TIER0_BROAD_DOMAIN_SID.match(sid):
         return "broad"
     if sid in _TIER0_OPERATOR_SIDS:
@@ -565,12 +583,25 @@ def unknown_tier0_acl_exposure(rows: Sequence[Mapping[str, Any]]) -> int:
     return sum(1 for row in rows or [] if _tier0_row_unread(row))
 
 
-def score_tier0_acl_exposure(rows: Sequence[Mapping[str, Any]]) -> int:
-    """Score every row by who holds the right and what it allows, then take the worst."""
+def score_tier0_acl_exposure(
+    rows: Sequence[Mapping[str, Any]], operator_rows: Optional[Sequence[Mapping[str, Any]]] = None
+) -> int:
+    """Score every row by who holds the right and what it allows, then take the worst.
 
+    A right held by an operator group scores 2 while nothing says the group
+    holds anyone. ``operator_rows`` is the domain's operator group members
+    file (D-3): when it shows an enabled member of that group, the right is
+    as good as that member's, and the row is scored as any other principal's.
+    Without the file the operator rows score 2, as they always have.
+    """
+
+    populated = operator_groups_with_enabled_members(operator_rows)
     best = 1
     for row in rows or []:
         principal_class = classify_tier0_principal(_cell(row, "Principal"))
+        if principal_class == "operators":
+            if _TIER0_OPERATOR_GROUP_LABELS.get(_principal_sid(_cell(row, "Principal"))) in populated:
+                principal_class = "other"
         right_class = classify_tier0_right(
             _cell(row, "Right"), _cell(row, "AppliesTo"), _cell(row, "TargetType")
         )
@@ -1077,6 +1108,241 @@ def score_backup_account_risks(rows: Sequence[Mapping[str, Any]]) -> Optional[in
     return best
 
 
+# -- The deferred Active Directory checks (D-1 to D-5) ---------------------
+#
+# ``Docs/AD_Deferred_Checks_Spec.md``, Part B. The script writes ``Unknown``
+# for what it could not read, ``(none)`` for an empty group, and ``-`` in
+# the columns that do not apply. Scores were confirmed by Ben on 2026-12-21.
+
+_PLACEHOLDER_MEMBERS = {"(none)", "-", ""}
+
+
+def _member_row(row: Any, column: str = "Member") -> bool:
+    """Say whether a row names a member, not ``(none)`` or a placeholder in parentheses."""
+
+    member = _lower(row, column)
+    return member not in _PLACEHOLDER_MEMBERS and not member.startswith("(")
+
+
+def _score_of_findings(rows: Sequence[Mapping[str, Any]], best: int) -> Optional[int]:
+    """``best``, unless nothing scored and no row says "no finding": then not assessed."""
+
+    if best == 1 and rows and not any(_finding_clear(row) for row in rows):
+        return None
+    return best
+
+
+# D-1 Pre-Windows 2000 Compatible Access. The script writes ``Yes`` for
+# Anonymous Logon and Everyone only; Authenticated Users is ``Info``.
+
+
+def count_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> int:
+    return len(_finding_yes_rows(rows))
+
+
+def unknown_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> int:
+    return _finding_unknown_rows(rows)
+
+
+def score_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    if not rows:
+        return 1
+    return _score_of_findings(rows, 6 if _finding_yes_rows(rows) else 1)
+
+
+# D-2 dSHeuristics. Forest-wide: the same one-row file is uploaded under
+# each domain of the forest, and paired with that domain's D-1 file.
+
+_DS_ALLOWED = "allowed"
+_DS_BLOCKED = "blocked (default)"
+
+
+def count_ds_heuristics(rows: Sequence[Mapping[str, Any]]) -> int:
+    """1 when the forest allows anonymous LDAP operations, else 0."""
+
+    return 1 if any(_lower(row, "AnonymousOperations") == _DS_ALLOWED for row in rows or []) else 0
+
+
+def unknown_ds_heuristics(rows: Sequence[Mapping[str, Any]]) -> int:
+    return sum(1 for row in rows or [] if _lower(row, "AnonymousOperations") not in {_DS_ALLOWED, _DS_BLOCKED})
+
+
+def score_ds_heuristics(
+    rows: Sequence[Mapping[str, Any]], pre_win2000_rows: Optional[Sequence[Mapping[str, Any]]] = None
+) -> Optional[int]:
+    """5 when anonymous operations are allowed, 6 when the domain's D-1 also lets anonymous users read."""
+
+    if not rows:
+        return 1
+    if count_ds_heuristics(rows):
+        return 6 if _finding_yes_rows(pre_win2000_rows or []) else 5
+    if any(_lower(row, "AnonymousOperations") == _DS_BLOCKED for row in rows):
+        return 1
+    return None
+
+
+# D-3 operator groups, DnsAdmins and Schema Admins. ``Finding = Yes`` is an
+# enabled member or a foreign principal, whose state cannot be read.
+
+_OPERATOR_GROUP_SCORES = {
+    "print operators": 3,
+    "server operators": 3,
+    "account operators": 4,
+    "backup operators": 4,
+    "dnsadmins": 4,
+    "schema admins": 5,
+}
+_SCHEMA_ADMINS = "schema admins"
+
+
+def _operator_row_score(row: Mapping[str, Any]) -> int:
+    group_score = _OPERATOR_GROUP_SCORES.get(_lower(row, "Group"))
+    if group_score is None or not _member_row(row):
+        return 1
+    if _yes(row, "Finding"):
+        return group_score
+    # Any member of Schema Admins, disabled or not.
+    if _lower(row, "Group") == _SCHEMA_ADMINS and _lower(row, "Finding") == "info":
+        return group_score
+    return 1
+
+
+def operator_groups_with_enabled_members(rows: Optional[Sequence[Mapping[str, Any]]]) -> set:
+    """The lower-cased ``Group`` labels that have a ``Finding = Yes`` member in the file."""
+
+    return {_lower(row, "Group") for row in rows or [] if _yes(row, "Finding") and _member_row(row)}
+
+
+def count_operator_group_members(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the member rows that score: enabled members, and any member of Schema Admins."""
+
+    return sum(1 for row in rows or [] if _operator_row_score(row) > 1)
+
+
+def unknown_operator_group_members(rows: Sequence[Mapping[str, Any]]) -> int:
+    return sum(
+        1 for row in rows or [] if _finding_unread(row) or _lower(row, "Group") not in _OPERATOR_GROUP_SCORES
+    )
+
+
+def score_operator_group_members(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    if not rows:
+        return 1
+    return _score_of_findings(rows, max([_operator_row_score(row) for row in rows], default=1))
+
+
+# D-4 orphaned adminCount. ``Yes`` is an enabled user or any group; a
+# disabled user is ``Info``.
+
+
+def count_orphaned_admin_count(rows: Sequence[Mapping[str, Any]]) -> int:
+    return len(_finding_yes_rows(rows))
+
+
+def unknown_orphaned_admin_count(rows: Sequence[Mapping[str, Any]]) -> int:
+    return _finding_unknown_rows(rows)
+
+
+def score_orphaned_admin_count(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
+    if not rows:
+        return 1
+    return _score_of_findings(rows, 3 if _finding_yes_rows(rows) else 1)
+
+
+# D-5 ACL principal members: context, never scored. Who the DCSync and
+# tier-0 principals stand for; the report says how many enabled accounts
+# that are not administrators hold those rights.
+
+ACL_PRINCIPAL_COUNT_KEYS = ("acl_principal_members", "acl_principal_members_dcsync", "acl_principal_members_tier0")
+
+
+def unknown_acl_principal_members(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Count the principals not expanded (no SID, lookup failed, not found, cap reached) and members whose state
+    could not be read."""
+
+    unread = 0
+    for row in rows or []:
+        member = _lower(row, "Member")
+        if member.startswith("(not expanded") or member.startswith("(more than"):
+            unread += 1
+        elif _member_row(row) and _lower(row, "Enabled") == "unknown":
+            unread += 1
+    return unread
+
+
+def acl_principal_member_counts(rows: Optional[Sequence[Mapping[str, Any]]]) -> Dict[str, Any]:
+    """The distinct enabled members that are not tier 0, over both sources and per source.
+
+    ``None`` for every value while the file has not been uploaded.
+    """
+
+    if not isinstance(rows, list):
+        return {key: None for key in ACL_PRINCIPAL_COUNT_KEYS + ("acl_principal_members_truncated",)}
+    members: Dict[str, set] = {"": set(), "dcsync": set(), "tier0acl": set()}
+    truncated = False
+    for row in rows:
+        if _lower(row, "Member").startswith("(more than"):
+            truncated = True
+        if not _member_row(row) or _lower(row, "Enabled") != "true" or _lower(row, "Tier0") != "no":
+            continue
+        name = _lower(row, "Member")
+        members[""].add(name)
+        source = _lower(row, "Source")
+        if source in members:
+            members[source].add(name)
+    return {
+        "acl_principal_members": len(members[""]),
+        "acl_principal_members_dcsync": len(members["dcsync"]),
+        "acl_principal_members_tier0": len(members["tier0acl"]),
+        "acl_principal_members_truncated": truncated,
+    }
+
+
+# How each check's run went, from the ``Attack Path Counts:`` section of the
+# run's ``_AD.log``. The values are for the whole run (every domain of it),
+# so they are a status, never a domain's count.
+DEFERRED_CHECK_LOG_KEYS: Dict[str, str] = {
+    "prewin2000access": "pre_win2000_access",
+    "anonymousdsheuristics": "ds_heuristics",
+    "operatorgroupmembers": "operator_group_members",
+    "orphanedadmincount": "orphaned_admin_count",
+    "aclprincipalmembers": "acl_principal_members",
+}
+_RUN_STATUS_NOT_RUN = "Not Run"
+_RUN_STATUS_MAX_CHARS = 60
+
+
+def deferred_check_run_statuses(log_text: Any) -> Dict[str, Optional[str]]:
+    """Return ``{metric}_run_status`` for the five deferred checks.
+
+    ``None`` with no log. A log written before the checks existed has no
+    line for them, and each reads ``Not Run``.
+    """
+
+    keys = {f"{metric}_run_status": None for metric in DEFERRED_CHECK_LOG_KEYS.values()}
+    if not isinstance(log_text, str) or not log_text.strip():
+        return keys
+    statuses = {key: _RUN_STATUS_NOT_RUN for key in keys}
+    in_section = False
+    for line in log_text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("attack path counts:"):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if not stripped:
+            break
+        if ":" not in stripped:
+            continue
+        name, value = stripped.split(":", 1)
+        metric = DEFERRED_CHECK_LOG_KEYS.get(name.strip().lower())
+        if metric:
+            text = " ".join(value.split())[:_RUN_STATUS_MAX_CHARS]
+            statuses[f"{metric}_run_status"] = text or _RUN_STATUS_NOT_RUN
+    return statuses
+
+
 # -- virt_backup_inventory (context, never scored) --------------------------
 
 _ESXI_OS_PATTERN = re.compile(r"ESX|VMkernel", re.IGNORECASE)
@@ -1153,12 +1419,17 @@ _SIMPLE_SCORE_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], Optio
     "dc_legacy_protocols": score_dc_legacy_protocols,
     "entra_connect_footprint": score_entra_connect_footprint,
     "backup_account_risks": score_backup_account_risks,
+    "pre_win2000_access": score_pre_win2000_access,
+    "operator_group_members": score_operator_group_members,
+    "orphaned_admin_count": score_orphaned_admin_count,
 }
 
-# All 20 metric keys this scorer understands: the rubric's twelve in
-# rubric-table order, then the ACL / identity six, then the virtualization and
-# backup two. ``privileged_not_protected`` and ``esx_admins_group`` need more
-# than their own rows, so they are scored outside ``_SIMPLE_SCORE_FUNCTIONS``.
+# All 24 metric keys this scorer understands: the rubric's twelve in
+# rubric-table order, then the ACL / identity six, the virtualization and
+# backup two and the deferred AD four. ``privileged_not_protected``,
+# ``esx_admins_group`` and ``ds_heuristics`` need more than their own rows,
+# so they are scored outside ``_SIMPLE_SCORE_FUNCTIONS``, and
+# ``tier0_acl_exposure`` reads the operator group members file as well.
 ATTACK_PATHS_METRIC_KEYS: List[str] = [
     "kerberoastable",
     "asrep_roastable",
@@ -1180,15 +1451,25 @@ ATTACK_PATHS_METRIC_KEYS: List[str] = [
     "entra_connect_footprint",
     "esx_admins_group",
     "backup_account_risks",
+    "pre_win2000_access",
+    "ds_heuristics",
+    "operator_group_members",
+    "orphaned_admin_count",
 ]
 
-# Files stored per domain for context: no score, no override, no CAP entry.
-ATTACK_PATHS_CONTEXT_KEYS: List[str] = ["virt_backup_inventory"]
+# Files stored per domain for context: no score and no override. The ACL
+# principal members file raises a CAP entry of its own through its derived
+# count (``acl_principal_members``); the inventory raises none.
+ATTACK_PATHS_CONTEXT_KEYS: List[str] = ["virt_backup_inventory", "acl_principal_members"]
 
 # Metrics whose missing file means "not assessed" (score ``None``, left out of
 # the aggregate) instead of the 1 every other metric gives. The DC legacy
-# protocol file is not produced for AWS Managed AD.
-ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE = frozenset({"dc_legacy_protocols"})
+# protocol file is not produced for AWS Managed AD. The deferred AD checks are
+# written only by runs of the script from 2026-12-21 on: a project whose run
+# came before keeps the score it had.
+ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE = frozenset(
+    {"dc_legacy_protocols", "pre_win2000_access", "ds_heuristics", "operator_group_members", "orphaned_admin_count"}
+)
 
 # Count rules that are not simply ``len(rows)``, for the upload handler.
 ATTACK_PATHS_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], int]] = {
@@ -1200,6 +1481,10 @@ ATTACK_PATHS_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], 
     "entra_connect_footprint": count_entra_connect_footprint,
     "esx_admins_group": count_esx_admins_group,
     "backup_account_risks": count_backup_account_risks,
+    "pre_win2000_access": count_pre_win2000_access,
+    "ds_heuristics": count_ds_heuristics,
+    "operator_group_members": count_operator_group_members,
+    "orphaned_admin_count": count_orphaned_admin_count,
 }
 
 # The metrics whose file can hold rows that could not be read in full (the
@@ -1215,6 +1500,11 @@ ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS: Dict[str, Callable[[Sequence[Mapping[str, 
     "entra_connect_footprint": unknown_entra_connect_footprint,
     "esx_admins_group": unknown_esx_admins_group,
     "backup_account_risks": unknown_backup_account_risks,
+    "pre_win2000_access": unknown_pre_win2000_access,
+    "ds_heuristics": unknown_ds_heuristics,
+    "operator_group_members": unknown_operator_group_members,
+    "orphaned_admin_count": unknown_orphaned_admin_count,
+    "acl_principal_members": unknown_acl_principal_members,
 }
 
 
@@ -1372,6 +1662,17 @@ def score_attack_paths_domain(
             metric_scores[metric_key] = score_esx_admins_group(
                 rows, _context_flag(context, "vsphere_default_admin_group")
             )
+        elif metric_key == "ds_heuristics":
+            metric_scores[metric_key] = score_ds_heuristics(
+                rows, _domain_rows(artifacts, domain_key, "pre_win2000_access")
+            )
+        elif metric_key == "tier0_acl_exposure":
+            operator_rows = (
+                _domain_rows(artifacts, domain_key, "operator_group_members")
+                if _domain_has_file(artifacts, domain_key, "operator_group_members")
+                else None
+            )
+            metric_scores[metric_key] = score_tier0_acl_exposure(rows, operator_rows)
         else:
             metric_scores[metric_key] = _SIMPLE_SCORE_FUNCTIONS[metric_key](rows)
 
@@ -1549,6 +1850,50 @@ ATTACK_PATHS_NEW_CSV_HEADER_MAP: Dict[str, Dict[str, str]] = {
         "lastlogondate": "LastLogonDate",
         "spn": "SPN",
     },
+    "pre_win2000_access": {
+        "domain": "Domain",
+        "member": "Member",
+        "membersid": "MemberSID",
+        "finding": "Finding",
+        "severity": "Severity",
+    },
+    # Forest-wide: no ``Domain`` column, so not filtered by domain on upload.
+    "ds_heuristics": {
+        "forest": "Forest",
+        "dsheuristics": "dSHeuristics",
+        "anonymousoperations": "AnonymousOperations",
+        "finding": "Finding",
+        "detail": "Detail",
+    },
+    "operator_group_members": {
+        "domain": "Domain",
+        "group": "Group",
+        "member": "Member",
+        "membertype": "MemberType",
+        "enabled": "Enabled",
+        "via": "Via",
+        "dayssincepwdset": "DaysSincePwdSet",
+        "lastlogondate": "LastLogonDate",
+        "finding": "Finding",
+    },
+    "orphaned_admin_count": {
+        "domain": "Domain",
+        "account": "Account",
+        "objectclass": "ObjectClass",
+        "enabled": "Enabled",
+        "inheritanceblocked": "InheritanceBlocked",
+        "dayssincepwdset": "DaysSincePwdSet",
+        "finding": "Finding",
+    },
+    "acl_principal_members": {
+        "source": "Source",
+        "domain": "Domain",
+        "principal": "Principal",
+        "member": "Member",
+        "membertype": "MemberType",
+        "enabled": "Enabled",
+        "tier0": "Tier0",
+    },
     "virt_backup_inventory": {
         "domain": "Domain",
         "object": "Object",
@@ -1578,6 +1923,8 @@ ATTACK_PATHS_NEW_CSV_HEADER_MAP: Dict[str, Dict[str, str]] = {
 _YES_NO_RULE = CellRule("choice", ("Yes", "No"), required=True)
 _FINDING_RULE = CellRule("choice", ("Yes", "No", "Info", "Unknown"), required=True)
 _REQUIRED_TEXT = CellRule("text", required=True)
+# ``N/A`` for a group, ``-`` on a row that names no member.
+_DEFERRED_ENABLED_RULE = CellRule("choice", ("True", "False", "N/A", "Unknown", "-"), required=True)
 
 ATTACK_PATHS_NEW_CELL_RULES: Dict[str, Dict[str, CellRule]] = {
     "dcsync_rights": {
@@ -1673,6 +2020,48 @@ ATTACK_PATHS_NEW_CELL_RULES: Dict[str, Dict[str, CellRule]] = {
         "Source": _REQUIRED_TEXT,
         "Enabled": CellRule("choice", ("True", "False", "Unknown"), required=True),
     },
+    "pre_win2000_access": {
+        # ``(none)`` for an empty group, ``-`` where the member could not be read.
+        "Member": _REQUIRED_TEXT,
+        "Finding": _FINDING_RULE,
+        "Severity": CellRule("choice", ("High", "-"), required=True),
+    },
+    "ds_heuristics": {
+        "Forest": _REQUIRED_TEXT,
+        "AnonymousOperations": CellRule("choice", ("Allowed", "Blocked (default)", "Unknown"), required=True),
+        "Finding": CellRule("choice", ("Yes", "No", "Unknown"), required=True),
+    },
+    "operator_group_members": {
+        # A fixed English label whatever the directory's language.
+        "Group": CellRule(
+            "choice",
+            (
+                "Account Operators",
+                "Server Operators",
+                "Backup Operators",
+                "Print Operators",
+                "DnsAdmins",
+                "Schema Admins",
+            ),
+            required=True,
+        ),
+        "Member": _REQUIRED_TEXT,
+        "Enabled": _DEFERRED_ENABLED_RULE,
+        "Finding": _FINDING_RULE,
+    },
+    "orphaned_admin_count": {
+        "Account": _REQUIRED_TEXT,
+        "Enabled": _DEFERRED_ENABLED_RULE,
+        "InheritanceBlocked": CellRule("choice", ("True", "False", "Unknown", "-"), required=True),
+        "Finding": _FINDING_RULE,
+    },
+    "acl_principal_members": {
+        "Source": CellRule("choice", ("DCSync", "Tier0ACL"), required=True),
+        "Principal": _REQUIRED_TEXT,
+        "Member": _REQUIRED_TEXT,
+        "Enabled": _DEFERRED_ENABLED_RULE,
+        "Tier0": CellRule("choice", ("Yes", "No", "-"), required=True),
+    },
     "virt_backup_inventory": {
         "ObjectType": CellRule("choice", ("Computer", "User"), required=True),
         "Role": CellRule("choice", ("Hypervisor", "VirtMgmt", "Backup", "Unknown"), required=True),
@@ -1689,6 +2078,9 @@ ATTACK_PATHS_NEW_FREE_TEXT_HEADERS: Dict[str, tuple] = {
     "dc_legacy_protocols": ("Detail",),
     "entra_connect_footprint": ("Detail",),
     "esx_admins_group": ("Detail",),
+    "ds_heuristics": ("Detail",),
+    # The nested groups a member was reached through, joined with " > ".
+    "operator_group_members": ("Via",),
 }
 
 # The files whose ``Domain`` column is a distinguished name and must go
@@ -1707,11 +2099,16 @@ ATTACK_PATHS_NEW_METRIC_LABELS: Dict[str, str] = {
     "entra_connect_footprint": "Entra Connect Footprint",
     "esx_admins_group": "ESX Admins Group",
     "backup_account_risks": "Backup Account Risks",
+    "pre_win2000_access": "Pre-Windows 2000 Access",
+    "ds_heuristics": "dSHeuristics",
+    "operator_group_members": "Operator Group Members",
+    "orphaned_admin_count": "Orphaned adminCount",
 }
 
-# The spec gives the context file no title; this one is for its upload row.
+# The spec gives the inventory file no title; this one is for its upload row.
 ATTACK_PATHS_CONTEXT_LABELS: Dict[str, str] = {
     "virt_backup_inventory": "Virtualization & Backup Infrastructure",
+    "acl_principal_members": "ACL Principal Members",
 }
 
 # Raised when the domain's count for the metric is greater than 0. Issue text,
@@ -1824,6 +2221,66 @@ ATTACK_PATHS_NEW_CAP_ENTRIES: Dict[str, Dict[str, Any]] = {
             "product documents."
         ),
     },
+    "pre_win2000_access": {
+        "issue": "Anonymous Users Can Read the Directory Through Pre-Windows 2000 Compatible Access",
+        "recommendation": (
+            "Remove Anonymous Logon and Everyone from the Pre-Windows 2000 Compatible Access group, and remove "
+            "Authenticated Users as well where no legacy system depends on it."
+        ),
+        "score": 8,
+        "short_action": (
+            "Remove Anonymous Logon and Everyone (and Authenticated Users where nothing needs it) from "
+            "Pre-Windows 2000 Compatible Access."
+        ),
+    },
+    "ds_heuristics": {
+        "issue": "The Active Directory Forest Permits Anonymous LDAP Operations",
+        "recommendation": (
+            "Reset the seventh character of the forest's `dSHeuristics` attribute to 0 (or clear the attribute) "
+            "so that anonymous LDAP access is limited to the rootDSE."
+        ),
+        "score": 8,
+        "short_action": (
+            "Reset the seventh character of the forest's dSHeuristics attribute so anonymous LDAP access stops "
+            "at the rootDSE."
+        ),
+    },
+    "operator_group_members": {
+        "issue": "Built-In Operator Groups, DnsAdmins or Schema Admins Hold Active Members",
+        "recommendation": (
+            "Empty Account Operators, Server Operators, Print Operators, Backup Operators, DnsAdmins and Schema "
+            "Admins, and delegate only the specific rights each administrative task needs."
+        ),
+        "score": 7,
+        "short_action": (
+            "Empty the operator groups, DnsAdmins and Schema Admins, and delegate only the specific rights each "
+            "task needs."
+        ),
+    },
+    "orphaned_admin_count": {
+        "issue": "Accounts Keep Protected-Account Permissions After Leaving Privileged Groups",
+        "recommendation": (
+            "Clear `adminCount` and re-enable permission inheritance on the accounts and groups that are no "
+            "longer members of a protected group."
+        ),
+        "score": 5,
+        "short_action": (
+            "Clear adminCount and re-enable permission inheritance on accounts that have left every protected "
+            "group."
+        ),
+    },
+    "acl_principal_members": {
+        "issue": "Non-Administrative Accounts Hold Tier-0 Rights Through Group Membership",
+        "recommendation": (
+            "Remove the accounts that are not administrators from the groups that hold directory replication "
+            "(DCSync) or tier-0 control rights, or remove the right from the group."
+        ),
+        "score": 9,
+        "short_action": (
+            "Remove non-administrative accounts from groups that hold DCSync or tier-0 rights, or remove the "
+            "right from the group."
+        ),
+    },
 }
 
 # One line per tier of each scoring table, lowest first, for the rubric help dialog.
@@ -1837,12 +2294,14 @@ ATTACK_PATHS_NEW_RUBRIC: Dict[str, List[tuple]] = {
     ],
     "tier0_acl_exposure": [
         (1, "No rows"),
-        (2, "Only operator groups (Account, Server, Print, Backup Operators) hold rights"),
+        (2, "Only operator groups (Account, Server, Print, Backup Operators) hold rights, and the operator "
+            "group members file shows no enabled member of them (or was not uploaded)"),
         (4, "An Exchange group holds a link or indirect right, or another principal an indirect right "
             "(SPN write, create child, owner of a privileged user)"),
         (5, "An Exchange group holds a takeover right, or another principal can link a GPO"),
         (6, "A broad group (Everyone, Authenticated Users, Domain Users and the like) holds any right, "
-            "or another principal holds a takeover right"),
+            "or another principal holds a takeover right. An operator group with an enabled member is scored "
+            "as another principal"),
     ],
     "domain_settings": [
         (1, "No setting is flagged"),
@@ -1893,6 +2352,25 @@ ATTACK_PATHS_NEW_RUBRIC: Dict[str, List[tuple]] = {
             "Backup Operators member"),
         (6, "A backup service account in Domain Admins that is also roastable"),
     ],
+    "pre_win2000_access": [
+        (1, "Nothing flagged (Authenticated Users is the default member and is not a finding)"),
+        (6, "Anonymous Logon or Everyone is a member"),
+    ],
+    "ds_heuristics": [
+        (1, "Anonymous LDAP operations blocked (the default)"),
+        (5, "Anonymous LDAP operations allowed beyond the rootDSE"),
+        (6, "Allowed, and Anonymous Logon or Everyone is in Pre-Windows 2000 Compatible Access"),
+    ],
+    "operator_group_members": [
+        (1, "No enabled member"),
+        (3, "An enabled member of Print or Server Operators"),
+        (4, "An enabled member of Account or Backup Operators, or of DnsAdmins"),
+        (5, "Any member of Schema Admins"),
+    ],
+    "orphaned_admin_count": [
+        (1, "None"),
+        (3, "An enabled account, or a group, still carries adminCount=1 outside every protected group"),
+    ],
 }
 
 # The file name each upload expects, as IAM_Audit.ps1 writes it.
@@ -1906,6 +2384,11 @@ ATTACK_PATHS_NEW_FILE_HINTS: Dict[str, str] = {
     "esx_admins_group": "<client>_AD_ESX-Admins-Group.csv",
     "backup_account_risks": "<client>_AD_Backup-Account-Risks.csv",
     "virt_backup_inventory": "<client>_AD_Virt-Backup-Infrastructure.csv",
+    "pre_win2000_access": "<client>_AD_PreWin2000-Access.csv",
+    "ds_heuristics": "<client>_AD_DsHeuristics.csv (forest-wide: upload it under each domain of the forest)",
+    "operator_group_members": "<client>_AD_Operator-Group-Members.csv",
+    "orphaned_admin_count": "<client>_AD_Orphaned-AdminCount.csv",
+    "acl_principal_members": "<client>_AD_ACL-Principal-Members.csv",
 }
 
 
@@ -1916,7 +2399,9 @@ def derived_domain_values(domain_artifacts: Optional[Mapping[str, Any]]) -> Dict
     rebuild: what each new file left unread (``{metric}_unknown``), the
     counts of the virtualization and backup inventory, and how many rows the
     Entra Connect file holds (any row means the domain is synced to
-    Entra ID). A value is ``None`` while its file has not been uploaded, and
+    Entra ID), and the enabled accounts that are not administrators behind
+    the DCSync and tier-0 principals (D-5). A value is ``None`` while its
+    file has not been uploaded, and
     an inventory count is ``None`` when the file holds no row that could be
     read.
     """
@@ -1943,6 +2428,9 @@ def derived_domain_values(domain_artifacts: Optional[Mapping[str, Any]]) -> Dict
 
     footprint = artifacts.get("entra_connect_footprint")
     values["entra_connect_rows"] = len(footprint) if isinstance(footprint, list) else None
+
+    # Who the DCSync and tier-0 principals stand for (D-5), for the report and the CAP entry.
+    values.update(acl_principal_member_counts(artifacts.get("acl_principal_members")))
     return values
 
 

@@ -457,7 +457,9 @@ class DomainFilterTests(SimpleTestCase):
         self.assertNotIn("dc_legacy_protocols", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
         self.assertIn("dcsync_rights", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
         self.assertIn("virt_backup_inventory", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
-        self.assertEqual(len(aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS), 8)
+        # dSHeuristics is forest-wide: a Forest column, no Domain column.
+        self.assertNotIn("ds_heuristics", aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS)
+        self.assertEqual(len(aap.ATTACK_PATHS_DOMAIN_FILTERED_KEYS), 12)
 
 
 class DcsyncRightsScoringTests(SimpleTestCase):
@@ -1135,9 +1137,10 @@ class VirtBackupInventoryCountsTests(SimpleTestCase):
         )
 
     def test_context_file_is_not_a_metric(self):
-        self.assertEqual(aap.ATTACK_PATHS_CONTEXT_KEYS, ["virt_backup_inventory"])
-        self.assertNotIn("virt_backup_inventory", aap.ATTACK_PATHS_METRIC_KEYS)
-        self.assertNotIn("virt_backup_inventory_score_override", aap.ATTACK_PATHS_SCORE_OVERRIDE_FIELDS)
+        self.assertEqual(aap.ATTACK_PATHS_CONTEXT_KEYS, ["virt_backup_inventory", "acl_principal_members"])
+        for context_key in aap.ATTACK_PATHS_CONTEXT_KEYS:
+            self.assertNotIn(context_key, aap.ATTACK_PATHS_METRIC_KEYS)
+            self.assertNotIn(f"{context_key}_score_override", aap.ATTACK_PATHS_SCORE_OVERRIDE_FIELDS)
 
 
 _NEW_METRIC_KEYS = [
@@ -1149,12 +1152,17 @@ _NEW_METRIC_KEYS = [
     "entra_connect_footprint",
     "esx_admins_group",
     "backup_account_risks",
+    # The deferred AD checks (test_ad_deferred_checks).
+    "pre_win2000_access",
+    "ds_heuristics",
+    "operator_group_members",
+    "orphaned_admin_count",
 ]
 
 
 class NewMetricRegistrationTests(SimpleTestCase):
     def test_new_metrics_follow_the_rubric_twelve_in_order(self):
-        self.assertEqual(len(aap.ATTACK_PATHS_METRIC_KEYS), 20)
+        self.assertEqual(len(aap.ATTACK_PATHS_METRIC_KEYS), 24)
         self.assertEqual(aap.ATTACK_PATHS_METRIC_KEYS[11], "adcs_ca_config")
         self.assertEqual(aap.ATTACK_PATHS_METRIC_KEYS[12:], _NEW_METRIC_KEYS)
         for metric_key in _NEW_METRIC_KEYS:
@@ -1176,10 +1184,11 @@ class NewMetricRegistrationTests(SimpleTestCase):
 
     def test_constants_cover_every_new_metric(self):
         files = _NEW_METRIC_KEYS + aap.ATTACK_PATHS_CONTEXT_KEYS
-        self.assertEqual(list(aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP), files)
-        self.assertEqual(list(aap.ATTACK_PATHS_NEW_FILE_HINTS), files)
+        self.assertEqual(set(aap.ATTACK_PATHS_NEW_CSV_HEADER_MAP), set(files))
+        self.assertEqual(set(aap.ATTACK_PATHS_NEW_FILE_HINTS), set(files))
         self.assertEqual(list(aap.ATTACK_PATHS_NEW_METRIC_LABELS), _NEW_METRIC_KEYS)
-        self.assertEqual(set(aap.ATTACK_PATHS_NEW_CAP_ENTRIES), set(_NEW_METRIC_KEYS))
+        # The ACL principal members file is context, and raises a CAP entry of its own.
+        self.assertEqual(set(aap.ATTACK_PATHS_NEW_CAP_ENTRIES), set(_NEW_METRIC_KEYS) | {"acl_principal_members"})
         self.assertEqual(list(aap.ATTACK_PATHS_NEW_RUBRIC), _NEW_METRIC_KEYS)
         self.assertEqual(list(aap.ATTACK_PATHS_CONTEXT_LABELS), aap.ATTACK_PATHS_CONTEXT_KEYS)
 
@@ -1201,6 +1210,11 @@ class NewMetricRegistrationTests(SimpleTestCase):
                 "entra_connect_footprint": 5,
                 "esx_admins_group": 9,
                 "backup_account_risks": 8,
+                "pre_win2000_access": 8,
+                "ds_heuristics": 8,
+                "operator_group_members": 7,
+                "orphaned_admin_count": 5,
+                "acl_principal_members": 9,
             },
         )
         issues = set()
@@ -1210,7 +1224,8 @@ class NewMetricRegistrationTests(SimpleTestCase):
             self.assertLessEqual(len(entry["short_action"]), 140, metric_key)
             self.assertNotIn("\n", entry["short_action"])
             issues.add(entry["issue"])
-        self.assertEqual(len(issues), len(_NEW_METRIC_KEYS))
+        # One issue per entry: the metrics' and the ACL principal members'.
+        self.assertEqual(len(issues), len(aap.ATTACK_PATHS_NEW_CAP_ENTRIES))
         self.assertEqual(
             aap.ATTACK_PATHS_NEW_CAP_ENTRIES["dcsync_rights"]["issue"],
             "Non-Administrative Principals Hold Directory Replication (DCSync) Rights",
@@ -1325,7 +1340,9 @@ class NewMetricDomainScoringTests(SimpleTestCase):
     def test_other_new_metrics_score_low_without_a_file(self):
         result = self._score({})
         for metric_key in _NEW_METRIC_KEYS:
-            if metric_key == "dc_legacy_protocols":
+            if metric_key in aap.ATTACK_PATHS_NOT_ASSESSED_WITHOUT_FILE:
+                # Not assessed without its file: the DC legacy file, and the deferred AD checks.
+                self.assertIsNone(result["metric_scores"][metric_key], metric_key)
                 continue
             self.assertEqual(result["metric_scores"][metric_key], 1, metric_key)
 
@@ -1370,7 +1387,7 @@ class NewMetricRollupTests(SimpleTestCase):
 
     def test_existing_callers_need_no_context(self):
         result = score_attack_paths({}, [{"domain": "corp.example.com"}])
-        self.assertEqual(len(result["metric_scores"]), 20)
+        self.assertEqual(len(result["metric_scores"]), 24)
 
 
 # ---------------------------------------------------------------------------
@@ -1409,7 +1426,8 @@ class UnreadRowsTests(SimpleTestCase):
 
     def test_every_later_metric_has_an_unknown_count(self):
         self.assertEqual(
-            sorted(aap.ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS), sorted(aap.ATTACK_PATHS_NEW_METRIC_LABELS)
+            sorted(aap.ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS),
+            sorted(list(aap.ATTACK_PATHS_NEW_METRIC_LABELS) + ["acl_principal_members"]),
         )
         for metric in aap.ATTACK_PATHS_NEW_METRIC_LABELS:
             self.assertEqual(aap.unknown_count(metric, []), 0)

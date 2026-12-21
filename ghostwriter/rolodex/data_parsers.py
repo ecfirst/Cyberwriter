@@ -7563,11 +7563,14 @@ def build_workbook_ad_attack_paths_response(
 ) -> Dict[str, Any]:
     """Generate AD Attack Paths response data sourced from workbook details."""
 
-    from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_METRIC_KEYS
+    from ghostwriter.rolodex.ad_attack_paths_scoring import ACL_PRINCIPAL_COUNT_KEYS, ATTACK_PATHS_METRIC_KEYS
 
     if not isinstance(workbook_data, dict):
         return {}
 
+    # Beside the metrics: how many enabled accounts that are not administrators
+    # the DCSync and tier-0 principals stand for (D-5), over both and per source.
+    report_keys = list(ATTACK_PATHS_METRIC_KEYS) + list(ACL_PRINCIPAL_COUNT_KEYS)
     attack_paths_data = workbook_data.get("ad_attack_paths", {})
     domains = (
         attack_paths_data.get("domains", []) if isinstance(attack_paths_data, dict) else []
@@ -7576,8 +7579,8 @@ def build_workbook_ad_attack_paths_response(
         return {}
 
     domain_names: List[str] = []
-    metric_counts: Dict[str, List[str]] = {metric: [] for metric in ATTACK_PATHS_METRIC_KEYS}
-    metric_totals: Dict[str, int] = {metric: 0 for metric in ATTACK_PATHS_METRIC_KEYS}
+    metric_counts: Dict[str, List[str]] = {metric: [] for metric in report_keys}
+    metric_totals: Dict[str, int] = {metric: 0 for metric in report_keys}
 
     for entry in domains:
         if isinstance(entry, dict):
@@ -7590,7 +7593,7 @@ def build_workbook_ad_attack_paths_response(
             continue
 
         domain_names.append(domain_text)
-        for metric in ATTACK_PATHS_METRIC_KEYS:
+        for metric in report_keys:
             value = _coerce_int(entry.get(metric)) if isinstance(entry, dict) else None
             metric_counts[metric].append(_format_integer_value(value))
             metric_totals[metric] += value or 0
