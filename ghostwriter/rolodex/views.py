@@ -5,7 +5,6 @@ import base64
 import binascii
 import copy
 import csv
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import io
@@ -234,6 +233,9 @@ from ghostwriter.rolodex.scoring.endpoint_cloud import (
 from ghostwriter.rolodex.password_scope import (
     CRACKING_AREA_KEYS,
     CRACKING_POLICY_KEYS,
+    DUPLICATES_HEADERS,
+    build_duplicate_hash_rows,
+    duplicates_table_rows,
     password_cracking_in_scope,
     scope_password_summary,
     scope_password_workbook,
@@ -5211,13 +5213,8 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 if row_value(entry, "lm hash")
             ]
 
-            password_counter = Counter(
-                row_value(entry, "ntlm password") for entry in cracked_rows if row_value(entry, "ntlm password")
-            )
-            duplicates_rows = [
-                {"NTLM Password": password, "Count": count}
-                for password, count in password_counter.most_common()
-            ]
+            # By NTLM hash over every account of the domain, as passwordProcessing.ps1 does.
+            duplicates_rows = build_duplicate_hash_rows(domain_rows)
 
             processed_domains[domain_key] = {
                 "domain": domain_label,
@@ -5334,9 +5331,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             "No Expire",
         ]
         lanman_headers = ["Username", "LM Hash"]
-        duplicates_headers = ["NTLM Password", "Count"]
+        duplicates_headers = list(DUPLICATES_HEADERS)
 
-        for domain_payload in domains.values():
+        for domain_key, domain_payload in domains.items():
             if not isinstance(domain_payload, dict):
                 continue
             sheet_names = domain_payload.get("sheets") if isinstance(domain_payload.get("sheets"), dict) else {}
@@ -5374,13 +5371,13 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             ]
             _write_table(lanman_sheet, lanman_headers, lanman_rows)
 
-            duplicates_sheet = workbook.add_worksheet(sheet_names.get("duplicates") or f"duplicates-{domain_name}")
-            duplicates_rows = [
-                [entry.get("NTLM Password", ""), entry.get("Count", "")]
-                for entry in domain_payload.get("duplicates", [])
-                if isinstance(entry, dict)
-            ]
-            _write_table(duplicates_sheet, duplicates_headers, duplicates_rows)
+            # No tab when no hash is shared, as in passwordProcessing.ps1.
+            duplicates_rows = duplicates_table_rows(domain_key, domain_payload, raw_rows)
+            if duplicates_rows:
+                duplicates_sheet = workbook.add_worksheet(
+                    sheet_names.get("duplicates") or f"duplicates-{domain_name}"
+                )
+                _write_table(duplicates_sheet, duplicates_headers, duplicates_rows)
 
         workbook.close()
         return buffer.getvalue()
@@ -8301,6 +8298,16 @@ class ProjectPasswordDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             logger.exception("Failed to decode password XLSX payload")
             messages.error(request, "Unable to decode the password data file.")
             return HttpResponseRedirect(self.get_success_url(project))
+
+        # Built again from the stored rows of the cracking file where they are
+        # kept, so a workbook stored before a change to its tabs (the
+        # ``duplicates`` tab by NTLM hash) is downloaded in the current layout.
+        raw_rows = payload.get("raw") if isinstance(payload.get("raw"), list) else []
+        domains = payload.get("domains") if isinstance(payload.get("domains"), dict) else {}
+        if raw_rows and domains:
+            workbook_bytes = (
+                ProjectWorkbookDataUpdate._render_password_workbook(raw_rows, domains) or workbook_bytes
+            )
 
         response = HttpResponse(
             workbook_bytes,

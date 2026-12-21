@@ -234,3 +234,95 @@ def scoped_response(
 
     summary, domain_values, domains = response
     return scope_password_summary(summary, in_scope), scope_password_domain_values(domain_values, in_scope), domains
+
+
+# The ``duplicates`` tab of the password workbook, as ``passwordProcessing.ps1``
+# writes it: accounts that share an NTLM hash share a password, cracked or
+# not, so reuse is found by hash over every account of the domain.
+EMPTY_NT_HASH = "31d6cfe0d16ae931b73c59d7e0c089c0"  # the NTLM hash of an empty password
+BLANK_PASSWORD_LABEL = "(blank password)"
+NOT_CRACKED_LABEL = "Not Cracked"
+DUPLICATES_HEADERS: Tuple[str, ...] = ("NTLM Hash", "NTLM Password", "Count", "Usernames")
+USERNAME_SEPARATOR = "; "
+
+
+def _csv_value(row: Any, key: str) -> str:
+    """Read a column of a password CSV row whatever the case of its header."""
+
+    if not isinstance(row, Mapping):
+        return ""
+    for current_key, value in row.items():
+        if str(current_key or "").lower().strip() == key:
+            return str(value or "").strip()
+    return ""
+
+
+def password_domain_key(row: Any) -> str:
+    """The key the password artifacts file a row's domain under."""
+
+    return _csv_value(row, "domain").lower() or "nodomain"
+
+
+def build_duplicate_hash_rows(domain_rows: Any) -> list:
+    """Return one row for each NTLM hash that two or more of a domain's accounts hold.
+
+    Every account counts: disabled, machine and uncracked ones too. Each row
+    has the hash, the recovered password (``(blank password)`` for the empty
+    hash, ``Not Cracked`` when no account holding it was cracked), how many
+    accounts hold it, and their usernames. Most shared first.
+    """
+
+    groups: Dict[str, list] = {}
+    for row in domain_rows or []:
+        ntlm_hash = _csv_value(row, "ntlm hash").lower()
+        if ntlm_hash:
+            groups.setdefault(ntlm_hash, []).append(row)
+
+    duplicates = []
+    for ntlm_hash, members in groups.items():
+        if len(members) < 2:
+            continue
+        if ntlm_hash == EMPTY_NT_HASH:
+            password = BLANK_PASSWORD_LABEL
+        else:
+            password = next(
+                (
+                    _csv_value(member, "ntlm password")
+                    for member in members
+                    if _csv_value(member, "ntlm state").lower() != "not cracked"
+                    and _csv_value(member, "ntlm password")
+                ),
+                NOT_CRACKED_LABEL,
+            )
+        usernames: Dict[str, str] = {}
+        for member in members:
+            username = _csv_value(member, "username")
+            usernames.setdefault(username.lower(), username)
+        duplicates.append(
+            {
+                "NTLM Hash": ntlm_hash,
+                "NTLM Password": password,
+                "Count": len(members),
+                "Usernames": USERNAME_SEPARATOR.join(usernames[key] for key in sorted(usernames)),
+            }
+        )
+    duplicates.sort(key=lambda entry: (-entry["Count"], entry["NTLM Hash"]))
+    return duplicates
+
+
+def duplicates_table_rows(domain_key: Any, domain_payload: Any, raw_rows: Any) -> list:
+    """Return the cells of a domain's ``duplicates`` tab, in ``DUPLICATES_HEADERS`` order.
+
+    Artifacts stored before the tab was grouped by hash hold a count for each
+    cracked password instead. Those are worked out again from the stored rows
+    of the cracking file, so the tab has one layout whenever it was uploaded.
+    """
+
+    stored = domain_payload.get("duplicates") if isinstance(domain_payload, Mapping) else None
+    entries = [entry for entry in stored if isinstance(entry, Mapping)] if isinstance(stored, list) else []
+    if not isinstance(stored, list) or any("NTLM Hash" not in entry for entry in entries):
+        key = str(domain_key or "").strip().lower() or "nodomain"
+        entries = build_duplicate_hash_rows(
+            [row for row in raw_rows or [] if password_domain_key(row) == key]
+        )
+    return [[entry.get(header, "") for header in DUPLICATES_HEADERS] for entry in entries]

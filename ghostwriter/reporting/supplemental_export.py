@@ -16,7 +16,11 @@ from django.utils.text import get_valid_filename
 from xlsxwriter.workbook import Workbook
 
 from ghostwriter.rolodex.data_parsers import NEXPOSE_UPLOAD_REQUIREMENTS_BY_SLUG
-from ghostwriter.rolodex.password_scope import password_cracking_in_scope
+from ghostwriter.rolodex.password_scope import (
+    DUPLICATES_HEADERS,
+    duplicates_table_rows,
+    password_cracking_in_scope,
+)
 from ghostwriter.rolodex.scoring.endpoint_cloud import project_wifi_assessed
 from ghostwriter.rolodex.workbook import (
     CLOUD_MANAGEMENT_REQUIREMENT_SLUG,
@@ -1109,7 +1113,7 @@ class SupplementalDocumentBuilder:
             "No Expire",
         ]
         lanman_headers = ["Username", "LM Hash"]
-        duplicates_headers = ["NTLM Password", "Count"]
+        duplicates_headers = list(DUPLICATES_HEADERS)
 
         raw_sheet = workbook.add_worksheet("raw")
         raw_data_rows = [
@@ -1119,7 +1123,7 @@ class SupplementalDocumentBuilder:
         ]
         _write_table(raw_sheet, raw_headers, raw_data_rows)
 
-        for domain_payload in domains.values():
+        for domain_key, domain_payload in domains.items():
             if not isinstance(domain_payload, dict):
                 continue
             sheet_names = domain_payload.get("sheets") if isinstance(domain_payload.get("sheets"), dict) else {}
@@ -1157,13 +1161,13 @@ class SupplementalDocumentBuilder:
             ]
             _write_table(lanman_sheet, lanman_headers, lanman_rows)
 
-            duplicates_sheet = workbook.add_worksheet(sheet_names.get("duplicates") or f"duplicates-{domain_name}")
-            duplicates_rows = [
-                [entry.get("NTLM Password", ""), entry.get("Count", "")]
-                for entry in domain_payload.get("duplicates", [])
-                if isinstance(entry, dict)
-            ]
-            _write_table(duplicates_sheet, duplicates_headers, duplicates_rows)
+            # No tab when no hash is shared, as in passwordProcessing.ps1.
+            duplicates_rows = duplicates_table_rows(domain_key, domain_payload, raw_rows)
+            if duplicates_rows:
+                duplicates_sheet = workbook.add_worksheet(
+                    sheet_names.get("duplicates") or f"duplicates-{domain_name}"
+                )
+                _write_table(duplicates_sheet, duplicates_headers, duplicates_rows)
 
         workbook.close()
         return buffer.getvalue()

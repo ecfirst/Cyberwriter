@@ -1684,8 +1684,18 @@ LINTER_CONTEXT = {
                             }
                         ],
                         "duplicates": [
-                            {"NTLM Password": "Welcome1", "Count": 6},
-                            {"NTLM Password": "Password123!", "Count": 3},
+                            {
+                                "NTLM Hash": "00112233445566778899aabbccddeeff",
+                                "NTLM Password": "Welcome1",
+                                "Count": 3,
+                                "Usernames": "svc-backup; svc-print; svc-scan",
+                            },
+                            {
+                                "NTLM Hash": "ffeeddccbbaa99887766554433221100",
+                                "NTLM Password": "Not Cracked",
+                                "Count": 2,
+                                "Usernames": "kiosk1; kiosk2",
+                            },
                         ],
                     },
                     "lab.example.com": {
@@ -1723,7 +1733,12 @@ LINTER_CONTEXT = {
                         ],
                         "lanman": [],
                         "duplicates": [
-                            {"NTLM Password": "Winter2023!", "Count": 4},
+                            {
+                                "NTLM Hash": "31d6cfe0d16ae931b73c59d7e0c089c0",
+                                "NTLM Password": "(blank password)",
+                                "Count": 2,
+                                "Usernames": "guest; kiosk",
+                            },
                         ],
                     },
                 },

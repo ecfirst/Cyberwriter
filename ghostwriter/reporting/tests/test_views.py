@@ -2572,7 +2572,7 @@ class GenerateReportTests(TestCase):
                         "admin": [domain_rows[0]],
                         "enabled": [domain_rows[0]],
                         "lanman": [domain_rows[1]],
-                        "duplicates": [{"NTLM Password": "Password1", "Count": 1}],
+                        "duplicates": [],
                     }
                 },
             }
