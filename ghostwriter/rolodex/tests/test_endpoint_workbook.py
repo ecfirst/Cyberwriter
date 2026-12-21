@@ -1,0 +1,248 @@
+"""The endpoint metrics workbook writes every cell as what it holds.
+
+The workbook is built from an uploaded endpoint CSV: computer names, usernames,
+SSIDs, security product names and versions. None of that text may become a
+formula or a hyperlink, text too long for one cell is cut with a mark that says
+so, and the tab named from the upload's domain is always a valid sheet name that
+no other tab has. The same rules as the password workbook (review CW-PW-01).
+Every value here is made up.
+"""
+
+# Standard Libraries
+import base64
+import io
+import zipfile
+
+# Django Imports
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, SimpleTestCase, TestCase
+from django.urls import reverse
+
+# 3rd Party Libraries
+from openpyxl import load_workbook
+
+# Ghostwriter Libraries
+from ghostwriter.factories import ProjectFactory, UserFactory
+from ghostwriter.rolodex import password_workbook
+from ghostwriter.rolodex.views import ProjectWorkbookDataUpdate
+
+TRICKY = ("=1+1", "{=1+1}", "@SUM(1,2)", "https://example.test", "+1-1", "-2+3")
+HEADERS = (
+    "Online_Status",
+    "Computer",
+    "Username",
+    "SecurityProduct",
+    "Version",
+    "Status",
+    "LastUpdated",
+    "Running",
+    "VTP_Enabled",
+    "SSID",
+    "Method",
+)
+
+# Computer "=1+1" has no up-to-date product (so it is out of date) and joined a
+# network named like a link; computer "https://example.test" is up to date and
+# joined a network named like a formula; computer "@SUM(1,2)" was not reached.
+ENDPOINT_CSV = "\n".join(
+    [
+        ",".join(HEADERS),
+        'Online,=1+1,"@SUM(1,2)",{=1+1},+1-1,Disabled,2026-11-30,No,No,https://example.test,WMI',
+        'Online,https://example.test,-2+3,Defender,4.18,"Enabled, UpToDate",2026-11-30,Yes,Yes,=1+1,WMI',
+        '"Unreachable","@SUM(1,2)",,,,,,,,,',
+    ]
+)
+
+
+def render(domain="corp.test", rows=(), wifi_rows=(), ood_rows=()):
+    return ProjectWorkbookDataUpdate._render_endpoint_metrics_workbook(
+        domain, list(rows), list(wifi_rows), list(ood_rows)
+    )
+
+
+def from_csv(domain="corp.test", text=ENDPOINT_CSV):
+    computers, systems_ood, wifi_count, error = ProjectWorkbookDataUpdate._parse_endpoint_csv(
+        SimpleUploadedFile("endpoint.csv", text.encode("utf-8"))
+    )
+    assert error is None, error
+    payload = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
+        domain, computers, systems_ood=systems_ood, wifi_count=wifi_count
+    )
+    return base64.b64decode(payload["xlsx_base64"])
+
+
+def book_of(content):
+    """The workbook as stored: openpyxl with formulas kept as formulas."""
+
+    return load_workbook(io.BytesIO(content), data_only=False)
+
+
+def cells(content, name):
+    return [list(row) for row in book_of(content)[name].iter_rows()]
+
+
+def values(content, name):
+    return [[cell.value for cell in row] for row in cells(content, name)]
+
+
+def xl_parts(content):
+    archive = zipfile.ZipFile(io.BytesIO(content))
+    return {name: archive.read(name).decode("utf-8") for name in archive.namelist() if name.startswith("xl/")}
+
+
+class EndpointWorkbookLiteralCellTests(SimpleTestCase):
+    """No cell of the endpoint workbook is a formula or a link."""
+
+    def assert_nothing_is_interpreted(self, content):
+        book = book_of(content)
+        for sheet in book.worksheets:
+            for row in sheet.iter_rows():
+                for cell in row:
+                    self.assertIsNone(cell.hyperlink, f"{sheet.title}!{cell.coordinate}")
+                    if isinstance(cell.value, str):
+                        self.assertEqual(cell.data_type, "s", f"{sheet.title}!{cell.coordinate}")
+        for part, xml in xl_parts(content).items():
+            self.assertNotIn("<f>", xml, part)
+            self.assertNotIn("<f ", xml, part)
+            self.assertNotIn("hyperlink", xml.lower(), part)
+
+    def test_text_from_the_uploaded_csv_is_written_as_text(self):
+        content = from_csv()
+        self.assert_nothing_is_interpreted(content)
+        self.assertEqual(book_of(content).sheetnames, ["corp.test", "WiFi", "OOD"])
+
+        domain_rows = values(content, "corp.test")
+        self.assertEqual(domain_rows[0], list(HEADERS))
+        written = {value for row in domain_rows[1:] for value in row}
+        for text in TRICKY:
+            self.assertIn(text, written)
+        self.assertIn(["Unreachable", "@SUM(1,2)"] + ["N/A"] * 9, domain_rows)
+
+        self.assertEqual(
+            sorted(values(content, "WiFi")[1:]),
+            sorted([["=1+1", "https://example.test"], ["https://example.test", "=1+1"]]),
+        )
+        self.assertEqual(values(content, "OOD"), [["Computer"], ["=1+1"]])
+
+    def test_every_tricky_value_is_a_string_cell_in_every_column(self):
+        rows = [[text] * len(HEADERS) for text in TRICKY]
+        content = render(rows=rows, wifi_rows=[[text, text] for text in TRICKY], ood_rows=[[text] for text in TRICKY])
+        self.assert_nothing_is_interpreted(content)
+        for name, width in (("corp.test", len(HEADERS)), ("WiFi", 2), ("OOD", 1)):
+            with self.subTest(sheet=name):
+                body = cells(content, name)[1:]
+                self.assertEqual([[cell.value for cell in row] for row in body], [[text] * width for text in TRICKY])
+                self.assertTrue(all(cell.data_type == "s" for row in body for cell in row))
+
+    def test_headers_are_string_cells(self):
+        content = render()
+        for name in ("corp.test", "WiFi", "OOD"):
+            header = cells(content, name)[0]
+            self.assertTrue(all(cell.data_type == "s" for cell in header), name)
+        self.assertEqual(values(content, "WiFi"), [["Computer", "SSID"]])
+
+    def test_numeric_counts_stay_numbers_and_digit_text_stays_text(self):
+        row = ["Online", "PC-01", "user1", "Defender", "4.18", "Enabled", "2026-11-30", 3, 2.5, "12", "WMI"]
+        content = render(rows=[row], ood_rows=[[7]])
+        body = cells(content, "corp.test")[1]
+        self.assertEqual((body[7].value, body[7].data_type), (3, "n"))
+        self.assertEqual((body[8].value, body[8].data_type), (2.5, "n"))
+        self.assertEqual((body[9].value, body[9].data_type), ("12", "s"))
+        self.assertEqual((body[4].value, body[4].data_type), ("4.18", "s"))
+        ood = cells(content, "OOD")[1][0]
+        self.assertEqual((ood.value, ood.data_type), (7, "n"))
+
+    def test_text_too_long_for_a_cell_is_cut_with_a_mark(self):
+        long_name = "u" * 40000
+        emoji = "\U0001f600" * 20000
+        content = render(rows=[["Online", "PC-01", long_name, emoji]], wifi_rows=[["PC-01", "=" + "s" * 40000]])
+        username, product = cells(content, "corp.test")[1][2:4]
+        for cell in (username, product):
+            self.assertEqual(cell.data_type, "s")
+            self.assertLessEqual(password_workbook.text_length(cell.value), password_workbook.MAX_CELL_CHARS)
+            self.assertRegex(cell.value, r" \[cut: \d+ more characters\]$")
+        kept = username.value.split(" [cut:")[0]
+        self.assertEqual(kept, "u" * len(kept))
+        self.assertIn(f"[cut: {40000 - len(kept)} more characters]", username.value)
+        # A character outside the BMP counts twice and is never split.
+        self.assertEqual(product.value.split(" [cut:")[0].strip("\U0001f600"), "")
+        ssid = cells(content, "WiFi")[1][1]
+        self.assertEqual(ssid.data_type, "s")
+        self.assertTrue(ssid.value.startswith("=sss"))
+        self.assertRegex(ssid.value, r" \[cut: \d+ more characters\]$")
+        self.assert_nothing_is_interpreted(content)
+
+    def test_text_that_fits_is_unchanged(self):
+        name = "n" * password_workbook.MAX_CELL_CHARS
+        content = render(rows=[["Online", name]])
+        self.assertEqual(values(content, "corp.test")[1][1], name)
+
+
+class EndpointWorkbookTabNameTests(SimpleTestCase):
+    """The tab named from the upload's domain is a valid sheet name no other tab has."""
+
+    def tabs(self, domain):
+        return book_of(render(domain=domain)).sheetnames
+
+    def test_a_domain_named_like_a_fixed_tab_gets_a_suffix_and_the_fixed_tabs_keep_their_names(self):
+        self.assertEqual(self.tabs("wifi"), ["wifi~2", "WiFi", "OOD"])
+        self.assertEqual(self.tabs("OOD"), ["OOD~2", "WiFi", "OOD"])
+
+    def test_characters_excel_refuses_are_replaced(self):
+        self.assertEqual(self.tabs("corp:test/[x]*?\\"), ["corp_test__x____", "WiFi", "OOD"])
+        self.assertEqual(self.tabs("corp\x01test\x1f"), ["corp_test_", "WiFi", "OOD"])
+        self.assertEqual(self.tabs("'quoted.test'"), ["quoted.test", "WiFi", "OOD"])
+
+    def test_a_long_domain_is_cut_to_the_sheet_name_limit(self):
+        self.assertEqual(self.tabs("a" * 40 + ".test")[0], "a" * 31)
+        # Excel counts UTF-16 code units: 15 of these fit in 31, 16 would not.
+        self.assertEqual(self.tabs("\U0001f600" * 20)[0], "\U0001f600" * 15)
+
+    def test_a_name_excel_reserves_or_an_empty_domain(self):
+        self.assertEqual(self.tabs("History")[0], "History~2")
+        self.assertEqual(self.tabs("")[0], "Endpoint")
+        self.assertEqual(self.tabs("'''")[0], "Sheet")
+
+    def test_every_tab_name_is_valid_and_unique(self):
+        for domain in ("wifi", "WIFI", "ood", "a" * 40, "\U0001f600" * 40, "x:" * 20, "History", "'a'"):
+            with self.subTest(domain=domain):
+                names = self.tabs(domain)
+                self.assertEqual(len(names), 3)
+                self.assertEqual(len({name.lower() for name in names}), 3)
+                for name in names:
+                    self.assertLessEqual(password_workbook.text_length(name), password_workbook.MAX_SHEET_NAME_CHARS)
+                    self.assertNotRegex(name, r"[\[\]:*?/\\\x00-\x1f]")
+                    self.assertFalse(name.startswith("'") or name.endswith("'"))
+
+
+class EndpointUploadWorkbookTests(TestCase):
+    """An endpoint CSV uploaded through the view stores a workbook of literal cells."""
+
+    LOGIN = "Synthetic-Test-Login-1"
+
+    def test_the_stored_workbook_is_literal_and_a_domain_excel_would_refuse_still_uploads(self):
+        manager = UserFactory(password=self.LOGIN, role="manager")
+        project = ProjectFactory()
+        client = Client()
+        self.assertTrue(client.login(username=manager.username, password=self.LOGIN))
+
+        response = client.post(
+            reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk}),
+            {
+                "domain": "corp:test",
+                "endpoint_csv": SimpleUploadedFile("endpoint.csv", ENDPOINT_CSV.encode("utf-8")),
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.content[:500])
+        project.refresh_from_db()
+        payload = project.data_artifacts["endpoint"]["metrics"]["corp:test"]
+        content = base64.b64decode(payload["xlsx_base64"])
+        self.assertEqual(book_of(content).sheetnames, ["corp_test", "WiFi", "OOD"])
+        written = {value for row in values(content, "corp_test")[1:] for value in row}
+        for text in TRICKY:
+            self.assertIn(text, written)
+        for part, xml in xl_parts(content).items():
+            self.assertNotIn("<f>", xml, part)
+            self.assertNotIn("<f ", xml, part)
+            self.assertNotIn("hyperlink", xml.lower(), part)

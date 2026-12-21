@@ -157,6 +157,7 @@ from ghostwriter.rolodex.data_parsers import (
     resolve_nexpose_requirement_artifact_key,
     summarize_nexpose_matrix_gaps,
     summarize_web_issue_matrix_gaps,
+    _write_literal_cell,
 )
 from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
@@ -241,7 +242,7 @@ from ghostwriter.rolodex.password_scope import (
     scope_password_summary,
     scope_password_workbook,
 )
-from ghostwriter.rolodex.password_workbook import render_password_workbook
+from ghostwriter.rolodex.password_workbook import _SheetNames, fit_cell_text, render_password_workbook
 from ghostwriter.rolodex.scoring.types import UploadSpec
 from ghostwriter.shepherd.models import History, ServerHistory, TransientServer
 from ghostwriter.reporting.models import RiskScoreRangeMapping
@@ -4628,14 +4629,30 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
     @staticmethod
     def _render_endpoint_metrics_workbook(
         domain: str,
-        rows: List[List[str]],
-        wifi_rows: List[List[str]],
-        ood_rows: List[List[str]],
+        rows: List[List[Any]],
+        wifi_rows: List[List[Any]],
+        ood_rows: List[List[Any]],
     ) -> Optional[bytes]:
-        """Create an XLSX workbook for endpoint metrics."""
+        """Create an XLSX workbook for endpoint metrics.
+
+        The cells hold text from the uploaded endpoint file (computer names, usernames,
+        SSIDs, security products and versions). Every cell is written as what it holds,
+        as in the password workbook: text such as ``=1+1`` stays text, never a formula,
+        and nothing becomes a hyperlink. Text longer than a cell may hold is cut with a
+        mark that says so, never silently. The domain tab is named from the file too, so
+        its name is made one Excel accepts and that no other tab has.
+        """
 
         buffer = io.BytesIO()
-        workbook = Workbook(buffer, {"in_memory": True})
+        workbook = Workbook(
+            buffer,
+            {
+                "in_memory": True,
+                "strings_to_formulas": False,
+                "strings_to_urls": False,
+                "strings_to_numbers": False,
+            },
+        )
 
         header_format = workbook.add_format(
             {"bold": True, "border": 1, "bg_color": "#0066CC", "font_color": "white"}
@@ -4645,10 +4662,14 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             {"text_wrap": True, "border": 1, "bg_color": "#99CCFF"}
         )
 
-        sheet_name = (domain or "Endpoint")[:31] or "Endpoint"
-        domain_sheet = workbook.add_worksheet(sheet_name)
-        wifi_sheet = workbook.add_worksheet("WiFi")
-        ood_sheet = workbook.add_worksheet("OOD")
+        # The fixed tabs keep their names; a domain tab that would repeat one of them
+        # gets a suffix instead.
+        names = _SheetNames()
+        wifi_name = names.claim("WiFi")
+        ood_name = names.claim("OOD")
+        domain_sheet = workbook.add_worksheet(names.claim(domain or "Endpoint"))
+        wifi_sheet = workbook.add_worksheet(wifi_name)
+        ood_sheet = workbook.add_worksheet(ood_name)
 
         domain_headers = [
             "Online_Status",
@@ -4666,20 +4687,24 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         wifi_headers = ["Computer", "SSID"]
         ood_headers = ["Computer"]
 
+        def _cell_value(value: Any) -> Any:
+            # Numbers and blanks are written as they are; anything else is text.
+            if value is None or isinstance(value, (bool, int, float)):
+                return value
+            return fit_cell_text(str(value))
+
         def _write_table(
-            worksheet: Worksheet, headers: list[str], data_rows: list[list[str]]
+            worksheet: Worksheet, headers: list[str], data_rows: list[list[Any]]
         ) -> None:
+            column_widths: list[int] = [len(header) for header in headers]
             for col, header in enumerate(headers):
-                worksheet.write(0, col, header, header_format)
+                _write_literal_cell(worksheet, 0, col, header, header_format)
 
             for row_index, row_values in enumerate(data_rows, start=1):
                 row_format = banded_text_format if row_index % 2 == 0 else text_format
                 for col, value in enumerate(row_values):
-                    worksheet.write(row_index, col, value, row_format)
-
-            column_widths: list[int] = [len(header) for header in headers]
-            for row_values in data_rows:
-                for col, value in enumerate(row_values):
+                    value = _cell_value(value)
+                    _write_literal_cell(worksheet, row_index, col, value, row_format)
                     if col >= len(column_widths):
                         column_widths.append(0)
                     column_widths[col] = max(column_widths[col], len(str(value)))

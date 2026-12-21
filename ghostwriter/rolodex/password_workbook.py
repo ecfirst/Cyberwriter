@@ -37,9 +37,13 @@ from ghostwriter.rolodex.password_scope import (
 
 # Excel's limit on the text of one cell, counted in UTF-16 code units.
 MAX_CELL_CHARS = 32767
+# Excel's limit on a sheet name, also counted in UTF-16 code units.
 MAX_SHEET_NAME_CHARS = 31
 OVERFLOW_HEADERS = ("NTLM Hash", "Username")
-_SHEET_NAME_FORBIDDEN = re.compile(r"[\[\]:*?/\\]")
+# What Excel refuses in a sheet name, and control characters, which would make the workbook XML unreadable.
+_SHEET_NAME_FORBIDDEN = re.compile(r"[\[\]:*?/\\\x00-\x1f]")
+# A name Excel keeps for itself.
+_RESERVED_SHEET_NAMES = frozenset({"history"})
 
 _RAW_HEADERS = (
     "Domain",
@@ -133,12 +137,12 @@ class _SheetNames:
 
     def claim(self, wanted: str) -> str:
         base = _SHEET_NAME_FORBIDDEN.sub("_", str(wanted or "")).strip("'") or "Sheet"
-        base = base[:MAX_SHEET_NAME_CHARS].strip("'") or "Sheet"
+        base = _prefix_within(base, MAX_SHEET_NAME_CHARS).strip("'") or "Sheet"
         name = base
         number = 2
-        while name.lower() in self._taken:
+        while name.lower() in self._taken or name.lower() in _RESERVED_SHEET_NAMES:
             suffix = f"~{number}"
-            name = base[: MAX_SHEET_NAME_CHARS - len(suffix)] + suffix
+            name = _prefix_within(base, MAX_SHEET_NAME_CHARS - len(suffix)) + suffix
             number += 1
         self._taken.add(name.lower())
         return name
