@@ -2018,6 +2018,7 @@ class Project(models.Model):
             build_ad_risk_contrib,
             build_project_artifacts,
             build_workbook_ad_attack_paths_response,
+            without_generated_attack_paths_keys,
             build_workbook_ad_response,
             build_workbook_dns_response,
             build_workbook_firewall_response,
@@ -2105,6 +2106,12 @@ class Project(models.Model):
             # finds the rows have moved on works the counts out again first
             # (``benchmark_results.refresh_projection``).
             artifacts[benchmark_results.STAMP_KEY] = benchmark_results.projection_stamp(self)
+
+        # Which rules the attack-path values below are worked out by, for both kinds of
+        # project: a reader finding an older mark rebuilds first (review CW-AD-02).
+        from ghostwriter.rolodex.ad_attack_paths_scoring import AAP_PROJECTION_KEY, AAP_PROJECTION_VERSION
+
+        artifacts[AAP_PROJECTION_KEY] = AAP_PROJECTION_VERSION
 
         for key in (
             "osint",
@@ -2701,15 +2708,16 @@ class Project(models.Model):
         workbook_attack_paths_response = build_workbook_ad_attack_paths_response(
             workbook_payload
         )
-        if workbook_attack_paths_response:
-            existing_attack_paths_section = existing_responses.get("ad_attack_paths")
-            combined_attack_paths_section = (
-                dict(existing_attack_paths_section)
-                if isinstance(existing_attack_paths_section, dict)
-                else {}
-            )
-            combined_attack_paths_section.update(workbook_attack_paths_response)
+        # What the rebuild works out replaces what an earlier rebuild left, so a metric or a
+        # domain taken away, the last one included, leaves nothing behind (review CW-AD-02).
+        combined_attack_paths_section = without_generated_attack_paths_keys(
+            existing_responses.get("ad_attack_paths")
+        )
+        combined_attack_paths_section.update(workbook_attack_paths_response or {})
+        if combined_attack_paths_section:
             existing_responses["ad_attack_paths"] = combined_attack_paths_section
+        else:
+            existing_responses.pop("ad_attack_paths", None)
 
         attack_paths_cap_section = existing_cap.get("ad_attack_paths")
         if isinstance(attack_paths_cap_section, dict):

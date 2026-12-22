@@ -944,7 +944,13 @@ class SupplementalDocumentBuilder:
                 base_filename = f"{self.client_name} Detailed Endpoint Findings.xlsx"
                 for idx, (domain, payload) in enumerate(metrics_map.items()):
                     workbook_bytes, source = endpoint_workbook_for_delivery(endpoint_artifacts, domain, payload)
+                    if source == "failed":
+                        # Its computers are kept and it could not be built: the bundle is not handed
+                        # over without it. Named by its domain only.
+                        self.failures.append(f"Endpoint workbook ({domain})")
+                        continue
                     if source not in ("current", "rebuilt") or not workbook_bytes:
+                        # Nothing it may be made from: the report checklist asks for the CSV again.
                         continue
                     if len(metrics_map) == 1:
                         filename = base_filename

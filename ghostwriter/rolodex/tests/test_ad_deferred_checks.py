@@ -8,6 +8,7 @@ UTF-16 with a byte-order mark, CRLF, distinguished names in ``Domain``,
 
 # Standard Libraries
 import json
+from unittest import mock
 
 # Django Imports
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -20,6 +21,8 @@ from ghostwriter.modules.linting_utils import LINTER_CONTEXT
 from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
 from ghostwriter.rolodex import ad_attack_paths_scoring as aap
 from ghostwriter.rolodex.data_parsers import ATTACK_PATHS_CAP_ISSUES, build_workbook_ad_attack_paths_response
+from ghostwriter.modules.custom_serializers import ProjectSerializer
+from ghostwriter.rolodex.models import Project, ProjectBusyError
 from ghostwriter.rolodex.scoring import attack_paths as attack_paths_option
 
 PASSWORD = "Synthetic-Test-Login-7"
@@ -376,7 +379,7 @@ class RunStatusTests(SimpleTestCase):
         self.assertEqual(set(aap.deferred_check_run_statuses("").values()), {None})
 
 
-class DeferredUploadTests(TestCase):
+class DeferredUploadCase(TestCase):
     """The five files through the project page, the rebuild, the report and the export."""
 
     @classmethod
@@ -412,6 +415,10 @@ class DeferredUploadTests(TestCase):
     def grade(self):
         self.project.refresh_from_db()
         return self.project.workbook_data["external_internal_grades"]["iam"]["ad_attack_paths"]
+
+
+class DeferredUploadTests(DeferredUploadCase):
+    """The five files through the project page, the rebuild, the report and the export."""
 
     def test_the_five_files_are_read_counted_scored_and_planned(self):
         self.upload_all()
@@ -655,6 +662,204 @@ class CapSeedTests(TestCase):
             aap.ATTACK_PATHS_NEW_CAP_ENTRIES["orphaned_admin_count"]["short_action"],
         )
         self.assertEqual(GeneralCapMapping.objects.count(), 6)
+
+
+class StoredPreWin2000CoherenceTests(SimpleTestCase):
+    """A D-1 row the upload would refuse says nothing when it was stored before the rule (review CW-AD-03)."""
+
+    EVERYONE_DASH = [DOMAIN_DN, "Everyone", "S-1-1-0", "Yes", "-"]
+    INFO_HIGH = [DOMAIN_DN, "Authenticated Users", "S-1-5-11", "Info", "High"]
+    VALID_YES = [DOMAIN_DN, "ANONYMOUS LOGON", "S-1-5-7", "Yes", "High"]
+    VALID_INFO = [DOMAIN_DN, "Authenticated Users", "S-1-5-11", "Info", "-"]
+
+    def rows(self, *rows):
+        return dict_rows(D1_HEADER, list(rows))
+
+    def test_an_incoherent_row_is_no_finding_and_raises_nothing(self):
+        for row in (self.EVERYONE_DASH, self.INFO_HIGH):
+            with self.subTest(row=row):
+                rows = self.rows(row)
+                self.assertIsNone(aap.score_pre_win2000_access(rows))
+                self.assertEqual((aap.count_pre_win2000_access(rows), aap.unknown_pre_win2000_access(rows)), (0, 1))
+                self.assertEqual(aap.score_ds_heuristics(dict_rows(D2_HEADER, D2_ROWS), rows), 5)
+                states = aap.deferred_report_states({"pre_win2000_access": rows})
+                self.assertEqual(states["pre_win2000_access_state"], "not read")
+
+    def test_valid_rows_keep_their_meaning_beside_an_incoherent_one(self):
+        mixed = self.rows(self.VALID_YES, self.EVERYONE_DASH)
+        self.assertEqual(aap.score_pre_win2000_access(mixed), 6)
+        self.assertEqual((aap.count_pre_win2000_access(mixed), aap.unknown_pre_win2000_access(mixed)), (1, 1))
+        self.assertEqual(aap.score_ds_heuristics(dict_rows(D2_HEADER, D2_ROWS), mixed), 6)
+        self.assertEqual(
+            aap.deferred_report_states({"pre_win2000_access": mixed})["pre_win2000_access_state"], "incomplete"
+        )
+        clear = self.rows(self.VALID_INFO, self.INFO_HIGH)
+        self.assertEqual(aap.score_pre_win2000_access(clear), 1)
+        self.assertEqual(
+            aap.deferred_report_states({"pre_win2000_access": clear})["pre_win2000_access_state"], "incomplete"
+        )
+        self.assertEqual(aap.score_pre_win2000_access(self.rows(self.VALID_INFO)), 1)
+
+    def test_upload_and_scoring_use_the_same_rule(self):
+        for row in (self.EVERYONE_DASH, self.INFO_HIGH, self.VALID_YES, self.VALID_INFO):
+            with self.subTest(row=row):
+                refused = aap.pre_win2000_access_rows_error(self.rows(row)) is not None
+                self.assertEqual(refused, not aap.pre_win2000_row_coherent(dict(zip(D1_HEADER, row))))
+
+
+class UnverifiedStateTests(SimpleTestCase):
+    def test_a_count_without_a_state_or_a_state_without_a_count_is_not_verified(self):
+        state = aap.deferred_report_state
+        self.assertEqual(state(0, None), "not verified")
+        self.assertEqual(state(3, ""), "not verified")
+        self.assertEqual(state(None, "complete"), "not verified")
+        self.assertEqual(state(None, "incomplete"), "not verified")
+        self.assertEqual(state(None, None), "not assessed")
+        self.assertEqual(state(2, "complete"), "complete")
+        self.assertEqual(aap.deferred_count_text(0, None), "not verified")
+
+    def test_a_legacy_workbook_entry_is_not_reported_as_complete(self):
+        workbook = {
+            "ad_attack_paths": {
+                "domains": [
+                    {
+                        "domain": DOMAIN,
+                        "acl_principal_members": 0,
+                        "acl_principal_members_unknown": 1,
+                        "ds_heuristics": 1,
+                    }
+                ]
+            }
+        }
+        report = build_workbook_ad_attack_paths_response(workbook)
+        self.assertEqual(report["acl_principal_members_count_str"], "not verified")
+        self.assertEqual(report["acl_principal_members_state_str"], "not verified")
+        self.assertFalse(report["acl_principal_members_total_complete"])
+        self.assertEqual(report["total_acl_principal_members_count_str"], "not assessed")
+        self.assertEqual(report["ds_heuristics_count_str"], "not verified")
+
+
+class ProjectionFreshnessTests(DeferredUploadCase):
+    """Values worked out by earlier rules are worked out again before a report reads them (review CW-AD-02)."""
+
+    def as_before_the_upgrade(self):
+        """The project as the previous version left it: D-5 unreadable, unqualified zeroes, no projection mark."""
+
+        self.upload_all()
+        self.project.refresh_from_db()
+        artifacts = dict(self.project.data_artifacts)
+        artifacts.pop(aap.AAP_PROJECTION_KEY)
+        artifacts["ad_attack_paths"][DOMAIN]["acl_principal_members"] = dict_rows(D5_HEADER, D5_ROWS[5:6])
+        workbook = json.loads(json.dumps(self.project.workbook_data))
+        entry = workbook["ad_attack_paths"]["domains"][0]
+        for key in list(entry):
+            if key.endswith("_state"):
+                entry.pop(key)
+        entry["acl_principal_members"] = 0
+        responses = json.loads(json.dumps(self.project.data_responses))
+        section = responses["ad_attack_paths"]
+        for key in list(section):
+            if "_state" in key or "_total_complete" in key or key.startswith("total_") and key.endswith("_count_str"):
+                section.pop(key)
+        section["acl_principal_members_count_str"] = "0"
+        section["total_acl_principal_members_count"] = 0
+        Project.objects.filter(pk=self.project.pk).update(
+            data_artifacts=artifacts, workbook_data=workbook, data_responses=responses
+        )
+        project = Project.objects.get(pk=self.project.pk)
+        self.assertFalse(aap.attack_paths_projection_current(project))
+        return project
+
+    def test_the_report_reads_values_worked_out_again_without_a_save(self):
+        project = self.as_before_the_upgrade()
+        data = ProjectSerializer(project).data
+        section = data["data_responses"]["ad_attack_paths"]
+        self.assertEqual(section["acl_principal_members_count_str"], "not read")
+        self.assertEqual(section["acl_principal_members_state_str"], "not read")
+        self.assertNotIn(aap.AAP_PROJECTION_KEY, data["data_artifacts"])
+        self.assertTrue(aap.attack_paths_projection_current(Project.objects.get(pk=self.project.pk)))
+
+    def test_when_they_cannot_be_worked_out_again_they_are_withheld_and_nothing_stored_changes(self):
+        project = self.as_before_the_upgrade()
+        kept = (project.workbook_data, project.data_artifacts, project.data_responses, project.cap)
+        with mock.patch.object(Project, "lock_for_data_update", side_effect=ProjectBusyError("x")):
+            data = ProjectSerializer(project).data
+            from ghostwriter.reporting.views2.report import ReportDetailView
+
+            missing = ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=self.project.pk))
+        section = data["data_responses"]["ad_attack_paths"]
+        for key in ("acl_principal_members", "pre_win2000_access", "ds_heuristics"):
+            self.assertEqual(section[f"{key}_count_str"], "not available")
+            self.assertEqual(section[f"total_{key}_count_str"], "not available")
+        self.assertEqual(section["pre_win2000_access_risk_string"], "")
+        entry = data["workbook_data"]["ad_attack_paths"]["domains"][0]
+        self.assertEqual((entry["pre_win2000_access"], entry["pre_win2000_access_state"]), (None, "not available"))
+        scores = data["workbook_data"]["external_internal_grades"]["iam"]["ad_attack_paths"]["metric_scores"]
+        self.assertEqual({scores[metric] for metric in aap.DEFERRED_REPORT_METRICS}, {None})
+        cap = data["cap"]["ad_attack_paths"]["ad_attack_paths_cap_map"][DOMAIN]
+        for metric in ("pre_win2000_access", "ds_heuristics", "operator_group_members", "orphaned_admin_count"):
+            self.assertNotIn(ATTACK_PATHS_CAP_ISSUES[metric], cap)
+        self.assertTrue(any(line.startswith("AD attack path results:") for line in missing), missing)
+        again = Project.objects.get(pk=self.project.pk)
+        self.assertEqual((again.workbook_data, again.data_artifacts, again.data_responses, again.cap), kept)
+
+    def test_a_tier_project_and_a_project_with_no_attack_paths(self):
+        self.assertFalse(Project.objects.get(pk=self.project.pk).is_ca_model)
+        self.assertTrue(aap.attack_paths_projection_current(ProjectFactory()))
+        project = self.as_before_the_upgrade()
+        ProjectSerializer(project).data
+        self.assertTrue(aap.attack_paths_projection_current(Project.objects.get(pk=self.project.pk)))
+
+    def test_removing_the_last_domain_leaves_nothing_of_it(self):
+        self.upload_all()
+        self.project.refresh_from_db()
+        responses = dict(self.project.data_responses)
+        responses["ad_attack_paths"] = dict(responses["ad_attack_paths"], entries=["kept by the analyst"])
+        workbook = dict(self.project.workbook_data)
+        workbook["ad_attack_paths"] = {"domains": []}
+        artifacts = dict(self.project.data_artifacts)
+        artifacts.pop("ad_attack_paths")
+        Project.objects.filter(pk=self.project.pk).update(
+            data_responses=responses, workbook_data=workbook, data_artifacts=artifacts
+        )
+        project = Project.objects.get(pk=self.project.pk)
+        project.rebuild_data_artifacts()
+        project.save()
+        project = Project.objects.get(pk=self.project.pk)
+        section = project.data_responses.get("ad_attack_paths") or {}
+        self.assertEqual(section, {"entries": ["kept by the analyst"]})
+        self.assertNotIn(DOMAIN, json.dumps(project.data_responses))
+        self.assertFalse((project.cap.get("ad_attack_paths") or {}).get("ad_attack_paths_cap_map"))
+        self.assertNotIn(DOMAIN, json.dumps(ProjectSerializer(project).data["data_responses"]))
+
+
+class AiReviewInputTests(TestCase):
+    def test_the_ai_is_given_qualified_counts(self):
+        from ghostwriter.rolodex import views as rolodex_views
+
+        project = ProjectFactory()
+        workbook = {
+            "ad_attack_paths": {
+                "domains": [
+                    {
+                        "domain": DOMAIN,
+                        "operator_group_members": 2,
+                        "operator_group_members_state": "incomplete",
+                        "ds_heuristics": 0,
+                        "ds_heuristics_state": "not read",
+                        "orphaned_admin_count": 0,
+                        "pre_win2000_access": None,
+                        "pre_win2000_access_state": "not assessed",
+                    }
+                ]
+            }
+        }
+        prompts = {"ad_attack_paths_rt": {"instruction": "Write about attack paths.", "footer": ""}}
+        prompt = rolodex_views._build_ai_review_prompt("ad_attack_paths", project, workbook, {}, prompt_texts=prompts)
+        self.assertIn('"Operator Group Members": "at least 2"', prompt)
+        self.assertIn('"dSHeuristics": "not read"', prompt)
+        self.assertIn('"Orphaned adminCount": "not verified"', prompt)
+        self.assertNotIn("Pre-Windows 2000 Access", prompt)
 
 
 class LintSampleTests(SimpleTestCase):

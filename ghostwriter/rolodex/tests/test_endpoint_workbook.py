@@ -349,13 +349,7 @@ class EndpointCacheDeliveryTests(TestCase):
         self.assertEqual(response.content, base64.b64decode(payload["xlsx_base64"]))
         self.assertEqual(list(self.client_files().values()), [response.content])
 
-    def test_without_the_computers_the_analyst_gets_it_named_as_stored_and_the_client_does_not(self):
-        self.store(self.legacy_payload(), computers=False)
-        response = self.download()
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, self.legacy)
-        self.assertIn("endpoint_data_corp (as stored at upload).xlsx", response["Content-Disposition"])
-        self.assertEqual(self.client_files(), {})
+    def missing(self):
         # Ghostwriter Libraries
         from ghostwriter.reporting.views2.report import ReportDetailView
         from ghostwriter.rolodex.models import Project
@@ -364,16 +358,56 @@ class EndpointCacheDeliveryTests(TestCase):
         scoping = dict(project.scoping or {})
         scoping["internal"] = dict(scoping.get("internal") or {}, selected=True, endpoint=True)
         Project.objects.filter(pk=project.pk).update(scoping=scoping)
-        missing = ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=project.pk))
+        return ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=project.pk))
+
+    def test_without_the_computers_the_older_workbook_is_served_to_nobody(self):
+        self.store(self.legacy_payload(), computers=False)
+        before = dict(self.project.data_artifacts)
+        response = self.download()
+        self.assertEqual(response.status_code, 302)
+        messages = [str(message) for message in response.wsgi_request._messages]
+        self.assertTrue(any("Upload the endpoint CSV for this domain again" in message for message in messages))
+        self.assertEqual(self.client_files(), {})
         self.assertIn(
             "Endpoint CSV for corp.test (upload it again: its stored workbook predates the current format and is "
             "not delivered)",
-            missing,
+            self.missing(),
+        )
+        # The older workbook is kept as it was.
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.data_artifacts, before)
+
+    def test_a_cache_that_decodes_but_is_no_workbook_is_built_again_or_refused(self):
+        payload = self.legacy_payload(b"not a zip at all")
+        payload["xlsx_renderer"] = 2
+        self.store(payload)
+        self.assert_literal(self.download().content)
+        self.store(dict(payload), computers=False)
+        self.assertEqual(self.download().status_code, 302)
+        self.assertEqual(self.client_files(), {})
+
+    def test_nothing_to_build_from_is_named_on_the_checklist(self):
+        self.store({"domain": "corp.test", "summary": {}, "xlsx_filename": "x.xlsx"}, computers=False)
+        self.assertIn(
+            "Endpoint CSV for corp.test (upload it again: no workbook can be made from what is stored)", self.missing()
         )
 
-    def test_a_rebuild_that_fails_does_not_fall_back_to_the_older_cache(self):
+    def test_the_checklist_builds_no_workbook(self):
         # Standard Libraries
         from unittest import mock
+
+        self.store(self.legacy_payload())
+        with mock.patch.object(ProjectWorkbookDataUpdate, "_build_endpoint_metrics_payload") as build:
+            missing = self.missing()
+        build.assert_not_called()
+        self.assertFalse([line for line in missing if "corp.test" in line and "upload it again" in line])
+
+    def test_a_rebuild_that_fails_does_not_fall_back_and_stops_the_bundle(self):
+        # Standard Libraries
+        from unittest import mock
+
+        # Ghostwriter Libraries
+        from ghostwriter.reporting.supplemental_export import SupplementalBuildError
 
         self.store(self.legacy_payload())
         with mock.patch.object(
@@ -381,7 +415,8 @@ class EndpointCacheDeliveryTests(TestCase):
         ):
             with mock.patch("ghostwriter.rolodex.views.logger") as log:
                 response = self.download()
-                files = self.client_files()
+                with self.assertRaises(SupplementalBuildError) as raised:
+                    self.client_files()
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(files, {})
+        self.assertEqual(raised.exception.documents, ["Endpoint workbook (corp.test)"])
         self.assertNotIn("cell text", str(log.error.call_args))

@@ -238,6 +238,14 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
             stored_workbook, stored_artifacts = getattr(project, "workbook_data", {}), project.data_artifacts
         else:
             stored_workbook, stored_artifacts = benchmark_results.withheld_projection(project)
+        # Attack-path values from earlier rules that the refresh could not work out again.
+        from ghostwriter.rolodex.ad_attack_paths_scoring import attack_paths_projection_current
+
+        if not attack_paths_projection_current(project):
+            missing.append(
+                "AD attack path results: the deferred checks could not be worked out again just now, so their counts "
+                "are left out of the report. Load the page again."
+            )
 
         scoping = normalize_project_scoping(getattr(project, "scoping", {}))
         workbook = normalize_workbook_payload(stored_workbook)
@@ -326,16 +334,22 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
                         missing.append(f"Endpoint CSV for {domain}")
             # A stored workbook written by an older renderer, with no computers kept to build it
             # again, is left out of the client's copy: the file has to be uploaded again.
+            # Read from what is stored, without building any workbook (review CW-EP-01).
             metrics_map = endpoint_artifacts.get("metrics") if isinstance(endpoint_artifacts, dict) else None
             if isinstance(metrics_map, dict):
-                from ghostwriter.rolodex.views import endpoint_workbook_for_delivery
+                from ghostwriter.rolodex.views import endpoint_workbook_status
 
                 for domain_key, payload in metrics_map.items():
-                    if endpoint_workbook_for_delivery(endpoint_artifacts, domain_key, payload)[1] == "stored":
-                        label = (payload.get("domain") if isinstance(payload, dict) else None) or domain_key
+                    status = endpoint_workbook_status(endpoint_artifacts, domain_key, payload)[0]
+                    label = (payload.get("domain") if isinstance(payload, dict) else None) or domain_key
+                    if status == "stored":
                         missing.append(
                             f"Endpoint CSV for {label} (upload it again: its stored workbook predates the current "
                             "format and is not delivered)"
+                        )
+                    elif status == "unavailable":
+                        missing.append(
+                            f"Endpoint CSV for {label} (upload it again: no workbook can be made from what is stored)"
                         )
 
         # The web application and firewall workbooks go to the client as generated. One written

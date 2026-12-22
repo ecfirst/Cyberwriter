@@ -3525,12 +3525,20 @@ def refresh_projection(project: Any) -> bool:
     worked out before the rows changed is not shown as the count.
     """
 
-    if projection_current(project):
+    # The attack-path values are worked out by the same rebuild: a project whose stored
+    # values come from earlier rules is brought up to date here too, whatever its kind
+    # (review CW-AD-02). Readers check them with ``attack_paths_projection_current``.
+    from ghostwriter.rolodex.ad_attack_paths_scoring import attack_paths_projection_current
+
+    def current() -> bool:
+        return projection_current(project) and attack_paths_projection_current(project)
+
+    if current():
         return True
     try:
         with transaction.atomic():
             project.lock_for_data_update()
-            if not projection_current(project):
+            if not current():
                 project.rebuild_data_artifacts(changed_file_ids=set())
     except Exception as exc:  # pylint: disable=broad-except
         # Named by its kind only: an error's text can hold a row's text.

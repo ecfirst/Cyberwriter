@@ -2654,7 +2654,6 @@ def _build_firewall_metrics_payload(
         # itself written to data_artifacts/Postgres. See
         # _persist_generated_workbook.
         metrics_payload["_xlsx_temp_path"] = workbook_temp_path
-        metrics_payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
 
     # Deliberately return the full payload, not just what a *stored*
     # data_artifacts needs -- Project.rebuild_data_artifacts() (models.py)
@@ -5086,7 +5085,6 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
         # itself written to data_artifacts/Postgres. See
         # _persist_generated_workbook.
         metrics_payload["_xlsx_temp_path"] = workbook_temp_path
-        metrics_payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
 
     # Deliberately return the full payload here, not just what a *stored*
     # data_artifacts needs -- Project.rebuild_data_artifacts() (models.py)
@@ -5161,6 +5159,56 @@ def scanner_workbook_stale(payload: Any) -> bool:
         isinstance(xlsx_ref, Mapping) and bool(xlsx_ref.get("artifact_file_id"))
     )
     return holds_workbook and payload.get("xlsx_renderer") != SCANNER_WORKBOOK_RENDERER
+
+
+def _record_stored_workbook(payload: Dict[str, Any], xlsx_info: Optional[Dict[str, Any]]) -> None:
+    """Note on a metrics payload whether its workbook was stored (review finding CW-SC-01).
+
+    Only a stored workbook is marked as written by the current renderer. One
+    that was made and could not be stored is marked pending: the next
+    rebuild makes it again, even one that changes no file.
+    """
+
+    if xlsx_info:
+        payload["xlsx"] = xlsx_info
+        payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
+        payload.pop("xlsx_pending", None)
+    else:
+        payload["xlsx_pending"] = True
+
+
+def scanner_workbook_needs_rebuild(project: Any, payload: Any) -> bool:
+    """Say whether a Nexpose metrics payload's workbook has to be made again on the next rebuild.
+
+    It does when it was written by an older renderer, when it was made and
+    could not be stored, or when the stored file it names is gone. A payload
+    with no workbook for any other reason (none could be made) is left as it
+    is, so a costly file is not parsed again on every save.
+    """
+
+    if not isinstance(payload, Mapping):
+        return False
+    if scanner_workbook_stale(payload) or payload.get("xlsx_pending"):
+        return True
+    xlsx_ref = payload.get("xlsx")
+    if not isinstance(xlsx_ref, Mapping) or not xlsx_ref.get("artifact_file_id"):
+        return False
+    artifact_file = (
+        apps.get_model("rolodex", "ProjectArtifactFile")
+        .objects.filter(project=project, pk=xlsx_ref["artifact_file_id"])
+        .first()
+    )
+    if artifact_file is None or not artifact_file.file:
+        return True
+    try:
+        return not artifact_file.file.storage.exists(artifact_file.file.name)
+    except Exception:  # pylint: disable=broad-except
+        return True
+
+
+PENDING_SCANNER_WORKBOOK_MESSAGE = (
+    "The {label} workbook was made but could not be stored. Save the Workbook tab to make it again, then download it."
+)
 
 
 STALE_SCANNER_WORKBOOK_MESSAGE = (
@@ -6917,7 +6965,8 @@ def build_project_artifacts(
             # A key whose stored workbook predates the current renderer is reparsed
             # too, so the workbook is made again (review finding CW-12).
             metrics_key = NEXPOSE_METRICS_KEY_MAP.get(key)
-            stale = bool(metrics_key) and scanner_workbook_stale(previous_artifacts.get(metrics_key))
+            # Also one whose workbook could not be stored or is gone (review CW-SC-01).
+            stale = bool(metrics_key) and scanner_workbook_needs_rebuild(project, previous_artifacts.get(metrics_key))
             if data_file.pk in changed_file_ids or stale:
                 dirty_nexpose_keys.add(key)
 
@@ -7268,8 +7317,7 @@ def build_project_artifacts(
                         xlsx_temp_path,
                         metrics_payload.get("xlsx_filename") or "nexpose_data.xlsx",
                     )
-                    if xlsx_info:
-                        metrics_payload["xlsx"] = xlsx_info
+                    _record_stored_workbook(metrics_payload, xlsx_info)
                 artifacts[metrics_key] = metrics_payload
         else:
             requirement_slug = (data_file.requirement_slug or "").strip()
@@ -7351,8 +7399,7 @@ def build_project_artifacts(
                 firewall_xlsx_temp_path,
                 firewall_metrics_payload.get("xlsx_filename") or "firewall_data.xlsx",
             )
-            if firewall_xlsx_info:
-                firewall_metrics_payload["xlsx"] = firewall_xlsx_info
+            _record_stored_workbook(firewall_metrics_payload, firewall_xlsx_info)
         artifacts["firewall_metrics"] = firewall_metrics_payload
         artifacts["firewall_vulnerabilities"] = _summarize_firewall_vulnerabilities(
             firewall_entries
@@ -7590,6 +7637,36 @@ def build_workbook_ad_response(workbook_data: Optional[Dict[str, Any]]) -> Dict[
     return response
 
 
+def without_generated_attack_paths_keys(section: Any) -> Dict[str, Any]:
+    """A stored Attack Paths report section without anything the rebuild works out.
+
+    The rebuild writes the domains, the per-metric counts, risk words and
+    states afresh each time. Clearing them first means a metric, a domain
+    or the last domain taken away leaves nothing of itself behind (review
+    CW-AD-02). Anything else the section holds is kept.
+    """
+
+    from ghostwriter.rolodex.ad_attack_paths_scoring import ACL_PRINCIPAL_COUNT_KEYS, ATTACK_PATHS_METRIC_KEYS
+
+    if not isinstance(section, dict):
+        return {}
+    keys = list(ATTACK_PATHS_METRIC_KEYS) + list(ACL_PRINCIPAL_COUNT_KEYS)
+    suffixes = (
+        "_string",
+        "_count_str",
+        "_risk_string",
+        "_risk_string_rt",
+        "_states",
+        "_state_str",
+        "_total_complete",
+    )
+    generated = {"domains_str"}
+    for key in keys:
+        generated.update(f"{key}{suffix}" for suffix in suffixes)
+        generated.update({f"total_{key}_count", f"total_{key}_count_str"})
+    return {name: value for name, value in section.items() if name not in generated}
+
+
 def build_workbook_ad_attack_paths_response(
     workbook_data: Optional[Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -7603,6 +7680,7 @@ def build_workbook_ad_attack_paths_response(
         STATE_INCOMPLETE,
         STATE_NOT_ASSESSED,
         deferred_count_text,
+        deferred_report_state,
     )
 
     if not isinstance(workbook_data, dict):
@@ -7639,9 +7717,8 @@ def build_workbook_ad_attack_paths_response(
             value = _coerce_int(entry.get(metric)) if isinstance(entry, dict) else None
             state_key = DEFERRED_REPORT_STATE_KEYS.get(metric)
             if state_key:
-                state = entry.get(state_key) if isinstance(entry, dict) else None
-                if not state:
-                    state = STATE_NOT_ASSESSED if value is None else STATE_COMPLETE
+                # A count with no state that says what it rests on is not verified (review CW-AD-02).
+                state = deferred_report_state(value, entry.get(state_key) if isinstance(entry, dict) else None)
                 metric_states[metric].append(state)
                 metric_counts[metric].append(deferred_count_text(value, state))
                 if state in (STATE_COMPLETE, STATE_INCOMPLETE):

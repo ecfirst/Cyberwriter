@@ -3,6 +3,7 @@
 # Standard Libraries
 import base64
 import binascii
+import zipfile
 import copy
 import csv
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -129,6 +130,12 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     ATTACK_PATHS_NEW_CSV_HEADER_MAP,
     ATTACK_PATHS_ROW_SET_CHECKS,
     DEFERRED_CHECK_LOG_KEYS,
+    DEFERRED_REPORT_STATE_KEYS,
+    STATE_NOT_ASSESSED,
+    attack_paths_projection_current,
+    deferred_count_text,
+    deferred_report_state,
+    withhold_deferred_values,
     ATTACK_PATHS_NEW_FREE_TEXT_HEADERS,
     ATTACK_PATHS_NEW_FILE_HINTS,
     ATTACK_PATHS_NEW_METRIC_LABELS,
@@ -145,6 +152,7 @@ from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported 
     render_prompt_text,
 )
 from ghostwriter.rolodex.data_parsers import (
+    PENDING_SCANNER_WORKBOOK_MESSAGE,
     STALE_SCANNER_WORKBOOK_MESSAGE,
     scanner_workbook_stale,
 )
@@ -838,6 +846,14 @@ def _build_ai_review_prompt(
                 labeled_entry: dict[str, Any] = {"Domain": domain_name}
                 for field, label in attack_paths_metric_labels:
                     value = entry.get(field)
+                    state_key = DEFERRED_REPORT_STATE_KEYS.get(field)
+                    if state_key:
+                        # A deferred check's count goes with what it rests on: "at least 2",
+                        # "not read", never a bare number that is not complete (review CW-AD-02).
+                        state = deferred_report_state(value, entry.get(state_key))
+                        if state != STATE_NOT_ASSESSED:
+                            labeled_entry[label] = deferred_count_text(value, state)
+                        continue
                     if value not in (None, ""):
                         labeled_entry[label] = value
                 attack_paths_domain_metrics.append(labeled_entry)
@@ -2201,6 +2217,9 @@ class ProjectAiReviewGenerate(RoleBasedAccessControlMixin, SingleObjectMixin, Vi
             if project.benchmark_counts_stale:
                 project.benchmark_platforms_held = benchmark_results.held_platforms(project)
             workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
+            if not attack_paths_projection_current(project):
+                # Attack-path values from earlier rules that could not be worked out again.
+                workbook = withhold_deferred_values(workbook, None, None)[0]
             artifacts = normalize_nexpose_artifacts_map(
                 getattr(project, "data_artifacts", {}) or {}
             )
@@ -7946,6 +7965,9 @@ class ProjectNexposeDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin,
         if scanner_workbook_stale(payload):
             messages.error(request, STALE_SCANNER_WORKBOOK_MESSAGE.format(label="Nexpose"))
             return HttpResponseRedirect(self.get_success_url(project))
+        if payload.get("xlsx_pending"):
+            messages.error(request, PENDING_SCANNER_WORKBOOK_MESSAGE.format(label="Nexpose"))
+            return HttpResponseRedirect(self.get_success_url(project))
 
         filename = payload.get("xlsx_filename") or "nexpose_data.xlsx"
         content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -8039,20 +8061,31 @@ class ProjectWebDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin, Vie
         return response
 
 
-def endpoint_workbook_for_delivery(
-    endpoint_artifacts: Any, domain_key: str, payload: Any
-) -> Tuple[Optional[bytes], str]:
-    """Return a domain's endpoint workbook as it may be delivered, and where it came from.
+def _is_workbook_bytes(content: Any) -> bool:
+    """Say whether bytes are an XLSX package at all: a ZIP holding a workbook part. Cheap: nothing is parsed."""
 
-    ``current``: the cached workbook, written by the current renderer.
-    ``rebuilt``: the cache was written by an older renderer (or cannot be
-    read), so the workbook is built again from the stored computers. Nothing
-    is saved: a download never writes the project.
-    ``stored``: only an older cached workbook is kept, with no computers to
-    build it from. The analyst may download it, named as such; the client's
-    copy leaves it out.
-    ``failed``: building it again failed. The older cache is not served in
-    its place. ``unavailable``: there is nothing to deliver.
+    if not isinstance(content, (bytes, bytearray)) or not content:
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = set(archive.namelist())
+    except (zipfile.BadZipFile, ValueError, OSError):
+        return False
+    return "[Content_Types].xml" in names and "xl/workbook.xml" in names
+
+
+def endpoint_workbook_status(
+    endpoint_artifacts: Any, domain_key: str, payload: Any
+) -> Tuple[str, Optional[bytes], Optional[Mapping]]:
+    """Say how a domain's endpoint workbook can be delivered, without building it.
+
+    ``current``: the cached workbook was written by the current renderer and
+    is a workbook (its bytes come with it). ``rebuildable``: the cache is
+    older, unreadable or not a workbook, and the computers it is made from
+    are kept (the record comes with it). ``stored``: only an older cached
+    workbook is kept, with no computers to build it from: it is never
+    delivered, and the CSV has to be uploaded again. ``unavailable``: there
+    is nothing to build it from at all.
     """
 
     payload = payload if isinstance(payload, Mapping) else {}
@@ -8063,33 +8096,61 @@ def endpoint_workbook_for_delivery(
             stored_bytes = base64.b64decode(workbook_b64)
         except (ValueError, binascii.Error, TypeError):
             stored_bytes = None
-    if stored_bytes and payload.get("xlsx_renderer") == ENDPOINT_WORKBOOK_RENDERER:
-        return stored_bytes, "current"
+    if payload.get("xlsx_renderer") == ENDPOINT_WORKBOOK_RENDERER and _is_workbook_bytes(stored_bytes):
+        return "current", stored_bytes, None
 
     key = str(domain_key or "").strip().lower()
     records = endpoint_artifacts.get("domains") if isinstance(endpoint_artifacts, Mapping) else None
     for record in records if isinstance(records, list) else []:
         if not isinstance(record, Mapping) or not isinstance(record.get("computers"), list):
             continue
-        record_domain = str(record.get("domain") or record.get("name") or "").strip()
-        if record_domain.lower() != key:
-            continue
-        try:
-            rebuilt = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
-                record_domain,
-                record.get("computers") or [],
-                systems_ood=record.get("systems_ood"),
-                wifi_count=record.get("open_wifi"),
-                file_name=record.get("file_name"),
-            )
-            return base64.b64decode(rebuilt["xlsx_base64"]), "rebuilt"
-        except Exception as exc:  # pragma: no cover - defensive guard
-            # The type only: the message could quote a cell of the file.
-            logger.error("Unable to build the endpoint workbook: %s", type(exc).__name__)
-            return None, "failed"
+        if str(record.get("domain") or record.get("name") or "").strip().lower() == key:
+            return "rebuildable", None, record
     if stored_bytes:
-        return stored_bytes, "stored"
-    return None, "unavailable"
+        return "stored", None, None
+    return "unavailable", None, None
+
+
+def endpoint_workbook_for_delivery(
+    endpoint_artifacts: Any, domain_key: str, payload: Any
+) -> Tuple[Optional[bytes], str]:
+    """Return a domain's endpoint workbook as it may be delivered, and how it was obtained.
+
+    ``current``: the cached workbook. ``rebuilt``: built again from the
+    stored computers (review CW-EP-01); nothing is saved, a download never
+    writes the project. ``failed``: building it again failed, and nothing is
+    delivered in its place. ``stored`` and ``unavailable`` (see
+    :func:`endpoint_workbook_status`): nothing is delivered, to the analyst
+    or the client. An older workbook is never served, however it is named.
+    """
+
+    status, content, record = endpoint_workbook_status(endpoint_artifacts, domain_key, payload)
+    if status == "current":
+        return content, "current"
+    if status != "rebuildable":
+        return None, status
+    try:
+        rebuilt = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
+            str(record.get("domain") or record.get("name") or "").strip(),
+            record.get("computers") or [],
+            systems_ood=record.get("systems_ood"),
+            wifi_count=record.get("open_wifi"),
+            file_name=record.get("file_name"),
+        )
+        content = base64.b64decode(rebuilt["xlsx_base64"])
+    except Exception as exc:  # pylint: disable=broad-except
+        # The type only: the message could quote a cell of the file.
+        logger.error("Unable to build the endpoint workbook: %s", type(exc).__name__)
+        return None, "failed"
+    if not _is_workbook_bytes(content):
+        return None, "failed"
+    return content, "rebuilt"
+
+
+ENDPOINT_STORED_ONLY_MESSAGE = (
+    "This endpoint workbook was made before every cell was written as plain text, and the computers it was made "
+    "from are not kept, so it is not served. Upload the endpoint CSV for this domain again."
+)
 
 
 class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin, View):
@@ -8180,6 +8241,11 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
         if source == "failed":
             messages.error(request, "Unable to build the endpoint data file.")
             return HttpResponseRedirect(self.get_success_url(project))
+        if source == "stored":
+            # Only a workbook written by an older renderer is kept, with no computers to build
+            # it again. It is never served: it may hold formulas or links (review CW-EP-01).
+            messages.error(request, ENDPOINT_STORED_ONLY_MESSAGE)
+            return HttpResponseRedirect(self.get_success_url(project))
         if not workbook_bytes:
             messages.error(request, "The endpoint data file is not available for download yet.")
             return HttpResponseRedirect(self.get_success_url(project))
@@ -8188,13 +8254,7 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             workbook_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        filename = payload.get("xlsx_filename") or "endpoint_data.xlsx"
-        if source == "stored":
-            # Only a workbook written by an older renderer is kept, with no computers to
-            # build it again: served as that, and named so. It is never sent to the client.
-            stem = filename[:-5] if filename.lower().endswith(".xlsx") else filename
-            filename = f"{stem} (as stored at upload).xlsx"
-        add_content_disposition_header(response, filename)
+        add_content_disposition_header(response, payload.get("xlsx_filename") or "endpoint_data.xlsx")
         return response
 
 
@@ -8222,6 +8282,9 @@ class ProjectFirewallDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             return HttpResponseRedirect(self.get_success_url(project))
         if scanner_workbook_stale(payload):
             messages.error(request, STALE_SCANNER_WORKBOOK_MESSAGE.format(label="firewall"))
+            return HttpResponseRedirect(self.get_success_url(project))
+        if payload.get("xlsx_pending"):
+            messages.error(request, PENDING_SCANNER_WORKBOOK_MESSAGE.format(label="firewall"))
             return HttpResponseRedirect(self.get_success_url(project))
 
         filename = payload.get("xlsx_filename") or "firewall_data.xlsx"

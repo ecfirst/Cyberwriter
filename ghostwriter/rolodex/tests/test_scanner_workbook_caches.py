@@ -106,18 +106,28 @@ def discard_temp_path(payload):
 
 
 class RendererMarkTests(SimpleTestCase):
-    def test_each_renderer_marks_the_workbook_it_writes(self):
+    def test_the_web_workbook_is_marked_when_made_and_the_file_backed_ones_only_once_stored(self):
         web = data_parsers._build_web_metrics_payload(WEB_FINDINGS)
         firewall = data_parsers._build_firewall_metrics_payload(FIREWALL_FINDINGS)
         nexpose = data_parsers._build_nexpose_metrics_payload(
             [{"Asset IP Address": "10.0.0.1", "Vulnerability Title": "Old Patch", "Vulnerability Severity Level": 9}]
         )
         try:
-            for payload in (web, firewall, nexpose):
-                self.assertEqual(payload["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+            self.assertEqual(web["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+            # Made, not yet stored: no mark (review CW-SC-01).
+            for payload in (firewall, nexpose):
+                self.assertIn("_xlsx_temp_path", payload)
+                self.assertNotIn("xlsx_renderer", payload)
         finally:
             discard_temp_path(firewall)
             discard_temp_path(nexpose)
+        stored, failed = {}, {}
+        data_parsers._record_stored_workbook(stored, {"artifact_file_id": 7})
+        data_parsers._record_stored_workbook(failed, None)
+        self.assertEqual(
+            stored, {"xlsx": {"artifact_file_id": 7}, "xlsx_renderer": data_parsers.SCANNER_WORKBOOK_RENDERER}
+        )
+        self.assertEqual(failed, {"xlsx_pending": True})
 
     def test_what_counts_as_stale(self):
         stale = data_parsers.scanner_workbook_stale
@@ -207,6 +217,20 @@ class StaleClientExportTests(TestCase):
         self.assertFalse([line for line in missing if "predates" in line])
 
 
+class PendingDownloadTests(TestCase):
+    def test_a_workbook_that_could_not_be_stored_says_so(self):
+        manager = UserFactory(password=LOGIN, role="manager")
+        project = ProjectFactory()
+        project.data_artifacts = {"firewall_metrics": {"summary": {}, "xlsx_pending": True}}
+        project.save(update_fields=["data_artifacts"])
+        http = Client()
+        self.assertTrue(http.login(username=manager.username, password=LOGIN))
+        response = http.get(reverse("rolodex:project_firewall_data_download", kwargs={"pk": project.pk}))
+        self.assertEqual(response.status_code, 302)
+        messages = [str(message) for message in response.wsgi_request._messages]
+        self.assertTrue(any("could not be stored" in message for message in messages), messages)
+
+
 class StaleNexposeRebuildTests(TestCase):
     """The next rebuild reparses a stale Nexpose key and makes its workbook again."""
 
@@ -256,4 +280,45 @@ class StaleNexposeRebuildTests(TestCase):
             self.project.rebuild_data_artifacts(changed_file_ids=set())
         built.assert_called_once()
         self.assertFalse(data_parsers.scanner_workbook_stale(self.metrics()))
+        assert_literal(self, self.workbook())
+
+    def rebuild_counting_parses(self):
+        with mock.patch.object(
+            data_parsers, "_build_nexpose_metrics_payload", wraps=data_parsers._build_nexpose_metrics_payload
+        ) as built:
+            self.project.rebuild_data_artifacts(changed_file_ids=set())
+        self.project.refresh_from_db()
+        return built.call_count
+
+    def test_an_upgrade_whose_workbook_cannot_be_stored_is_retried_on_the_next_save(self):
+        # Stale, as before CW-12.
+        artifacts = dict(self.project.data_artifacts)
+        metrics = dict(artifacts["internal_nexpose_metrics"])
+        metrics.pop("xlsx_renderer")
+        artifacts["internal_nexpose_metrics"] = metrics
+        Project.objects.filter(pk=self.project.pk).update(data_artifacts=artifacts)
+        self.project.refresh_from_db()
+        # The first save makes the workbook again and cannot store it.
+        with mock.patch.object(data_parsers, "_persist_generated_workbook", return_value=None):
+            self.assertEqual(self.rebuild_counting_parses(), 1)
+        pending = self.metrics()
+        self.assertTrue(pending["xlsx_pending"])
+        self.assertNotIn("xlsx_renderer", pending)
+        self.assertNotIn("xlsx", pending)
+        # The next save, which changes no file, tries again and succeeds.
+        self.assertEqual(self.rebuild_counting_parses(), 1)
+        current = self.metrics()
+        self.assertNotIn("xlsx_pending", current)
+        self.assertEqual(current["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+        assert_literal(self, self.workbook())
+        # And once current, a save that changes no file parses nothing.
+        self.assertEqual(self.rebuild_counting_parses(), 0)
+
+    def test_a_workbook_whose_stored_file_is_gone_is_made_again(self):
+        artifact_file = ProjectArtifactFile.objects.get(pk=self.metrics()["xlsx"]["artifact_file_id"])
+        artifact_file.file.delete(save=True)
+        self.assertEqual(self.rebuild_counting_parses(), 1)
+        assert_literal(self, self.workbook())
+        ProjectArtifactFile.objects.filter(pk=self.metrics()["xlsx"]["artifact_file_id"]).delete()
+        self.assertEqual(self.rebuild_counting_parses(), 1)
         assert_literal(self, self.workbook())

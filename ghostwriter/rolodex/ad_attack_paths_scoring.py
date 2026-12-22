@@ -1136,18 +1136,42 @@ def _score_of_findings(rows: Sequence[Mapping[str, Any]], best: int) -> Optional
 # Anonymous Logon and Everyone only; Authenticated Users is ``Info``.
 
 
+def pre_win2000_row_coherent(row: Any) -> bool:
+    """Say whether a row's Finding and Severity agree: the script writes High with Yes and - otherwise.
+
+    One rule for the upload, the counts, the score, the report state and the
+    dSHeuristics pairing (review CW-AD-03). A row that breaks it says
+    nothing, whenever it was uploaded: it is unread, never a finding.
+    """
+
+    return _yes(row, "Finding") == (_lower(row, "Severity") == "high")
+
+
+def _pre_win2000_yes_rows(rows: Optional[Sequence[Mapping[str, Any]]]) -> List[Mapping[str, Any]]:
+    """The rows that are findings: ``Yes`` with High."""
+
+    return [row for row in rows or [] if _yes(row, "Finding") and pre_win2000_row_coherent(row)]
+
+
 def count_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> int:
-    return len(_finding_yes_rows(rows))
+    return len(_pre_win2000_yes_rows(rows))
 
 
 def unknown_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> int:
-    return _finding_unknown_rows(rows)
+    """The rows that say nothing: a Finding the script does not write, or a Finding and Severity that disagree."""
+
+    return sum(1 for row in rows or [] if _finding_unread(row) or not pre_win2000_row_coherent(row))
 
 
 def score_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> Optional[int]:
     if not rows:
         return 1
-    return _score_of_findings(rows, 6 if _finding_yes_rows(rows) else 1)
+    if _pre_win2000_yes_rows(rows):
+        return 6
+    # A 1 needs a readable "no finding"; rows that only disagree with themselves say nothing.
+    if any(_finding_clear(row) and pre_win2000_row_coherent(row) for row in rows):
+        return 1
+    return None
 
 
 # D-2 dSHeuristics. Forest-wide: the same one-row file is uploaded under
@@ -1199,7 +1223,7 @@ def score_ds_heuristics(
 
     observation = ds_heuristics_observation(rows)
     if observation == _DS_ALLOWED:
-        return 6 if _finding_yes_rows(pre_win2000_rows or []) else 5
+        return 6 if _pre_win2000_yes_rows(pre_win2000_rows) else 5
     if observation == _DS_BLOCKED:
         return 1
     return None
@@ -1226,7 +1250,7 @@ def pre_win2000_access_rows_error(rows: Sequence[Mapping[str, Any]]) -> Optional
     """Why an uploaded Pre-Windows 2000 Access file is refused, or ``None``: Finding and Severity must agree."""
 
     for index, row in enumerate(rows or [], start=2):
-        if _yes(row, "Finding") != (_lower(row, "Severity") == "high"):
+        if not pre_win2000_row_coherent(row):
             return (
                 f"Row {index} of this Pre-Windows 2000 Access file has a Finding and a Severity that do not agree. "
                 "The script writes High with Yes and - with every other Finding."
@@ -1391,6 +1415,12 @@ STATE_SKIPPED = "skipped"
 STATE_NOT_READ = "not read"
 STATE_INCOMPLETE = "incomplete"
 STATE_COMPLETE = "complete"
+# A count stored with no state that says what it rests on (worked out before states existed),
+# or a state that says complete with no count: never taken for a complete count.
+STATE_UNVERIFIED = "not verified"
+# The stored values were worked out by an earlier version and could not be worked out again
+# just now: withheld rather than shown (review CW-AD-02).
+STATE_UNAVAILABLE = "not available"
 _DEFERRED_SCORERS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], Optional[int]]] = {
     "pre_win2000_access": score_pre_win2000_access,
     "ds_heuristics": score_ds_heuristics,
@@ -1460,17 +1490,109 @@ DEFERRED_REPORT_STATE_KEYS: Dict[str, str] = {
 }
 
 
+def deferred_report_state(value: Any, state: Any) -> str:
+    """The state a stored count and state come to.
+
+    A count with no state, or a complete or incomplete state with no count,
+    is ``not verified``: neither is taken for a count (review CW-AD-02).
+    """
+
+    has_count = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not state:
+        return STATE_UNVERIFIED if has_count else STATE_NOT_ASSESSED
+    if state in (STATE_COMPLETE, STATE_INCOMPLETE) and not has_count:
+        return STATE_UNVERIFIED
+    return str(state)
+
+
 def deferred_count_text(value: Any, state: Any) -> str:
     """A deferred check's count as a report may print it: a number only when it is complete."""
 
+    state = deferred_report_state(value, state)
     count = safe_int(value, 0) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
     if state == STATE_COMPLETE:
         return str(count)
     if state == STATE_INCOMPLETE:
         return f"at least {count}"
-    if state in (STATE_SKIPPED, STATE_NOT_READ):
+    if state in (STATE_SKIPPED, STATE_NOT_READ, STATE_UNVERIFIED, STATE_UNAVAILABLE):
         return str(state)
     return STATE_NOT_ASSESSED
+
+
+# Which rules the stored attack-path values were worked out by. The rebuild stores it
+# beside them; a project whose values come from an earlier version is rebuilt before a
+# report or a page reads them, and its deferred values are withheld when that fails.
+AAP_PROJECTION_KEY = "ad_attack_paths_projection"
+AAP_PROJECTION_VERSION = 2
+
+
+def attack_paths_projection_current(project: Any) -> bool:
+    """Whether the project's stored attack-path values were worked out by the current rules."""
+
+    artifacts = getattr(project, "data_artifacts", None)
+    artifacts = artifacts if isinstance(artifacts, Mapping) else {}
+    workbook = getattr(project, "workbook_data", None)
+    area = workbook.get("ad_attack_paths") if isinstance(workbook, Mapping) else None
+    responses = getattr(project, "data_responses", None)
+    holds = (
+        (isinstance(area, Mapping) and bool(area.get("domains")))
+        or bool(artifacts.get("ad_attack_paths"))
+        or (isinstance(responses, Mapping) and bool(responses.get("ad_attack_paths")))
+    )
+    return not holds or artifacts.get(AAP_PROJECTION_KEY) == AAP_PROJECTION_VERSION
+
+
+def withhold_deferred_values(workbook: Any, responses: Any, cap: Any) -> tuple:
+    """Return copies of the workbook data, report responses and CAP without the deferred checks' values.
+
+    For a request on which values worked out by earlier rules could not be
+    worked out again. Each deferred count, state and score is shown as
+    ``not available``, and their CAP entries are left out. Nothing stored is
+    changed, and nothing else is touched.
+    """
+
+    import copy
+
+    workbook = copy.deepcopy(workbook) if isinstance(workbook, Mapping) else workbook
+    responses = copy.deepcopy(responses) if isinstance(responses, Mapping) else responses
+    cap = copy.deepcopy(cap) if isinstance(cap, Mapping) else cap
+
+    area = workbook.get("ad_attack_paths") if isinstance(workbook, dict) else None
+    for entry in (area.get("domains") or []) if isinstance(area, dict) else []:
+        if not isinstance(entry, dict):
+            continue
+        for key, state_key in DEFERRED_REPORT_STATE_KEYS.items():
+            entry[key] = None
+            entry[state_key] = STATE_UNAVAILABLE
+    grades = workbook.get("external_internal_grades") if isinstance(workbook, dict) else None
+    grade = (grades.get("iam") or {}).get("ad_attack_paths") if isinstance(grades, dict) else None
+    if isinstance(grade, dict) and isinstance(grade.get("metric_scores"), dict):
+        for metric in DEFERRED_REPORT_METRICS:
+            grade["metric_scores"][metric] = None
+
+    section = responses.get("ad_attack_paths") if isinstance(responses, dict) else None
+    if isinstance(section, dict):
+        for key in DEFERRED_REPORT_STATE_KEYS:
+            section[f"{key}_string"] = STATE_UNAVAILABLE
+            section[f"{key}_count_str"] = STATE_UNAVAILABLE
+            section[f"{key}_states"] = []
+            section[f"{key}_state_str"] = STATE_UNAVAILABLE
+            section[f"{key}_total_complete"] = False
+            section[f"total_{key}_count"] = None
+            section[f"total_{key}_count_str"] = STATE_UNAVAILABLE
+        for metric in DEFERRED_REPORT_METRICS:
+            section[f"{metric}_risk_string"] = ""
+            section.pop(f"{metric}_risk_string_rt", None)
+
+    withheld_keys = (*DEFERRED_REPORT_METRICS, "acl_principal_members")
+    issues = {ATTACK_PATHS_NEW_CAP_ENTRIES[key]["issue"] for key in withheld_keys}
+    cap_section = cap.get("ad_attack_paths") if isinstance(cap, dict) else None
+    cap_map = cap_section.get("ad_attack_paths_cap_map") if isinstance(cap_section, dict) else None
+    if isinstance(cap_map, dict):
+        for domain, domain_issues in list(cap_map.items()):
+            if isinstance(domain_issues, dict):
+                cap_map[domain] = {issue: entry for issue, entry in domain_issues.items() if issue not in issues}
+    return workbook, responses, cap
 
 
 # How each check's run went, from the ``Attack Path Counts:`` section of the

@@ -18,6 +18,7 @@ from ghostwriter.modules.custom_serializers import (
     INTELLIGENCE_RESPONSE_KEYS,
     ReportDataSerializer,
 )
+from ghostwriter.rolodex.ad_attack_paths_scoring import AAP_PROJECTION_KEY, AAP_PROJECTION_VERSION
 
 logging.disable(logging.CRITICAL)
 
@@ -780,7 +781,10 @@ class ProjectSerializerDataResponsesTests(TestCase):
             }
         }
         self.project.workbook_data = {}
-        self.project.save(update_fields=["workbook_data", "data_responses"])
+        # Written by a rebuild under the current rules: read as it is. A section stored by
+        # earlier rules is worked out again first (test_ad_deferred_checks, review CW-AD-02).
+        self.project.data_artifacts = {AAP_PROJECTION_KEY: AAP_PROJECTION_VERSION}
+        self.project.save(update_fields=["workbook_data", "data_responses", "data_artifacts"])
         self.project.refresh_from_db()
 
         serializer = FullProjectSerializer(self.project)

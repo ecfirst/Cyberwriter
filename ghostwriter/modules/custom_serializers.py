@@ -40,7 +40,12 @@ from ghostwriter.reporting.models import (
     RiskScoreRangeMapping,
     Severity,
 )
-from ghostwriter.rolodex.ad_attack_paths_scoring import ATTACK_PATHS_METRIC_KEYS
+from ghostwriter.rolodex.ad_attack_paths_scoring import (
+    AAP_PROJECTION_KEY,
+    ATTACK_PATHS_METRIC_KEYS,
+    attack_paths_projection_current,
+    withhold_deferred_values,
+)
 from ghostwriter.rolodex.ca_report_context import build_ca_report_context
 from ghostwriter.rolodex.data_parsers import (
     build_ad_risk_contrib,
@@ -793,8 +798,9 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         data = super().to_representation(instance)
         if isinstance(data.get("data_artifacts"), dict):
             data["data_artifacts"] = normalize_nexpose_artifacts_map(data["data_artifacts"])
-            # A mark for the application, of no use to a report.
+            # Marks for the application, of no use to a report.
             data["data_artifacts"].pop(benchmark_results.STAMP_KEY, None)
+            data["data_artifacts"].pop(AAP_PROJECTION_KEY, None)
         raw_responses = instance.data_responses or {}
         workbook_data = instance.workbook_data or {}
         # Hash cracking out of scope: its stored answers are not results of
@@ -852,6 +858,12 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             password_section = data["data_responses"].get("password")
             if isinstance(password_section, dict):
                 data["data_responses"]["password"] = scope_password_summary(password_section, False)
+        # Attack-path values worked out by earlier rules, which the refresh above could not
+        # work out again: the deferred checks' values are withheld, never shown as current.
+        if not attack_paths_projection_current(instance):
+            data["workbook_data"], data["data_responses"], data["cap"] = withhold_deferred_values(
+                data.get("workbook_data"), data.get("data_responses"), data.get("cap")
+            )
         self._apply_share_path_masking(data)
         self._apply_dns_report_values(data)
         self._apply_sample_buckets(data)
