@@ -320,21 +320,165 @@ class ProcessedPasswordCsvTests(SimpleTestCase):
                 self.assertEqual(sheet_rows(content, "duplicates-lab.test"), [HEADERS] + EXPECTED_LAB)
                 self.assertNotIn("duplicates-single.test", sheet_names(content))
 
-    def test_a_stored_list_is_read_only_for_a_domain_whose_rows_are_not_kept(self):
+    def test_a_stored_list_is_read_only_for_a_domain_whose_rows_are_not_kept_and_is_marked_unverified(self):
         domains = {
             "kept.test": {
                 "domain": "kept.test",
                 "duplicates": [
-                    {"NTLM Hash": HASH_LAB, "NTLM Password": "Not Cracked", "Count": 2, "Usernames": "a; b"}
+                    {"NTLM Hash": HASH_LAB.upper(), "NTLM Password": "Not Cracked", "Count": 2, "Usernames": "a; b"}
                 ],
             },
             "old.test": {"domain": "old.test", "duplicates": [{"NTLM Password": "Synthetic-Pass-1", "Count": 3}]},
+            "empty.test": {"domain": "empty.test", "duplicates": []},
         }
         rows = [{"Domain": "other.test", "Username": "x", "NTLM Hash": HASH_ONCE}]
-        content = password_workbook.render_password_workbook(rows, domains, include_ntlm_state=True)
-        self.assertEqual(sheet_rows(content, "duplicates-kept.test"), [HEADERS, [HASH_LAB, "Not Cracked", 2, "a; b"]])
-        # An older entry is no group by hash, and nothing is made up from it.
-        self.assertNotIn("duplicates-old.test", sheet_names(content))
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                content = render({"raw": rows, "domains": domains})
+                self.assertEqual(
+                    sheet_rows(content, "duplicates-kept.test"),
+                    [
+                        HEADERS,
+                        [HASH_LAB, "Not Cracked", 2, "a; b"],
+                        [None, None, None, None],
+                        [password_workbook.UNVERIFIED_SUMMARY_NOTE, None, None, None],
+                    ],
+                )
+                # An older entry, or an older empty list, says nothing either way: the tab says so.
+                for domain in ("old.test", "empty.test"):
+                    self.assertEqual(
+                        sheet_rows(content, f"duplicates-{domain}"),
+                        [HEADERS, [None, None, None, None], [password_workbook.NOT_ASSESSED_NOTE, None, None, None]],
+                    )
+
+
+class StoredSummaryValidationTests(SimpleTestCase):
+    """A stored summary is held to the rules the rows are (review CW-PW-03)."""
+
+    def entry(self, ntlm_hash, usernames, password="Not Cracked"):
+        return {"NTLM Hash": ntlm_hash, "NTLM Password": password, "Count": 2, "Usernames": usernames}
+
+    def groups(self, *entries):
+        return password_scope.stored_duplicate_groups({"duplicates": list(entries)})
+
+    def test_the_reviews_partial_raw_project_gives_no_confirmed_row(self):
+        legacy = {
+            "domain": "legacy.test",
+            "duplicates": [self.entry("n/a", "alpha; beta"), self.entry("b" * 32, "Same; same")],
+        }
+        known_rows = [{"Domain": "known.test", "Username": "k", "NTLM Hash": HASH_ONCE, "NTLM State": "Not Cracked"}]
+        payload = rolodex_views.ProjectWorkbookDataUpdate._process_password_csv(known_rows, {})
+        payload["domains"]["legacy.test"] = legacy
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                rows = sheet_rows(render(payload), "duplicates-legacy.test")
+                self.assertEqual(rows[1:], [[None] * 4, [password_workbook.NOT_ASSESSED_NOTE, None, None, None]])
+
+    def test_a_valid_summary_entry_is_accepted_with_its_hash_normalised(self):
+        groups = self.groups(self.entry(f"  {HASH_LAB.upper()} ", "zed; Amy; amy"))
+        self.assertEqual(groups, [{"hash": HASH_LAB, "password": "Not Cracked", "accounts": ["Amy", "zed"]}])
+
+    def test_what_the_rows_would_refuse_the_summary_refuses_too(self):
+        cases = {
+            "not a hash": self.entry("n/a", "alpha; beta"),
+            "short hash": self.entry(HASH_LAB[:31], "alpha; beta"),
+            "one account twice": self.entry(HASH_LAB, "Same; same"),
+            "blank names": self.entry(HASH_LAB, "alpha; ;  "),
+            "no names": self.entry(HASH_LAB, ""),
+        }
+        for case, entry in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.groups(entry), [])
+
+    def test_an_account_under_two_hashes_is_in_neither_and_a_hash_listed_twice_is_dropped(self):
+        groups = self.groups(
+            self.entry(HASH_LAB, "torn; a; b"), self.entry(HASH_MIXED, "torn; c"), self.entry(HASH_UNCRACKED, "d; e")
+        )
+        self.assertEqual(
+            [(group["hash"], group["accounts"]) for group in groups],
+            [(HASH_UNCRACKED, ["d", "e"]), (HASH_LAB, ["a", "b"])],
+        )
+        twice = self.groups(self.entry(HASH_LAB, "a; b"), self.entry(HASH_LAB, "c; d"))
+        self.assertEqual(twice, [])
+
+    def test_the_empty_password_hash_keeps_its_label(self):
+        (group,) = self.groups(self.entry(HASH_BLANK, "a; b", password="Synthetic-Wrong"))
+        self.assertEqual(group["password"], "(blank password)")
+
+
+SPACED_CSV = CSV_HEADER + "".join(
+    [
+        "corp.test,lead,," + HASH_LAB + ',"  leading",Cracked,,2026-01-01,N,N,N,N\n',
+        "corp.test,trail,," + HASH_LAB + ',"trailing ",Cracked,,2026-01-01,N,N,N,N\n',
+        "corp.test,both,," + HASH_MIXED + ',"   ",Cracked,,2026-01-01,N,N,N,N\n',
+        "corp.test,spacey,," + HASH_MIXED + ',"   ",Cracked,,2026-01-01,N,N,N,N\n',
+        "corp.test,tabbed,," + HASH_ONCE + ',"a\tb, c \u00e9",Cracked,,2026-01-01,N,N,N,N\n',
+        "corp.test,formula,," + HASH_UNCRACKED + ',"  =1+1  ",Cracked,,2026-01-01,N,N,N,N\n',
+    ]
+)
+
+
+class ExactPasswordTests(SimpleTestCase):
+    """A recovered password is kept exactly as the file has it (review CW-PW-05)."""
+
+    def parsed(self, text):
+        rows, error = rolodex_views.ProjectWorkbookDataUpdate._parse_password_csv(
+            SimpleUploadedFile("hashes.csv", text.encode("utf-8"))
+        )
+        self.assertIsNone(error)
+        return rows
+
+    def test_the_parser_keeps_spaces_tabs_commas_and_accents_in_the_password(self):
+        passwords = {row["Username"]: row["NTLM Password"] for row in self.parsed(SPACED_CSV)}
+        self.assertEqual(
+            passwords,
+            {
+                "lead": "  leading",
+                "trail": "trailing ",
+                "both": "   ",
+                "spacey": "   ",
+                "tabbed": "a\tb, c \u00e9",
+                "formula": "  =1+1  ",
+            },
+        )
+        # Other cells are still trimmed.
+        text = CSV_HEADER + "corp.test, padded ,," + HASH_LAB + ",x,Cracked,,2026-01-01,N,N,N,N\n"
+        self.assertEqual(self.parsed(text)[0]["Username"], "padded")
+
+    def test_two_passwords_that_differ_only_in_spaces_are_a_conflict(self):
+        text = CSV_HEADER + "".join(
+            [
+                "corp.test,a,," + HASH_LAB + ',"  secret ",Cracked,,2026-01-01,N,N,N,N\n',
+                "corp.test,b,," + HASH_LAB + ',"secret",Cracked,,2026-01-01,N,N,N,N\n',
+            ]
+        )
+        entries = password_scope.build_duplicate_hash_rows(self.parsed(text))
+        self.assertEqual(entries[0]["NTLM Password"], password_scope.CONFLICTING_PASSWORD_LABEL)
+        same = text.replace('"secret"', '"  secret "')
+        self.assertEqual(password_scope.build_duplicate_hash_rows(self.parsed(same))[0]["NTLM Password"], "  secret ")
+
+    def test_a_password_of_spaces_only_is_a_password(self):
+        groups, _excluded = password_scope.group_duplicate_hashes(self.parsed(SPACED_CSV))
+        listed = {group["hash"]: group["password"] for group in groups}
+        self.assertEqual(listed[HASH_MIXED], "   ")
+
+    def test_both_workbooks_write_the_passwords_as_they_are(self):
+        payload = rolodex_views.ProjectWorkbookDataUpdate._process_password_csv(self.parsed(SPACED_CSV), {})
+        for label, render in RENDERERS:
+            with self.subTest(workbook=label):
+                content = render(payload)
+                for sheet in ("raw", "cracked-corp.test", "enabled-corp.test"):
+                    rows = sheet_rows(content, sheet)
+                    column = rows[0].index("NTLM Password")
+                    written = {row[column] for row in rows[1:]}
+                    self.assertTrue(
+                        {"  leading", "trailing ", "   ", "a\tb, c \u00e9", "  =1+1  "} <= written, (sheet, written)
+                    )
+                formula = cells_of(content, "raw")
+                for row in formula.iter_rows(min_row=2):
+                    for cell in row:
+                        if cell.value is not None:
+                            self.assertEqual(cell.data_type, "s")
 
 
 class LintSampleTests(SimpleTestCase):

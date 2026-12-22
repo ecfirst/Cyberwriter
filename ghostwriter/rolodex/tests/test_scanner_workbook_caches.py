@@ -1,0 +1,259 @@
+"""Nexpose, web and firewall workbooks cached before every cell was written literally are not served.
+
+The renderers have written every cell as what it holds since review finding
+CW-12. A workbook cached before that may hold scanner text turned into a
+formula or a hyperlink. Such a cache is marked by having no renderer version:
+the analyst's download refuses it, the client's ZIP leaves it out, the report
+checklist says so, and the next rebuild of the project's data makes it again
+(a stale Nexpose key is reparsed even when its XML has not changed). Every
+value here is made up.
+"""
+
+# Standard Libraries
+import base64
+import io
+import os
+import zipfile
+from unittest import mock
+
+# Django Imports
+from django.core.files.base import ContentFile
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, SimpleTestCase, TestCase
+from django.urls import reverse
+
+# Ghostwriter Libraries
+from ghostwriter.factories import ProjectFactory, UserFactory
+from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
+from ghostwriter.reporting.views2.report import ReportDetailView
+from ghostwriter.rolodex import data_parsers
+from ghostwriter.rolodex.models import Project, ProjectArtifactFile, ProjectDataFile
+
+LOGIN = "Synthetic-Test-Login-1"
+
+NEXPOSE_XML = b"""<?xml version='1.0' encoding='UTF-8'?>
+<NexposeReport version='1.0'>
+  <nodes>
+    <node address='10.0.0.1' status='alive'>
+      <names><name>=1+1</name></names>
+      <tests>
+        <test id='alpha-high' status='vulnerable-exploited'>
+          <Paragraph><Paragraph>https://example.test/evidence</Paragraph></Paragraph>
+        </test>
+      </tests>
+    </node>
+  </nodes>
+  <vulnerabilityDefinitions>
+    <vulnerability id='alpha-high' title='=1+1' severity='9'>
+      <description>High issue description</description>
+      <solution>https://example.test/fix</solution>
+    </vulnerability>
+  </vulnerabilityDefinitions>
+</NexposeReport>
+"""
+
+WEB_FINDINGS = [
+    {"Issue": "=1+1", "Impact": "Session theft", "Risk": "High", "Host": "https://example.test", "Score": "8.6"}
+]
+FIREWALL_FINDINGS = [
+    {
+        "Risk": "High",
+        "Issue": "=1+1",
+        "Devices": "FW-EDGE",
+        "Solution": "Restrict access",
+        "Impact": "Allows remote compromise.",
+        "Details": "https://example.test",
+        "Reference": "https://example.test/ref",
+        "Accepted": "No",
+        "Type": "Rule",
+        "Score": "8.0",
+    }
+]
+
+
+def legacy_workbook():
+    """A workbook as the earlier writer made one: ``write()`` turned text into a formula and a link."""
+
+    # 3rd Party Libraries
+    from xlsxwriter import Workbook
+
+    buffer = io.BytesIO()
+    workbook = Workbook(buffer, {"in_memory": True})
+    sheet = workbook.add_worksheet("All Issues")
+    sheet.write(0, 0, "Issue")
+    sheet.write(1, 0, "=1+1")
+    sheet.write(1, 1, "https://example.test")
+    workbook.close()
+    return buffer.getvalue()
+
+
+def xl_parts(content):
+    archive = zipfile.ZipFile(io.BytesIO(content))
+    return {name: archive.read(name).decode("utf-8") for name in archive.namelist() if name.startswith("xl/")}
+
+
+def assert_literal(test, content):
+    for part, xml in xl_parts(content).items():
+        test.assertNotIn("<f>", xml, part)
+        test.assertNotIn("<f ", xml, part)
+        test.assertNotIn("hyperlink", xml.lower(), part)
+
+
+def discard_temp_path(payload):
+    path = payload.pop("_xlsx_temp_path", None)
+    if path and os.path.exists(path):
+        os.unlink(path)
+
+
+class RendererMarkTests(SimpleTestCase):
+    def test_each_renderer_marks_the_workbook_it_writes(self):
+        web = data_parsers._build_web_metrics_payload(WEB_FINDINGS)
+        firewall = data_parsers._build_firewall_metrics_payload(FIREWALL_FINDINGS)
+        nexpose = data_parsers._build_nexpose_metrics_payload(
+            [{"Asset IP Address": "10.0.0.1", "Vulnerability Title": "Old Patch", "Vulnerability Severity Level": 9}]
+        )
+        try:
+            for payload in (web, firewall, nexpose):
+                self.assertEqual(payload["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+        finally:
+            discard_temp_path(firewall)
+            discard_temp_path(nexpose)
+
+    def test_what_counts_as_stale(self):
+        stale = data_parsers.scanner_workbook_stale
+        self.assertFalse(stale(None))
+        self.assertFalse(stale({"summary": {}}))
+        self.assertTrue(stale({"xlsx_base64": "UEs="}))
+        self.assertTrue(stale({"xlsx": {"artifact_file_id": 3}}))
+        self.assertTrue(stale({"xlsx_base64": "UEs=", "xlsx_renderer": 1}))
+        self.assertFalse(stale({"xlsx_base64": "UEs=", "xlsx_renderer": data_parsers.SCANNER_WORKBOOK_RENDERER}))
+        self.assertFalse(stale({"xlsx": {}, "xlsx_renderer": None}))
+
+
+class StaleDownloadTests(TestCase):
+    """The analyst's downloads refuse a stale cache and serve a current one."""
+
+    def setUp(self):
+        self.manager = UserFactory(password=LOGIN, role="manager")
+        self.project = ProjectFactory()
+        self.http = Client()
+        self.assertTrue(self.http.login(username=self.manager.username, password=LOGIN))
+        self.legacy = legacy_workbook()
+
+    def payload(self, current):
+        payload = {"summary": {}, "xlsx_filename": "data.xlsx", "xlsx_base64": base64.b64encode(self.legacy).decode()}
+        if current:
+            payload["xlsx_renderer"] = data_parsers.SCANNER_WORKBOOK_RENDERER
+        return payload
+
+    def get(self, url_name, artifacts, **params):
+        self.project.data_artifacts = artifacts
+        self.project.save(update_fields=["data_artifacts"])
+        return self.http.get(reverse(f"rolodex:{url_name}", kwargs={"pk": self.project.pk}), params, follow=False)
+
+    def test_each_download_refuses_a_stale_cache_and_serves_a_current_one(self):
+        cases = (
+            ("project_nexpose_data_download", "internal_nexpose_metrics", {"artifact": "internal_nexpose_metrics"}),
+            ("project_web_data_download", "web_metrics", {}),
+            ("project_firewall_data_download", "firewall_metrics", {}),
+        )
+        for url_name, key, params in cases:
+            with self.subTest(download=url_name):
+                refused = self.get(url_name, {key: self.payload(current=False)}, **params)
+                self.assertEqual(refused.status_code, 302)
+                self.assertNotEqual(refused.content, self.legacy)
+                served = self.get(url_name, {key: self.payload(current=True)}, **params)
+                self.assertEqual(served.status_code, 200)
+                self.assertEqual(b"".join(getattr(served, "streaming_content", [served.content])), self.legacy)
+
+    def test_a_stale_file_reference_is_refused_too(self):
+        artifact_file = ProjectArtifactFile.objects.create(project=self.project, artifact_key="firewall_metrics")
+        artifact_file.file.save("firewall_data.xlsx", ContentFile(self.legacy), save=True)
+        self.addCleanup(lambda: artifact_file.file.delete(save=False))
+        payload = {"summary": {}, "xlsx": {"artifact_file_id": artifact_file.pk}}
+        response = self.get("project_firewall_data_download", {"firewall_metrics": payload})
+        self.assertEqual(response.status_code, 302)
+        messages = [str(message) for message in response.wsgi_request._messages]
+        self.assertTrue(any("not served" in message for message in messages), messages)
+
+
+class StaleClientExportTests(TestCase):
+    """The client's ZIP leaves a stale web or firewall workbook out, and the checklist says why."""
+
+    def build(self, artifacts):
+        project = ProjectFactory()
+        project.data_artifacts = artifacts
+        project.save(update_fields=["data_artifacts"])
+        project = Project.objects.get(pk=project.pk)
+        files = dict(SupplementalDocumentBuilder(project).build())
+        return project, files
+
+    def test_stale_workbooks_are_left_out_and_listed_and_current_ones_are_delivered(self):
+        legacy = base64.b64encode(legacy_workbook()).decode()
+        stale = {"summary": {}, "xlsx_base64": legacy}
+        project, files = self.build({"web_metrics": dict(stale), "firewall_metrics": dict(stale)})
+        self.assertFalse([name for name in files if "Web App" in name or "Firewall" in name])
+        missing = ReportDetailView._build_missing_supplemental_files(project)
+        for label in ("Web application", "Firewall"):
+            self.assertIn(
+                f"{label} findings workbook (save the Workbook tab to make it again: the stored one predates the "
+                "current format and is not delivered)",
+                missing,
+            )
+        current = dict(stale, xlsx_renderer=data_parsers.SCANNER_WORKBOOK_RENDERER)
+        project, files = self.build({"web_metrics": dict(current), "firewall_metrics": dict(current)})
+        self.assertEqual(len([name for name in files if "Web App" in name or "Firewall" in name]), 2)
+        missing = ReportDetailView._build_missing_supplemental_files(project)
+        self.assertFalse([line for line in missing if "predates" in line])
+
+
+class StaleNexposeRebuildTests(TestCase):
+    """The next rebuild reparses a stale Nexpose key and makes its workbook again."""
+
+    def setUp(self):
+        self.project = ProjectFactory()
+        upload = ProjectDataFile.objects.create(
+            project=self.project,
+            file=SimpleUploadedFile("internal_nexpose_xml.xml", NEXPOSE_XML, content_type="text/xml"),
+            requirement_label="internal_nexpose_xml.xml",
+            requirement_slug="required_internal_nexpose_xml-xml",
+        )
+        self.addCleanup(lambda: ProjectDataFile.objects.filter(pk=upload.pk).delete())
+        self.project.rebuild_data_artifacts()
+        self.project.refresh_from_db()
+
+    def metrics(self):
+        self.project.refresh_from_db()
+        return self.project.data_artifacts["internal_nexpose_metrics"]
+
+    def workbook(self):
+        artifact_file = ProjectArtifactFile.objects.get(pk=self.metrics()["xlsx"]["artifact_file_id"])
+        with artifact_file.file.open("rb") as handle:
+            return handle.read()
+
+    def test_a_stale_key_is_reparsed_and_a_current_one_is_not(self):
+        self.assertEqual(self.metrics()["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+        assert_literal(self, self.workbook())
+        # A current workbook: a rebuild that changes no file does not reparse the XML.
+        with mock.patch.object(
+            data_parsers, "_build_nexpose_metrics_payload", wraps=data_parsers._build_nexpose_metrics_payload
+        ) as built:
+            self.project.rebuild_data_artifacts(changed_file_ids=set())
+        built.assert_not_called()
+        # As a workbook cached before CW-12 is stored: no renderer mark, and the old bytes.
+        artifacts = dict(self.project.data_artifacts)
+        metrics = dict(artifacts["internal_nexpose_metrics"])
+        metrics.pop("xlsx_renderer")
+        artifacts["internal_nexpose_metrics"] = metrics
+        Project.objects.filter(pk=self.project.pk).update(data_artifacts=artifacts)
+        artifact_file = ProjectArtifactFile.objects.get(pk=metrics["xlsx"]["artifact_file_id"])
+        artifact_file.file.save("nexpose_data.xlsx", ContentFile(legacy_workbook()), save=True)
+        self.project.refresh_from_db()
+        self.assertTrue(data_parsers.scanner_workbook_stale(self.metrics()))
+        with mock.patch.object(
+            data_parsers, "_build_nexpose_metrics_payload", wraps=data_parsers._build_nexpose_metrics_payload
+        ) as built:
+            self.project.rebuild_data_artifacts(changed_file_ids=set())
+        built.assert_called_once()
+        self.assertFalse(data_parsers.scanner_workbook_stale(self.metrics()))
+        assert_literal(self, self.workbook())

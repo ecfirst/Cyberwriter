@@ -49,6 +49,7 @@ from ghostwriter.rolodex.forms_project import (
 )
 from ghostwriter.rolodex.data_parsers import (
     NEXPOSE_ARTIFACT_DEFINITIONS,
+    SCANNER_WORKBOOK_RENDERER,
     DEFAULT_GENERAL_CAP_MAP,
     normalize_nexpose_artifact_payload,
     normalize_nexpose_artifacts_map,
@@ -1570,6 +1571,8 @@ class ProjectNexposeDataDownloadTests(TestCase):
                 "summary": {"total": 1},
                 "xlsx_base64": workbook_b64,
                 "xlsx_filename": "nexpose_data.xlsx",
+                # Written by the current renderer (review finding CW-12).
+                "xlsx_renderer": SCANNER_WORKBOOK_RENDERER,
             }
         }
         self.project.save(update_fields=["data_artifacts"])
@@ -1606,6 +1609,8 @@ class ProjectNexposeDataDownloadTests(TestCase):
             "external_nexpose_metrics": {
                 "summary": {"total": 1},
                 "xlsx_filename": "nexpose_data.xlsx",
+                # Written by the current renderer (review finding CW-12).
+                "xlsx_renderer": SCANNER_WORKBOOK_RENDERER,
                 "xlsx": {
                     "artifact_file_id": artifact_file.pk,
                     "filename": "nexpose_data.xlsx",
@@ -1655,6 +1660,8 @@ class ProjectFirewallDataDownloadTests(TestCase):
                 "summary": {"total": 1},
                 "xlsx_base64": workbook_b64,
                 "xlsx_filename": "firewall_data.xlsx",
+                # Written by the current renderer (review finding CW-12).
+                "xlsx_renderer": SCANNER_WORKBOOK_RENDERER,
             }
         }
         self.project.save(update_fields=["data_artifacts"])
@@ -1689,6 +1696,8 @@ class ProjectFirewallDataDownloadTests(TestCase):
             "firewall_metrics": {
                 "summary": {"total": 1},
                 "xlsx_filename": "firewall_data.xlsx",
+                # Written by the current renderer (review finding CW-12).
+                "xlsx_renderer": SCANNER_WORKBOOK_RENDERER,
                 "xlsx": {
                     "artifact_file_id": artifact_file.pk,
                     "filename": "firewall_data.xlsx",

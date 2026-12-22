@@ -246,3 +246,142 @@ class EndpointUploadWorkbookTests(TestCase):
             self.assertNotIn("<f>", xml, part)
             self.assertNotIn("<f ", xml, part)
             self.assertNotIn("hyperlink", xml.lower(), part)
+
+
+def legacy_workbook():
+    """A workbook as the earlier writer made one: ``write()`` turned text into a formula and a link."""
+
+    # 3rd Party Libraries
+    from xlsxwriter import Workbook
+
+    buffer = io.BytesIO()
+    workbook = Workbook(buffer, {"in_memory": True})
+    sheet = workbook.add_worksheet("corp.test")
+    sheet.write(0, 0, "Computer")
+    sheet.write(1, 0, "=1+1")
+    sheet.write(1, 1, "https://example.test")
+    workbook.close()
+    return buffer.getvalue()
+
+
+class EndpointCacheDeliveryTests(TestCase):
+    """A cached endpoint workbook from the earlier writer is never delivered as it is (review CW-EP-01)."""
+
+    LOGIN = "Synthetic-Test-Login-1"
+
+    def setUp(self):
+        self.manager = UserFactory(password=self.LOGIN, role="manager")
+        self.project = ProjectFactory()
+        self.http = Client()
+        self.assertTrue(self.http.login(username=self.manager.username, password=self.LOGIN))
+        computers, systems_ood, wifi_count, error = ProjectWorkbookDataUpdate._parse_endpoint_csv(
+            SimpleUploadedFile("endpoint.csv", ENDPOINT_CSV.encode("utf-8"))
+        )
+        self.assertIsNone(error)
+        self.computers = computers
+        self.legacy = legacy_workbook()
+
+    def store(self, payload, computers=True):
+        record = {"domain": "corp.test", "file_name": "endpoint.csv", "metrics_key": "corp.test"}
+        if computers:
+            record["computers"] = self.computers
+        self.project.data_artifacts = {"endpoint": {"domains": [record], "metrics": {"corp.test": payload}}}
+        self.project.save(update_fields=["data_artifacts"])
+
+    def legacy_payload(self, content=None):
+        return {
+            "domain": "corp.test",
+            "summary": {"total_computers": 3},
+            "xlsx_filename": "endpoint_data_corp.xlsx",
+            "xlsx_base64": base64.b64encode(content if content is not None else self.legacy).decode("ascii"),
+        }
+
+    def download(self):
+        url = reverse("rolodex:project_endpoint_data_download", kwargs={"pk": self.project.pk})
+        return self.http.get(url, {"domain": "corp.test"})
+
+    def client_files(self):
+        # Ghostwriter Libraries
+        from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
+        from ghostwriter.rolodex.models import Project
+
+        files = dict(SupplementalDocumentBuilder(Project.objects.get(pk=self.project.pk)).build())
+        return {name: content for name, content in files.items() if "Detailed Endpoint Findings" in name}
+
+    def assert_literal(self, content):
+        self.assertNotEqual(content, self.legacy)
+        for part, xml in xl_parts(content).items():
+            self.assertNotIn("<f>", xml, part)
+            self.assertNotIn("<f ", xml, part)
+            self.assertNotIn("hyperlink", xml.lower(), part)
+        written = {value for row in values(content, "corp.test")[1:] for value in row}
+        self.assertIn("=1+1", written)
+
+    def test_the_legacy_workbook_itself_holds_a_formula_and_a_link(self):
+        parts = xl_parts(self.legacy)
+        self.assertTrue(any("<f>" in xml for xml in parts.values()))
+        self.assertTrue(any("hyperlink" in xml.lower() for xml in parts.values()))
+
+    def test_an_older_cache_is_built_again_for_the_analyst_and_the_client(self):
+        self.store(self.legacy_payload())
+        before = dict(self.project.data_artifacts)
+        response = self.download()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('filename="endpoint_data_corp.xlsx"', response["Content-Disposition"])
+        self.assert_literal(response.content)
+        (content,) = self.client_files().values()
+        self.assert_literal(content)
+        # Nothing is written back.
+        self.project.refresh_from_db()
+        self.assertEqual(self.project.data_artifacts, before)
+
+    def test_an_unreadable_cache_is_built_again_too(self):
+        payload = self.legacy_payload()
+        payload["xlsx_base64"] = "not base64 at all"
+        self.store(payload)
+        self.assert_literal(self.download().content)
+
+    def test_a_cache_from_the_current_renderer_is_served_as_it_is(self):
+        payload = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("corp.test", self.computers)
+        self.assertEqual(payload["xlsx_renderer"], 2)
+        self.store(payload)
+        response = self.download()
+        self.assertEqual(response.content, base64.b64decode(payload["xlsx_base64"]))
+        self.assertEqual(list(self.client_files().values()), [response.content])
+
+    def test_without_the_computers_the_analyst_gets_it_named_as_stored_and_the_client_does_not(self):
+        self.store(self.legacy_payload(), computers=False)
+        response = self.download()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, self.legacy)
+        self.assertIn("endpoint_data_corp (as stored at upload).xlsx", response["Content-Disposition"])
+        self.assertEqual(self.client_files(), {})
+        # Ghostwriter Libraries
+        from ghostwriter.reporting.views2.report import ReportDetailView
+        from ghostwriter.rolodex.models import Project
+
+        project = Project.objects.get(pk=self.project.pk)
+        scoping = dict(project.scoping or {})
+        scoping["internal"] = dict(scoping.get("internal") or {}, selected=True, endpoint=True)
+        Project.objects.filter(pk=project.pk).update(scoping=scoping)
+        missing = ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=project.pk))
+        self.assertIn(
+            "Endpoint CSV for corp.test (upload it again: its stored workbook predates the current format and is "
+            "not delivered)",
+            missing,
+        )
+
+    def test_a_rebuild_that_fails_does_not_fall_back_to_the_older_cache(self):
+        # Standard Libraries
+        from unittest import mock
+
+        self.store(self.legacy_payload())
+        with mock.patch.object(
+            ProjectWorkbookDataUpdate, "_build_endpoint_metrics_payload", side_effect=ValueError("cell text")
+        ):
+            with mock.patch("ghostwriter.rolodex.views.logger") as log:
+                response = self.download()
+                files = self.client_files()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(files, {})
+        self.assertNotIn("cell text", str(log.error.call_args))

@@ -2654,6 +2654,7 @@ def _build_firewall_metrics_payload(
         # itself written to data_artifacts/Postgres. See
         # _persist_generated_workbook.
         metrics_payload["_xlsx_temp_path"] = workbook_temp_path
+        metrics_payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
 
     # Deliberately return the full payload, not just what a *stored*
     # data_artifacts needs -- Project.rebuild_data_artifacts() (models.py)
@@ -5085,6 +5086,7 @@ def _build_nexpose_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, 
         # itself written to data_artifacts/Postgres. See
         # _persist_generated_workbook.
         metrics_payload["_xlsx_temp_path"] = workbook_temp_path
+        metrics_payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
 
     # Deliberately return the full payload here, not just what a *stored*
     # data_artifacts needs -- Project.rebuild_data_artifacts() (models.py)
@@ -5140,6 +5142,31 @@ def workbook_output_budget(max_cell_bytes: int):
         yield
     finally:
         _WORKBOOK_BUDGET.reset(token)
+
+
+# The version of the Nexpose, web and firewall workbook renderers that write every cell
+# literally (review finding CW-12). A cached workbook with an older or no mark was
+# written before that: it is never served, and the next rebuild of the project's data
+# makes it again (a stale Nexpose key is reparsed even when its XML has not changed).
+SCANNER_WORKBOOK_RENDERER = 2
+
+
+def scanner_workbook_stale(payload: Any) -> bool:
+    """Say whether a metrics payload holds a workbook written before the current renderer."""
+
+    if not isinstance(payload, Mapping):
+        return False
+    xlsx_ref = payload.get("xlsx")
+    holds_workbook = bool(payload.get("xlsx_base64")) or (
+        isinstance(xlsx_ref, Mapping) and bool(xlsx_ref.get("artifact_file_id"))
+    )
+    return holds_workbook and payload.get("xlsx_renderer") != SCANNER_WORKBOOK_RENDERER
+
+
+STALE_SCANNER_WORKBOOK_MESSAGE = (
+    "This {label} workbook was made before every cell was written as plain text, so it is not served. It is made "
+    "again the next time the project's data is rebuilt: save the Workbook tab, then download it again."
+)
 
 
 def _write_literal_cell(worksheet, row: int, col: int, value: Any, cell_format: Any = None):
@@ -5707,6 +5734,7 @@ def _build_web_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, Any]
     workbook_bytes = _render_web_metrics_workbook(metrics_payload)
     if workbook_bytes:
         metrics_payload["xlsx_base64"] = base64.b64encode(workbook_bytes).decode("ascii")
+        metrics_payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
 
     # Deliberately return the full payload here, not just what a *stored*
     # data_artifacts needs -- ProjectSerializer.to_representation
@@ -6883,10 +6911,14 @@ def build_project_artifacts(
     dirty_nexpose_keys: Set[str] = set()
     if changed_file_ids is not None:
         for data_file in project.data_files.all():
-            if data_file.pk not in changed_file_ids:
-                continue
             key = _resolve_nexpose_xml_artifact_key(data_file)
-            if key:
+            if not key:
+                continue
+            # A key whose stored workbook predates the current renderer is reparsed
+            # too, so the workbook is made again (review finding CW-12).
+            metrics_key = NEXPOSE_METRICS_KEY_MAP.get(key)
+            stale = bool(metrics_key) and scanner_workbook_stale(previous_artifacts.get(metrics_key))
+            if data_file.pk in changed_file_ids or stale:
                 dirty_nexpose_keys.add(key)
 
     # Previously-stored "missing Nexpose matrix entries" per xml_artifact_key
@@ -7563,7 +7595,15 @@ def build_workbook_ad_attack_paths_response(
 ) -> Dict[str, Any]:
     """Generate AD Attack Paths response data sourced from workbook details."""
 
-    from ghostwriter.rolodex.ad_attack_paths_scoring import ACL_PRINCIPAL_COUNT_KEYS, ATTACK_PATHS_METRIC_KEYS
+    from ghostwriter.rolodex.ad_attack_paths_scoring import (
+        ACL_PRINCIPAL_COUNT_KEYS,
+        ATTACK_PATHS_METRIC_KEYS,
+        DEFERRED_REPORT_STATE_KEYS,
+        STATE_COMPLETE,
+        STATE_INCOMPLETE,
+        STATE_NOT_ASSESSED,
+        deferred_count_text,
+    )
 
     if not isinstance(workbook_data, dict):
         return {}
@@ -7581,6 +7621,8 @@ def build_workbook_ad_attack_paths_response(
     domain_names: List[str] = []
     metric_counts: Dict[str, List[str]] = {metric: [] for metric in report_keys}
     metric_totals: Dict[str, int] = {metric: 0 for metric in report_keys}
+    # The deferred AD checks qualify each count by what it rests on (review CW-AD-02).
+    metric_states: Dict[str, List[str]] = {metric: [] for metric in DEFERRED_REPORT_STATE_KEYS}
 
     for entry in domains:
         if isinstance(entry, dict):
@@ -7595,6 +7637,16 @@ def build_workbook_ad_attack_paths_response(
         domain_names.append(domain_text)
         for metric in report_keys:
             value = _coerce_int(entry.get(metric)) if isinstance(entry, dict) else None
+            state_key = DEFERRED_REPORT_STATE_KEYS.get(metric)
+            if state_key:
+                state = entry.get(state_key) if isinstance(entry, dict) else None
+                if not state:
+                    state = STATE_NOT_ASSESSED if value is None else STATE_COMPLETE
+                metric_states[metric].append(state)
+                metric_counts[metric].append(deferred_count_text(value, state))
+                if state in (STATE_COMPLETE, STATE_INCOMPLETE):
+                    metric_totals[metric] += value or 0
+                continue
             metric_counts[metric].append(_format_integer_value(value))
             metric_totals[metric] += value or 0
 
@@ -7606,6 +7658,19 @@ def build_workbook_ad_attack_paths_response(
         response[f"{metric}_string"] = _format_plain_list(formatted_counts)
         response[f"{metric}_count_str"] = "/".join(formatted_counts)
         response[f"total_{metric}_count"] = metric_totals[metric]
+    for metric, states in metric_states.items():
+        # ``total_<key>_count`` adds the domains whose count is known; the total is a
+        # whole-project count only when every domain's count is complete.
+        complete = bool(states) and all(state == STATE_COMPLETE for state in states)
+        known = any(state in (STATE_COMPLETE, STATE_INCOMPLETE) for state in states)
+        response[f"{metric}_states"] = list(states)
+        response[f"{metric}_state_str"] = "/".join(states)
+        response[f"{metric}_total_complete"] = complete
+        response[f"total_{metric}_count_str"] = (
+            str(metric_totals[metric])
+            if complete
+            else (f"at least {metric_totals[metric]}" if known else STATE_NOT_ASSESSED)
+        )
 
     return response
 

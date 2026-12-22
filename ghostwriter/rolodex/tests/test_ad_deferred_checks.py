@@ -121,7 +121,8 @@ class DeferredScorerTests(SimpleTestCase):
         allowed = dict_rows(D2_HEADER, D2_ROWS)
         blocked = dict_rows(D2_HEADER, [[DOMAIN_DN, "(not set)", "Blocked (default)", "No", "Limited to the rootDSE"]])
         unread = dict_rows(D2_HEADER, [[DOMAIN_DN, "-", "Unknown", "Unknown", "The server is not operational"]])
-        self.assertEqual(score([]), 1)
+        # An empty file observes nothing (review CW-AD-01).
+        self.assertEqual(score([]), None)
         self.assertEqual(score(blocked), 1)
         self.assertEqual(score(allowed), 5)
         self.assertEqual(score(allowed, dict_rows(D1_HEADER, [D1_ROWS[0]])), 5)
@@ -129,6 +130,37 @@ class DeferredScorerTests(SimpleTestCase):
         self.assertEqual(score(unread), None)
         self.assertEqual((aap.count_ds_heuristics(allowed), aap.count_ds_heuristics(blocked)), (1, 0))
         self.assertEqual((aap.unknown_ds_heuristics(unread), aap.unknown_ds_heuristics(allowed)), (1, 0))
+
+    def test_ds_heuristics_is_one_coherent_observation_or_nothing(self):
+        allowed, blocked = D2_ROWS[0], [DOMAIN_DN, "(not set)", "Blocked (default)", "No", "Limited to the rootDSE"]
+        cases = {
+            "allowed and blocked": [allowed, blocked],
+            "the same row twice": [allowed, allowed],
+            "two forests": [allowed, [OTHER_DN] + blocked[1:]],
+            "allowed with No": [[DOMAIN_DN, "0000002", "Allowed", "No", "x"]],
+            "blocked with Yes": [[DOMAIN_DN, "(not set)", "Blocked (default)", "Yes", "x"]],
+            "unknown with No": [[DOMAIN_DN, "-", "Unknown", "No", "x"]],
+        }
+        for case, rows in cases.items():
+            with self.subTest(case=case):
+                rows = dict_rows(D2_HEADER, rows)
+                self.assertIsNone(aap.score_ds_heuristics(rows, dict_rows(D1_HEADER, D1_ROWS)))
+                self.assertEqual(aap.count_ds_heuristics(rows), 0)
+                self.assertEqual(aap.unknown_ds_heuristics(rows), len(rows))
+                self.assertIsNotNone(aap.ds_heuristics_rows_error(rows))
+        self.assertIsNotNone(aap.ds_heuristics_rows_error([]))
+        self.assertIsNone(aap.ds_heuristics_rows_error(dict_rows(D2_HEADER, [allowed])))
+        # The message names no cell value.
+        self.assertNotIn("0000002", aap.ds_heuristics_rows_error(dict_rows(D2_HEADER, [allowed, blocked])))
+
+    def test_pre_windows_2000_finding_and_severity_must_agree(self):
+        self.assertIsNone(aap.pre_win2000_access_rows_error(dict_rows(D1_HEADER, D1_ROWS)))
+        for row in (
+            [DOMAIN_DN, "ANONYMOUS LOGON", "S-1-5-7", "Yes", "-"],
+            [DOMAIN_DN, "x", "S-1-5-11", "Info", "High"],
+        ):
+            with self.subTest(row=row):
+                self.assertIn("Row 2", aap.pre_win2000_access_rows_error(dict_rows(D1_HEADER, [row])))
 
     def test_operator_group_members(self):
         def row(group, enabled="True", finding="Yes", member="member1"):
@@ -177,6 +209,68 @@ class DeferredScorerTests(SimpleTestCase):
         )
         self.assertEqual(aap.unknown_acl_principal_members(dict_rows(D5_HEADER, D5_ROWS)), 2)
         self.assertEqual(set(aap.acl_principal_member_counts(None).values()), {None})
+
+    def test_acl_principal_members_without_readable_evidence_are_not_zero(self):
+        placeholders = dict_rows(D5_HEADER, D5_ROWS[5:])
+        counts = aap.acl_principal_member_counts(placeholders)
+        self.assertEqual([counts[key] for key in aap.ACL_PRINCIPAL_COUNT_KEYS], [None, None, None])
+        self.assertTrue(counts["acl_principal_members_truncated"])
+        # An empty file, or a group that expanded to nobody, is a readable zero.
+        self.assertEqual(aap.acl_principal_member_counts([])["acl_principal_members"], 0)
+        empty_group = [["DCSync", DOMAIN_DN, "Sync Ops (S-1-5-21-1-2-3-1106)", "(none)", "-", "-", "-"]]
+        self.assertEqual(
+            aap.acl_principal_member_counts(dict_rows(D5_HEADER, empty_group))["acl_principal_members"], 0
+        )
+        # A member that does not say whether it is enabled or tier 0 is unknown, never counted.
+        undecided = [
+            ["Tier0ACL", DOMAIN_DN, "Helpdesk Staff (S-1-5-21-1-2-3-1105)", "helpdesk03", "User", "Unknown", "No"],
+            ["Tier0ACL", DOMAIN_DN, "Helpdesk Staff (S-1-5-21-1-2-3-1105)", "helpdesk04", "User", "True", "-"],
+        ]
+        rows = dict_rows(D5_HEADER, D5_ROWS[:5] + undecided)
+        self.assertEqual(aap.acl_principal_member_counts(rows)["acl_principal_members"], 2)
+        self.assertEqual(aap.unknown_acl_principal_members(rows), 2)
+        self.assertEqual(
+            aap.acl_principal_member_counts(dict_rows(D5_HEADER, undecided))["acl_principal_members"], None
+        )
+
+    def test_report_states_and_how_a_count_is_written(self):
+        states = aap.deferred_report_states(
+            {
+                "pre_win2000_access": dict_rows(D1_HEADER, D1_ROWS[:2]),
+                "ds_heuristics": dict_rows(D2_HEADER, D2_ROWS + D2_ROWS),
+                "operator_group_members": dict_rows(D3_HEADER, D3_ROWS),
+                "acl_principal_members": dict_rows(D5_HEADER, D5_ROWS),
+            },
+            {
+                "operator_group_members_run_status": "2 (incomplete)",
+                "orphaned_admin_count_run_status": "Skipped (AAD)",
+            },
+        )
+        self.assertEqual(
+            states,
+            {
+                "pre_win2000_access_state": "complete",
+                "ds_heuristics_state": "not read",
+                "operator_group_members_state": "incomplete",
+                "orphaned_admin_count_state": "skipped",
+                "acl_principal_members_state": "incomplete",
+            },
+        )
+        self.assertEqual(aap.deferred_report_states(None)["pre_win2000_access_state"], "not assessed")
+        # A run status from a log that may not be the files' run never makes a file complete.
+        unknown_rows = dict_rows(D1_HEADER, [[DOMAIN_DN, "-", "-", "Unknown", "-"], D1_ROWS[0]])
+        self.assertEqual(
+            aap.deferred_report_states({"pre_win2000_access": unknown_rows}, {"pre_win2000_access_run_status": "1"})[
+                "pre_win2000_access_state"
+            ],
+            "incomplete",
+        )
+        text = aap.deferred_count_text
+        self.assertEqual(
+            [text(3, "complete"), text(3, "incomplete"), text(None, "not read"), text(0, "skipped"), text(None, None)],
+            ["3", "at least 3", "not read", "skipped", "not assessed"],
+        )
+
         self.assertNotIn("acl_principal_members", aap.ATTACK_PATHS_METRIC_KEYS)
         self.assertIn("acl_principal_members", aap.ATTACK_PATHS_CONTEXT_KEYS)
 
@@ -364,7 +458,8 @@ class DeferredUploadTests(TestCase):
         self.assertEqual(responses["pre_win2000_access_risk_string"], "High")
         report = build_workbook_ad_attack_paths_response(self.project.workbook_data)
         self.assertEqual(report["total_acl_principal_members_count"], 2)
-        self.assertEqual(report["acl_principal_members_dcsync_count_str"], "2")
+        # Two principals could not be expanded and a group was capped: the count is a lower bound.
+        self.assertEqual(report["acl_principal_members_dcsync_count_str"], "at least 2")
         self.assertEqual(report["total_operator_group_members_count"], 2)
 
     def test_the_export_writes_each_file_under_its_appendix_c_name(self):
@@ -433,6 +528,73 @@ class DeferredUploadTests(TestCase):
             {"key": "acl_principal_members", "run_status": True},
             [{"key": item["key"], "run_status": item["run_status"]} for item in extra["context"]],
         )
+
+    def test_a_forest_file_that_is_not_one_observation_is_refused_and_the_earlier_one_stays(self):
+        self.assertEqual(self.upload("ds_heuristics", D2_HEADER, D2_ROWS).status_code, 200)
+        blocked = [DOMAIN_DN, "(not set)", "Blocked (default)", "No", "Limited to the rootDSE"]
+        for case, rows in {
+            "header only": [],
+            "two answers": [D2_ROWS[0], blocked],
+            "two forests": [D2_ROWS[0], [OTHER_DN] + blocked[1:]],
+            "answer and finding disagree": [[DOMAIN_DN, "0000002", "Allowed", "No", "x"]],
+        }.items():
+            with self.subTest(case=case):
+                response = self.upload("ds_heuristics", D2_HEADER, rows)
+                self.assertEqual(response.status_code, 400, response.content[:200])
+                self.project.refresh_from_db()
+                stored = self.project.data_artifacts["ad_attack_paths"][DOMAIN]["ds_heuristics"]
+                self.assertEqual([row["AnonymousOperations"] for row in stored], ["Allowed"])
+        response = self.upload(
+            "pre_win2000_access", D1_HEADER, [[DOMAIN_DN, "ANONYMOUS LOGON", "S-1-5-7", "Yes", "-"]]
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_report_counts_say_what_they_rest_on_across_domains(self):
+        self.upload_all()
+        self.assertEqual(
+            self.upload("orphaned_admin_count", D4_HEADER, D4_ROWS, domain="lab.example.test").status_code, 400
+        )
+        lab_rows = [[OTHER_DN, "former-admin", "user", "True", "True", "400", "Yes"]]
+        self.assertEqual(
+            self.upload("orphaned_admin_count", D4_HEADER, lab_rows, domain="lab.example.test").status_code, 200
+        )
+        self.project.refresh_from_db()
+        report = build_workbook_ad_attack_paths_response(self.project.workbook_data)
+        domains = [entry["domain"] for entry in self.project.workbook_data["ad_attack_paths"]["domains"]]
+        self.assertEqual(domains, [DOMAIN, "lab.example.test"])
+        self.assertEqual(report["pre_win2000_access_count_str"], "1/not assessed")
+        self.assertEqual(report["pre_win2000_access_state_str"], "complete/not assessed")
+        self.assertEqual(report["total_pre_win2000_access_count"], 1)
+        self.assertEqual(report["total_pre_win2000_access_count_str"], "at least 1")
+        self.assertFalse(report["pre_win2000_access_total_complete"])
+        self.assertEqual(report["orphaned_admin_count_count_str"], "2/1")
+        self.assertEqual(report["total_orphaned_admin_count_count_str"], "3")
+        self.assertTrue(report["orphaned_admin_count_total_complete"])
+        # Two principals could not be expanded and a group was capped: a lower bound.
+        self.assertEqual(report["acl_principal_members_count_str"], "at least 2/not assessed")
+        self.assertEqual(report["acl_principal_members_dcsync_count_str"], "at least 2/not assessed")
+
+    def test_a_count_kept_from_an_earlier_rule_follows_the_rows_on_the_next_rebuild(self):
+        self.upload_all()
+        self.project.refresh_from_db()
+        # As stored under the earlier rule: two contradictory rows, counted as allowed.
+        artifacts = dict(self.project.data_artifacts)
+        artifacts["ad_attack_paths"][DOMAIN]["ds_heuristics"] = dict_rows(
+            D2_HEADER, [D2_ROWS[0], [DOMAIN_DN, "(not set)", "Blocked (default)", "No", "x"]]
+        )
+        workbook = dict(self.project.workbook_data)
+        workbook["ad_attack_paths"]["domains"][0]["ds_heuristics"] = 1
+        self.project.data_artifacts = artifacts
+        self.project.workbook_data = workbook
+        self.project.rebuild_data_artifacts()
+        self.project.save()
+        entry = self.domain_entry()
+        self.assertEqual((entry["ds_heuristics"], entry["ds_heuristics_state"]), (0, "not read"))
+        self.assertIsNone(self.grade()["metric_scores"]["ds_heuristics"])
+        cap = self.project.cap["ad_attack_paths"]["ad_attack_paths_cap_map"][DOMAIN]
+        self.assertNotIn(ATTACK_PATHS_CAP_ISSUES["ds_heuristics"], cap)
+        report = build_workbook_ad_attack_paths_response(self.project.workbook_data)
+        self.assertEqual(report["ds_heuristics_count_str"], "not read")
 
     def test_removing_a_file_takes_its_counts_away(self):
         self.upload_all()
@@ -504,6 +666,10 @@ class LintSampleTests(SimpleTestCase):
             self.assertIn(f"total_{key}_count", responses)
         for key in aap.ACL_PRINCIPAL_COUNT_KEYS:
             self.assertIn(f"total_{key}_count", responses)
+        for key in aap.DEFERRED_REPORT_STATE_KEYS:
+            for suffix in ("_states", "_state_str", "_total_complete"):
+                self.assertIn(f"{key}{suffix}", responses)
+            self.assertIn(f"total_{key}_count_str", responses)
         rows = LINTER_CONTEXT["project"]["data_artifacts"]["ad_attack_paths"]["corp.example.com"]
         for metric, header in (
             ("pre_win2000_access", D1_HEADER),

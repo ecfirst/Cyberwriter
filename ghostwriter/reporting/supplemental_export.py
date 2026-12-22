@@ -15,7 +15,7 @@ from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.text import get_valid_filename
 from xlsxwriter.workbook import Workbook
 
-from ghostwriter.rolodex.data_parsers import NEXPOSE_UPLOAD_REQUIREMENTS_BY_SLUG
+from ghostwriter.rolodex.data_parsers import NEXPOSE_UPLOAD_REQUIREMENTS_BY_SLUG, scanner_workbook_stale
 from ghostwriter.rolodex.password_scope import password_cracking_in_scope
 from ghostwriter.rolodex.password_workbook import render_password_workbook
 from ghostwriter.rolodex.scoring.endpoint_cloud import project_wifi_assessed
@@ -935,19 +935,33 @@ class SupplementalDocumentBuilder:
                 else {}
             )
             if metrics_map:
+                # Through the current renderer only: a cached workbook written
+                # before every cell was written literally is built again from
+                # the stored computers, and left out when they are not kept
+                # (review finding CW-EP-01).
+                from ghostwriter.rolodex.views import endpoint_workbook_for_delivery
+
                 base_filename = f"{self.client_name} Detailed Endpoint Findings.xlsx"
-                if len(metrics_map) == 1:
-                    payload = next(iter(metrics_map.values()))
-                    self._append_processed_payload(files, payload, base_filename)
-                else:
-                    for idx, (domain, payload) in enumerate(metrics_map.items()):
+                for idx, (domain, payload) in enumerate(metrics_map.items()):
+                    workbook_bytes, source = endpoint_workbook_for_delivery(endpoint_artifacts, domain, payload)
+                    if source not in ("current", "rebuilt") or not workbook_bytes:
+                        continue
+                    if len(metrics_map) == 1:
+                        filename = base_filename
+                    else:
                         suffix = f" - {domain}" if domain else f" - {idx + 1}"
-                        self._append_processed_payload(files, payload, f"{base_filename[:-5]}{suffix}.xlsx")
+                        filename = f"{base_filename[:-5]}{suffix}.xlsx"
+                    files.append((filename, workbook_bytes))
 
         self._append_password_metrics(files)
 
     def _append_processed_payload(self, files: List[Tuple[str, bytes]], payload: Any, filename: str) -> None:
         if not isinstance(payload, dict):
+            return
+        # A workbook written before every cell was written literally is not delivered: the next
+        # rebuild of the project's data makes it again (review finding CW-12). The report
+        # checklist says so.
+        if scanner_workbook_stale(payload):
             return
 
         # Generated workbooks that went through the on-disk storage modernization

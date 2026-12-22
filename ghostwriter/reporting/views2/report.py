@@ -324,6 +324,30 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
                     domain = (entry.get("domain") or "").strip() or "Endpoint domain"
                     if not entry.get("file_name"):
                         missing.append(f"Endpoint CSV for {domain}")
+            # A stored workbook written by an older renderer, with no computers kept to build it
+            # again, is left out of the client's copy: the file has to be uploaded again.
+            metrics_map = endpoint_artifacts.get("metrics") if isinstance(endpoint_artifacts, dict) else None
+            if isinstance(metrics_map, dict):
+                from ghostwriter.rolodex.views import endpoint_workbook_for_delivery
+
+                for domain_key, payload in metrics_map.items():
+                    if endpoint_workbook_for_delivery(endpoint_artifacts, domain_key, payload)[1] == "stored":
+                        label = (payload.get("domain") if isinstance(payload, dict) else None) or domain_key
+                        missing.append(
+                            f"Endpoint CSV for {label} (upload it again: its stored workbook predates the current "
+                            "format and is not delivered)"
+                        )
+
+        # The web application and firewall workbooks go to the client as generated. One written
+        # before every cell was written literally is left out until the next rebuild makes it again.
+        from ghostwriter.rolodex.data_parsers import scanner_workbook_stale
+
+        for metrics_key, label in (("web_metrics", "Web application"), ("firewall_metrics", "Firewall")):
+            if scanner_workbook_stale(artifacts.get(metrics_key) if isinstance(artifacts, dict) else None):
+                missing.append(
+                    f"{label} findings workbook (save the Workbook tab to make it again: the stored one predates "
+                    "the current format and is not delivered)"
+                )
 
         if internal_scope.get("snmp") and not artifacts.get("snmp_file_name"):
             missing.append("SNMP CSV")

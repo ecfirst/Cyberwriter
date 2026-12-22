@@ -2030,6 +2030,7 @@ class Project(models.Model):
         from ghostwriter.rolodex.ad_attack_paths_scoring import (
             ATTACK_PATHS_METRIC_KEYS,
             deferred_check_run_statuses,
+            deferred_report_states,
             derived_domain_values,
             score_attack_paths,
         )
@@ -2170,9 +2171,12 @@ class Project(models.Model):
                 domain_rows = attack_paths_rows.get(domain_name) if isinstance(attack_paths_rows, dict) else None
                 domain_entry.update(derived_domain_values(domain_rows))
                 ad_log_entry = ad_log_artifacts.get(domain_name) if isinstance(ad_log_artifacts, dict) else None
-                domain_entry.update(
-                    deferred_check_run_statuses(ad_log_entry.get("ad_log") if isinstance(ad_log_entry, dict) else None)
+                run_statuses = deferred_check_run_statuses(
+                    ad_log_entry.get("ad_log") if isinstance(ad_log_entry, dict) else None
                 )
+                domain_entry.update(run_statuses)
+                # What a report may say of each deferred check's count (rows read in full or not).
+                domain_entry.update(deferred_report_states(domain_rows, run_statuses))
 
         # Work the rows uploaded through the option cards into workbook values
         # before anything below reads them.

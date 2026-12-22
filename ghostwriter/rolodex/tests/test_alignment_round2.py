@@ -84,6 +84,8 @@ def endpoint_evidence():
                     "summary": {"total_computers": 40, "online_count": 38, "systems_ood": 2, "wifi_count": 13},
                     "xlsx_filename": "endpoint_data_corp-test.xlsx",
                     "xlsx_base64": base64.b64encode(content).decode("ascii"),
+                    # As an upload stores it now: written by the current renderer (review CW-EP-01).
+                    "xlsx_renderer": rolodex_views.ENDPOINT_WORKBOOK_RENDERER,
                 }
             },
         }

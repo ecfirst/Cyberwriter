@@ -127,6 +127,7 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     ATTACK_PATHS_CONTEXT_LABELS,
     ATTACK_PATHS_NEW_CELL_RULES,
     ATTACK_PATHS_NEW_CSV_HEADER_MAP,
+    ATTACK_PATHS_ROW_SET_CHECKS,
     DEFERRED_CHECK_LOG_KEYS,
     ATTACK_PATHS_NEW_FREE_TEXT_HEADERS,
     ATTACK_PATHS_NEW_FILE_HINTS,
@@ -142,6 +143,10 @@ from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported 
     PASSWORD_NIST_PROMPT_GUIDANCE,
     render_prompt_footer,
     render_prompt_text,
+)
+from ghostwriter.rolodex.data_parsers import (
+    STALE_SCANNER_WORKBOOK_MESSAGE,
+    scanner_workbook_stale,
 )
 from ghostwriter.rolodex.data_parsers import (
     NEXPOSE_CATEGORY_LABELS,
@@ -238,6 +243,7 @@ from ghostwriter.rolodex.password_scope import (
     EXCLUSION_REASONS,
     duplicate_entry,
     group_duplicate_hashes,
+    is_password_column,
     password_cracking_in_scope,
     scope_password_summary,
     scope_password_workbook,
@@ -345,7 +351,11 @@ def _summarize_dns_findings(findings: Mapping[str, Any]) -> Dict[str, Any]:
 
 # Generated-workbook keys stored on each Endpoint metrics entry that are
 # never sent with AI review prompts.
-ENDPOINT_PROMPT_EXCLUDED_KEYS = frozenset({"xlsx_base64", "xlsx_filename", "xlsx"})
+ENDPOINT_PROMPT_EXCLUDED_KEYS = frozenset({"xlsx_base64", "xlsx_filename", "xlsx", "xlsx_renderer"})
+# The version of the endpoint workbook renderer that writes every cell literally
+# (review finding CW-EP-01). A cached endpoint workbook with an older or no mark
+# is never delivered as it is when the computers it was made from are kept.
+ENDPOINT_WORKBOOK_RENDERER = 2
 
 
 def _build_nexpose_prompt_payload(
@@ -4893,6 +4903,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             metrics_payload["xlsx_base64"] = base64.b64encode(workbook_bytes).decode(
                 "ascii"
             )
+            # Which renderer wrote it: a cached workbook without this mark was
+            # written before every cell was written literally.
+            metrics_payload["xlsx_renderer"] = ENDPOINT_WORKBOOK_RENDERER
 
         return metrics_payload
 
@@ -5178,9 +5191,13 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 continue
             normalized_row: dict[str, str] = {}
             for key, value in row.items():
-                normalized_row[(key or "").strip()] = (value or "").strip()
+                header = (key or "").strip()
+                text = value or ""
+                # A recovered password is kept exactly as the file has it: its spaces
+                # are part of it (review CW-PW-05). Every other cell is trimmed.
+                normalized_row[header] = text if is_password_column(header) else text.strip()
             # Skip completely empty rows
-            if any(value for value in normalized_row.values()):
+            if any(value.strip() for value in normalized_row.values()):
                 normalized_rows.append(normalized_row)
 
         return normalized_rows, None
@@ -5689,6 +5706,14 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                     },
                     status=400,
                 )
+
+        # Some files are refused on what they hold as a whole: the forest's one
+        # dSHeuristics observation, Finding and Severity that agree. Nothing is
+        # stored, and an earlier valid file stays.
+        row_set_check = ATTACK_PATHS_ROW_SET_CHECKS.get(metric)
+        row_set_error = row_set_check(rows or []) if row_set_check else None
+        if row_set_error:
+            return JsonResponse({"error": row_set_error}, status=400)
 
         artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
         artifacts = dict(artifacts)
@@ -7918,6 +7943,9 @@ class ProjectNexposeDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin,
         if not payload:
             messages.error(request, "No Nexpose data file is available for download.")
             return HttpResponseRedirect(self.get_success_url(project))
+        if scanner_workbook_stale(payload):
+            messages.error(request, STALE_SCANNER_WORKBOOK_MESSAGE.format(label="Nexpose"))
+            return HttpResponseRedirect(self.get_success_url(project))
 
         filename = payload.get("xlsx_filename") or "nexpose_data.xlsx"
         content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -7986,6 +8014,9 @@ class ProjectWebDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin, Vie
         if not isinstance(payload, dict):
             messages.error(request, "No web data file is available for download.")
             return HttpResponseRedirect(self.get_success_url(project))
+        if scanner_workbook_stale(payload):
+            messages.error(request, STALE_SCANNER_WORKBOOK_MESSAGE.format(label="web application"))
+            return HttpResponseRedirect(self.get_success_url(project))
 
         workbook_b64 = payload.get("xlsx_base64")
         if not workbook_b64:
@@ -8006,6 +8037,59 @@ class ProjectWebDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin, Vie
         filename = payload.get("xlsx_filename") or "burp_data.xlsx"
         add_content_disposition_header(response, filename)
         return response
+
+
+def endpoint_workbook_for_delivery(
+    endpoint_artifacts: Any, domain_key: str, payload: Any
+) -> Tuple[Optional[bytes], str]:
+    """Return a domain's endpoint workbook as it may be delivered, and where it came from.
+
+    ``current``: the cached workbook, written by the current renderer.
+    ``rebuilt``: the cache was written by an older renderer (or cannot be
+    read), so the workbook is built again from the stored computers. Nothing
+    is saved: a download never writes the project.
+    ``stored``: only an older cached workbook is kept, with no computers to
+    build it from. The analyst may download it, named as such; the client's
+    copy leaves it out.
+    ``failed``: building it again failed. The older cache is not served in
+    its place. ``unavailable``: there is nothing to deliver.
+    """
+
+    payload = payload if isinstance(payload, Mapping) else {}
+    stored_bytes: Optional[bytes] = None
+    workbook_b64 = payload.get("xlsx_base64")
+    if workbook_b64:
+        try:
+            stored_bytes = base64.b64decode(workbook_b64)
+        except (ValueError, binascii.Error, TypeError):
+            stored_bytes = None
+    if stored_bytes and payload.get("xlsx_renderer") == ENDPOINT_WORKBOOK_RENDERER:
+        return stored_bytes, "current"
+
+    key = str(domain_key or "").strip().lower()
+    records = endpoint_artifacts.get("domains") if isinstance(endpoint_artifacts, Mapping) else None
+    for record in records if isinstance(records, list) else []:
+        if not isinstance(record, Mapping) or not isinstance(record.get("computers"), list):
+            continue
+        record_domain = str(record.get("domain") or record.get("name") or "").strip()
+        if record_domain.lower() != key:
+            continue
+        try:
+            rebuilt = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
+                record_domain,
+                record.get("computers") or [],
+                systems_ood=record.get("systems_ood"),
+                wifi_count=record.get("open_wifi"),
+                file_name=record.get("file_name"),
+            )
+            return base64.b64decode(rebuilt["xlsx_base64"]), "rebuilt"
+        except Exception as exc:  # pragma: no cover - defensive guard
+            # The type only: the message could quote a cell of the file.
+            logger.error("Unable to build the endpoint workbook: %s", type(exc).__name__)
+            return None, "failed"
+    if stored_bytes:
+        return stored_bytes, "stored"
+    return None, "unavailable"
 
 
 class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin, View):
@@ -8092,16 +8176,12 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             messages.error(request, "No endpoint data file is available for download.")
             return HttpResponseRedirect(self.get_success_url(project))
 
-        workbook_b64 = payload.get("xlsx_base64")
-        if not workbook_b64:
-            messages.error(request, "The endpoint data file is not available for download yet.")
+        workbook_bytes, source = endpoint_workbook_for_delivery(endpoint_artifacts, domain_key, payload)
+        if source == "failed":
+            messages.error(request, "Unable to build the endpoint data file.")
             return HttpResponseRedirect(self.get_success_url(project))
-
-        try:
-            workbook_bytes = base64.b64decode(workbook_b64)
-        except (ValueError, binascii.Error):  # pragma: no cover - defensive guard
-            logger.exception("Failed to decode endpoint XLSX payload")
-            messages.error(request, "Unable to decode the endpoint data file.")
+        if not workbook_bytes:
+            messages.error(request, "The endpoint data file is not available for download yet.")
             return HttpResponseRedirect(self.get_success_url(project))
 
         response = HttpResponse(
@@ -8109,6 +8189,11 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
         filename = payload.get("xlsx_filename") or "endpoint_data.xlsx"
+        if source == "stored":
+            # Only a workbook written by an older renderer is kept, with no computers to
+            # build it again: served as that, and named so. It is never sent to the client.
+            stem = filename[:-5] if filename.lower().endswith(".xlsx") else filename
+            filename = f"{stem} (as stored at upload).xlsx"
         add_content_disposition_header(response, filename)
         return response
 
@@ -8134,6 +8219,9 @@ class ProjectFirewallDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
         payload = artifacts.get("firewall_metrics") if isinstance(artifacts, dict) else None
         if not isinstance(payload, dict):
             messages.error(request, "No firewall data file is available for download.")
+            return HttpResponseRedirect(self.get_success_url(project))
+        if scanner_workbook_stale(payload):
+            messages.error(request, STALE_SCANNER_WORKBOOK_MESSAGE.format(label="firewall"))
             return HttpResponseRedirect(self.get_success_url(project))
 
         filename = payload.get("xlsx_filename") or "firewall_data.xlsx"

@@ -118,7 +118,7 @@ WIFI_KEYS = frozenset({"wifi_count", "open_wifi", "wifi_count_str", "wifi_risk_s
 WIFI_CAP_ISSUES = ("Systems connecting to Open WiFi networks",)
 # The workbook made from an Active Directory endpoint file. It has a sheet of
 # the open networks each computer joined, so it goes where the figures go.
-AD_WORKBOOK_KEYS = ("xlsx", "xlsx_base64", "xlsx_filename")
+AD_WORKBOOK_KEYS = ("xlsx", "xlsx_base64", "xlsx_filename", "xlsx_renderer")
 
 
 def project_wifi_state(project: Any, workbook_data: Any = None) -> str:

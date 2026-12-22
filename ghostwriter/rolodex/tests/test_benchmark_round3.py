@@ -981,7 +981,9 @@ class ArchiveMemberTests(BenchmarkHttpCase):
     def test_every_other_document_of_the_bundle_is_flat_as_well(self):
         self.rename("Client / Division")
         project = self.project
-        project.data_artifacts = dict(project.data_artifacts or {}, web_metrics={"xlsx_base64": "c3ludGhldGlj"})
+        # A web workbook written by the current renderer (review finding CW-12).
+        web_metrics = {"xlsx_base64": "c3ludGhldGlj", "xlsx_renderer": 2}
+        project.data_artifacts = dict(project.data_artifacts or {}, web_metrics=web_metrics)
         project.save()
         files = bundle(project)
         self.assertTrue(any("Web App" in name for name in files), list(files))

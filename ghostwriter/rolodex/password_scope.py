@@ -264,14 +264,26 @@ EXCLUSION_REASONS: Tuple[str, ...] = ("invalid_hash", "no_username", "ambiguous_
 
 
 def _csv_value(row: Any, key: str) -> str:
-    """Read a column of a password CSV row whatever the case of its header."""
+    """Read a column of a password CSV row whatever the case of its header, trimmed."""
+
+    return csv_exact(row, key).strip()
+
+
+def csv_exact(row: Any, key: str) -> str:
+    """Read a column as it is written. A recovered password's spaces are part of it (review CW-PW-05)."""
 
     if not isinstance(row, Mapping):
         return ""
     for current_key, value in row.items():
         if str(current_key or "").lower().strip() == key:
-            return str(value or "").strip()
+            return "" if value is None else str(value)
     return ""
+
+
+def is_password_column(header: Any) -> bool:
+    """Say whether a column holds a recovered password, whose text is kept exactly as written."""
+
+    return "password" in str(header or "").lower()
 
 
 def password_domain_key(row: Any) -> str:
@@ -333,11 +345,13 @@ def group_duplicate_hashes(domain_rows: Any) -> Tuple[List[Dict[str, Any]], Dict
         if ntlm_hash == EMPTY_NT_HASH:
             password = BLANK_PASSWORD_LABEL
         else:
+            # Compared as written: " secret " and "secret" are two passwords, and a password
+            # of spaces only is a password.
             cracked = {
-                _csv_value(row, "ntlm password")
+                csv_exact(row, "ntlm password")
                 for member in members
                 for row in member["rows"]
-                if _csv_value(row, "ntlm state").lower() != "not cracked" and _csv_value(row, "ntlm password")
+                if _csv_value(row, "ntlm state").lower() != "not cracked" and csv_exact(row, "ntlm password") != ""
             }
             if len(cracked) == 1:
                 password = next(iter(cracked))
@@ -375,24 +389,52 @@ def build_duplicate_hash_rows(domain_rows: Any) -> list:
 
 
 def stored_duplicate_groups(domain_payload: Any) -> List[Dict[str, Any]]:
-    """The groups a domain's stored ``duplicates`` list holds, for a domain whose rows are not kept.
+    """The groups a domain's stored ``duplicates`` list supports, for a domain whose rows are not kept.
 
-    Only entries in the current layout are read. An older entry (a count per
-    cracked password) is not a group by hash, and an older empty list does
-    not say no hash was shared: neither is turned into a group.
+    A stored list is a summary worked out earlier, possibly by older rules,
+    so it is not taken as it stands (review CW-PW-03). Only entries in the
+    current layout are read, and each is held to the rules the rows are:
+    a 32-character hex hash, usernames that are not blank, counted without
+    regard to case, and two or more distinct accounts. An account listed
+    under two hashes is in neither group. Whatever passes is still a
+    summary: the workbook marks it as not verified against the rows. An
+    older entry (a count per cracked password) or an older empty list says
+    nothing about shared hashes and gives no group.
     """
 
     stored = domain_payload.get("duplicates") if isinstance(domain_payload, Mapping) else None
-    groups: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = []
+    holders: Dict[str, set] = {}
     for entry in stored if isinstance(stored, list) else []:
         if not isinstance(entry, Mapping) or "NTLM Hash" not in entry:
             continue
-        usernames = str(entry.get("Usernames") or "")
+        ntlm_hash = str(entry.get("NTLM Hash") or "").strip().lower()
+        if not NTLM_HASH_PATTERN.match(ntlm_hash):
+            continue
+        accounts: Dict[str, str] = {}
+        for name in str(entry.get("Usernames") or "").split(USERNAME_SEPARATOR):
+            name = name.strip()
+            if name:
+                accounts.setdefault(name.lower(), name)
+        for key in accounts:
+            holders.setdefault(key, set()).add(ntlm_hash)
+        candidates.append({"hash": ntlm_hash, "password": str(entry.get("NTLM Password") or ""), "accounts": accounts})
+
+    groups: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        accounts = {
+            key: name for key, name in candidate["accounts"].items() if holders.get(key) == {candidate["hash"]}
+        }
+        if len(accounts) < 2:
+            continue
+        password = BLANK_PASSWORD_LABEL if candidate["hash"] == EMPTY_NT_HASH else candidate["password"]
         groups.append(
-            {
-                "hash": str(entry.get("NTLM Hash") or ""),
-                "password": str(entry.get("NTLM Password") or ""),
-                "accounts": [name for name in usernames.split(USERNAME_SEPARATOR) if name],
-            }
+            {"hash": candidate["hash"], "password": password, "accounts": [accounts[key] for key in sorted(accounts)]}
         )
+    # One group per hash: two stored entries for the same hash do not say which accounts are right.
+    counts: Dict[str, int] = {}
+    for group in groups:
+        counts[group["hash"]] = counts.get(group["hash"], 0) + 1
+    groups = [group for group in groups if counts[group["hash"]] == 1]
+    groups.sort(key=lambda group: (-len(group["accounts"]), group["hash"]))
     return groups

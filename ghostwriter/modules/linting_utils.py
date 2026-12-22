@@ -1,7 +1,11 @@
 """This contains utilities and values used by template linting."""
 
 from ghostwriter.reporting.models import RiskScoreRangeMapping
-from ghostwriter.rolodex.ad_attack_paths_scoring import ACL_PRINCIPAL_COUNT_KEYS, ATTACK_PATHS_METRIC_KEYS
+from ghostwriter.rolodex.ad_attack_paths_scoring import (
+    ACL_PRINCIPAL_COUNT_KEYS,
+    ATTACK_PATHS_METRIC_KEYS,
+    DEFERRED_REPORT_STATE_KEYS,
+)
 from ghostwriter.rolodex.data_parsers import normalize_nexpose_artifacts_map
 
 # Example JSON reporting data for loading into templates for rendering tests
@@ -2449,6 +2453,14 @@ def _build_ad_attack_paths_sample():
         sample[f"{count_key}_string"] = "2 and 0"
         sample[f"{count_key}_count_str"] = "2/0"
         sample[f"total_{count_key}_count"] = 2
+    # What each deferred check's counts rest on, per domain and over the project.
+    for state_key in DEFERRED_REPORT_STATE_KEYS:
+        sample[f"{state_key}_string"] = "at least 2 and not assessed"
+        sample[f"{state_key}_count_str"] = "at least 2/not assessed"
+        sample[f"{state_key}_states"] = ["incomplete", "not assessed"]
+        sample[f"{state_key}_state_str"] = "incomplete/not assessed"
+        sample[f"{state_key}_total_complete"] = False
+        sample[f"total_{state_key}_count_str"] = "at least 2"
 
     return sample
 

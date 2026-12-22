@@ -1155,30 +1155,90 @@ def score_pre_win2000_access(rows: Sequence[Mapping[str, Any]]) -> Optional[int]
 
 _DS_ALLOWED = "allowed"
 _DS_BLOCKED = "blocked (default)"
+_DS_UNKNOWN = "unknown"
+# What the script writes in AnonymousOperations, and the Finding it writes with each.
+_DS_COHERENT = {(_DS_ALLOWED, "yes"), (_DS_BLOCKED, "no"), (_DS_UNKNOWN, "unknown")}
+
+
+def ds_heuristics_observation(rows: Optional[Sequence[Mapping[str, Any]]]) -> Optional[str]:
+    """The forest's one observation (``allowed``, ``blocked (default)`` or ``unknown``), or ``None``.
+
+    The script writes exactly one row for the forest (review CW-AD-01). A
+    file with no row, two rows (two forests, or two answers for one) or a
+    row whose AnonymousOperations and Finding disagree observes nothing.
+    """
+
+    rows = [row for row in rows or [] if isinstance(row, Mapping)]
+    if len(rows) != 1:
+        return None
+    pair = (_lower(rows[0], "AnonymousOperations"), _lower(rows[0], "Finding"))
+    return pair[0] if pair in _DS_COHERENT else None
 
 
 def count_ds_heuristics(rows: Sequence[Mapping[str, Any]]) -> int:
     """1 when the forest allows anonymous LDAP operations, else 0."""
 
-    return 1 if any(_lower(row, "AnonymousOperations") == _DS_ALLOWED for row in rows or []) else 0
+    return 1 if ds_heuristics_observation(rows) == _DS_ALLOWED else 0
 
 
 def unknown_ds_heuristics(rows: Sequence[Mapping[str, Any]]) -> int:
-    return sum(1 for row in rows or [] if _lower(row, "AnonymousOperations") not in {_DS_ALLOWED, _DS_BLOCKED})
+    """The rows that observe nothing: all of them unless the file is one clear Allowed or Blocked row."""
+
+    return 0 if ds_heuristics_observation(rows) in {_DS_ALLOWED, _DS_BLOCKED} else len(rows or [])
 
 
 def score_ds_heuristics(
     rows: Sequence[Mapping[str, Any]], pre_win2000_rows: Optional[Sequence[Mapping[str, Any]]] = None
 ) -> Optional[int]:
-    """5 when anonymous operations are allowed, 6 when the domain's D-1 also lets anonymous users read."""
+    """5 when anonymous operations are allowed, 6 when the domain's D-1 also lets anonymous users read.
 
-    if not rows:
-        return 1
-    if count_ds_heuristics(rows):
+    Not assessed (``None``) unless the file is the forest's one observation,
+    Allowed or Blocked: an empty file says nothing, and two rows cannot be
+    told apart.
+    """
+
+    observation = ds_heuristics_observation(rows)
+    if observation == _DS_ALLOWED:
         return 6 if _finding_yes_rows(pre_win2000_rows or []) else 5
-    if any(_lower(row, "AnonymousOperations") == _DS_BLOCKED for row in rows):
+    if observation == _DS_BLOCKED:
         return 1
     return None
+
+
+def ds_heuristics_rows_error(rows: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Why an uploaded dSHeuristics file is refused, or ``None``. Says nothing of the cells' values."""
+
+    count = len([row for row in rows or [] if isinstance(row, Mapping)])
+    if count != 1:
+        return (
+            f"This dSHeuristics file holds {count} rows. The script writes exactly one row, for the forest: "
+            "upload the file it wrote, unchanged, for each domain of that forest."
+        )
+    if ds_heuristics_observation(rows) is None:
+        return (
+            "AnonymousOperations and Finding do not agree in this dSHeuristics file. The script writes Allowed "
+            "with Yes, Blocked (default) with No and Unknown with Unknown."
+        )
+    return None
+
+
+def pre_win2000_access_rows_error(rows: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Why an uploaded Pre-Windows 2000 Access file is refused, or ``None``: Finding and Severity must agree."""
+
+    for index, row in enumerate(rows or [], start=2):
+        if _yes(row, "Finding") != (_lower(row, "Severity") == "high"):
+            return (
+                f"Row {index} of this Pre-Windows 2000 Access file has a Finding and a Severity that do not agree. "
+                "The script writes High with Yes and - with every other Finding."
+            )
+    return None
+
+
+# Checks over the whole file, run on upload after the cell rules: a file that fails is refused.
+ATTACK_PATHS_ROW_SET_CHECKS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], Optional[str]]] = {
+    "ds_heuristics": ds_heuristics_rows_error,
+    "pre_win2000_access": pre_win2000_access_rows_error,
+}
 
 
 # D-3 operator groups, DnsAdmins and Schema Admins. ``Finding = Yes`` is an
@@ -1256,16 +1316,26 @@ def score_orphaned_admin_count(rows: Sequence[Mapping[str, Any]]) -> Optional[in
 ACL_PRINCIPAL_COUNT_KEYS = ("acl_principal_members", "acl_principal_members_dcsync", "acl_principal_members_tier0")
 
 
+_ACL_DECIDED_ENABLED = {"true", "false", "n/a"}
+_ACL_DECIDED_TIER0 = {"yes", "no"}
+
+
+def _acl_member_decided(row: Mapping[str, Any]) -> bool:
+    """Say whether a member row says both whether the account is enabled and whether it is tier 0."""
+
+    return _lower(row, "Enabled") in _ACL_DECIDED_ENABLED and _lower(row, "Tier0") in _ACL_DECIDED_TIER0
+
+
 def unknown_acl_principal_members(rows: Sequence[Mapping[str, Any]]) -> int:
-    """Count the principals not expanded (no SID, lookup failed, not found, cap reached) and members whose state
-    could not be read."""
+    """Count the principals not expanded (no SID, lookup failed, not found, cap reached) and the members
+    that do not say whether they are enabled or tier 0."""
 
     unread = 0
     for row in rows or []:
         member = _lower(row, "Member")
         if member.startswith("(not expanded") or member.startswith("(more than"):
             unread += 1
-        elif _member_row(row) and _lower(row, "Enabled") == "unknown":
+        elif _member_row(row) and not _acl_member_decided(row):
             unread += 1
     return unread
 
@@ -1273,16 +1343,26 @@ def unknown_acl_principal_members(rows: Sequence[Mapping[str, Any]]) -> int:
 def acl_principal_member_counts(rows: Optional[Sequence[Mapping[str, Any]]]) -> Dict[str, Any]:
     """The distinct enabled members that are not tier 0, over both sources and per source.
 
-    ``None`` for every value while the file has not been uploaded.
+    ``None`` for every count while the file has not been uploaded, and when
+    it holds no readable evidence: a file of principals none of which could
+    be expanded says nothing about who holds the rights (review CW-AD-02).
+    A member that does not say whether it is enabled or tier 0 is left out of
+    the counts and counted as unknown, so a count beside unknown rows is a
+    lower bound. An empty file, or a group expanded to ``(none)``, is a
+    readable zero.
     """
 
+    empty = {key: None for key in ACL_PRINCIPAL_COUNT_KEYS}
     if not isinstance(rows, list):
-        return {key: None for key in ACL_PRINCIPAL_COUNT_KEYS + ("acl_principal_members_truncated",)}
+        return dict(empty, acl_principal_members_truncated=None)
+    readable = not rows or any(
+        _lower(row, "Member") == "(none)" or (_member_row(row) and _acl_member_decided(row)) for row in rows
+    )
+    truncated = any(_lower(row, "Member").startswith("(more than") for row in rows)
+    if not readable:
+        return dict(empty, acl_principal_members_truncated=truncated)
     members: Dict[str, set] = {"": set(), "dcsync": set(), "tier0acl": set()}
-    truncated = False
     for row in rows:
-        if _lower(row, "Member").startswith("(more than"):
-            truncated = True
         if not _member_row(row) or _lower(row, "Enabled") != "true" or _lower(row, "Tier0") != "no":
             continue
         name = _lower(row, "Member")
@@ -1296,6 +1376,101 @@ def acl_principal_member_counts(rows: Optional[Sequence[Mapping[str, Any]]]) -> 
         "acl_principal_members_tier0": len(members["tier0acl"]),
         "acl_principal_members_truncated": truncated,
     }
+
+
+# What a report may say of each deferred check's count, per domain (review
+# CW-AD-02): a count is only a count when the file was uploaded and read in
+# full. ``not assessed`` (no file), ``skipped`` (no file, and the audit run
+# says it skipped the check), ``not read`` (a file with no row that could be
+# read), ``incomplete`` (some rows could not be read, a group was capped, or
+# the audit run says the check was incomplete: the count is a lower bound) and
+# ``complete``.
+DEFERRED_REPORT_METRICS = ("pre_win2000_access", "ds_heuristics", "operator_group_members", "orphaned_admin_count")
+STATE_NOT_ASSESSED = "not assessed"
+STATE_SKIPPED = "skipped"
+STATE_NOT_READ = "not read"
+STATE_INCOMPLETE = "incomplete"
+STATE_COMPLETE = "complete"
+_DEFERRED_SCORERS: Dict[str, Callable[[Sequence[Mapping[str, Any]]], Optional[int]]] = {
+    "pre_win2000_access": score_pre_win2000_access,
+    "ds_heuristics": score_ds_heuristics,
+    "operator_group_members": score_operator_group_members,
+    "orphaned_admin_count": score_orphaned_admin_count,
+}
+
+
+def _run_status_incomplete(status: Any) -> bool:
+    text = str(status or "").strip().lower()
+    return "incomplete" in text or text == "unknown"
+
+
+def _missing_file_state(status: Any) -> str:
+    return STATE_SKIPPED if str(status or "").strip().lower().startswith("skipped") else STATE_NOT_ASSESSED
+
+
+def deferred_report_states(
+    domain_artifacts: Optional[Mapping[str, Any]], run_statuses: Optional[Mapping[str, Any]] = None
+) -> Dict[str, str]:
+    """``{metric}_state`` for the four deferred metrics and ``acl_principal_members_state``.
+
+    Read from the domain's uploaded rows. The audit run's status (from the
+    domain's ``_AD.log``) can only make a state weaker: it says the run was
+    incomplete, or that a check with no file was skipped. It never stands in
+    for a count, and a status from a log that may not be the run the files
+    came from never makes a file look complete.
+    """
+
+    artifacts = domain_artifacts if isinstance(domain_artifacts, Mapping) else {}
+    statuses = run_statuses if isinstance(run_statuses, Mapping) else {}
+    states: Dict[str, str] = {}
+    for metric in DEFERRED_REPORT_METRICS:
+        rows = artifacts.get(metric)
+        status = statuses.get(f"{metric}_run_status")
+        if not isinstance(rows, list):
+            state = _missing_file_state(status)
+        elif _DEFERRED_SCORERS[metric](rows) is None:
+            state = STATE_NOT_READ
+        elif unknown_count(metric, rows) or _run_status_incomplete(status):
+            state = STATE_INCOMPLETE
+        else:
+            state = STATE_COMPLETE
+        states[f"{metric}_state"] = state
+
+    rows = artifacts.get("acl_principal_members")
+    status = statuses.get("acl_principal_members_run_status")
+    counts = acl_principal_member_counts(rows)
+    if not isinstance(rows, list):
+        state = _missing_file_state(status)
+    elif counts["acl_principal_members"] is None:
+        state = STATE_NOT_READ
+    elif unknown_acl_principal_members(rows) or counts["acl_principal_members_truncated"]:
+        state = STATE_INCOMPLETE
+    elif _run_status_incomplete(status):
+        state = STATE_INCOMPLETE
+    else:
+        state = STATE_COMPLETE
+    states["acl_principal_members_state"] = state
+    return states
+
+
+# The state each report count of the deferred checks is qualified by.
+DEFERRED_REPORT_STATE_KEYS: Dict[str, str] = {
+    **{metric: f"{metric}_state" for metric in DEFERRED_REPORT_METRICS},
+    **{key: "acl_principal_members_state" for key in ACL_PRINCIPAL_COUNT_KEYS},
+}
+
+
+def deferred_count_text(value: Any, state: Any) -> str:
+    """A deferred check's count as a report may print it: a number only when it is complete."""
+
+    count = safe_int(value, 0) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+    if state == STATE_COMPLETE:
+        return str(count)
+    if state == STATE_INCOMPLETE:
+        return f"at least {count}"
+    if state in (STATE_SKIPPED, STATE_NOT_READ):
+        return str(state)
+    return STATE_NOT_ASSESSED
 
 
 # How each check's run went, from the ``Attack Path Counts:`` section of the
@@ -2431,6 +2606,13 @@ def derived_domain_values(domain_artifacts: Optional[Mapping[str, Any]]) -> Dict
 
     # Who the DCSync and tier-0 principals stand for (D-5), for the report and the CAP entry.
     values.update(acl_principal_member_counts(artifacts.get("acl_principal_members")))
+
+    # The deferred checks' counts follow the stored rows under the rules of now, so a
+    # count kept from an upload under earlier rules (or for a file since removed) is
+    # neither reported nor turned into a CAP entry.
+    for metric in DEFERRED_REPORT_METRICS:
+        rows = artifacts.get(metric)
+        values[metric] = ATTACK_PATHS_COUNT_FUNCTIONS[metric](rows) if isinstance(rows, list) else None
     return values
 
 

@@ -30,9 +30,22 @@ from ghostwriter.rolodex.data_parsers import _write_literal_cell
 from ghostwriter.rolodex.password_scope import (
     DUPLICATES_HEADERS,
     USERNAME_SEPARATOR,
+    csv_exact,
     group_duplicate_hashes,
+    is_password_column,
     rows_by_domain,
     stored_duplicate_groups,
+)
+
+# Written under a domain's duplicates when the cracking file's rows for it are not kept,
+# so shared hashes cannot be worked out from them (review CW-PW-03).
+UNVERIFIED_SUMMARY_NOTE = (
+    "Not verified: the cracking file's rows for this domain are not kept, so these groups come from a summary "
+    "stored earlier and were checked only against what it holds. Upload the cracking file again to confirm them."
+)
+NOT_ASSESSED_NOTE = (
+    "Not assessed: the cracking file's rows for this domain are not kept, so shared hashes cannot be worked out. "
+    "Upload the cracking file again."
 )
 
 # Excel's limit on the text of one cell, counted in UTF-16 code units.
@@ -159,19 +172,23 @@ def _tab_name(base: str, domain: str) -> str:
 
 
 def _row_value(entry: Mapping[str, Any], key: str) -> str:
-    for current_key, value in entry.items():
-        if str(current_key or "").lower().strip() == key:
-            return str(value or "").strip()
-    return ""
+    """A cell of a row: a recovered password exactly as stored, anything else trimmed."""
+
+    value = csv_exact(entry, key)
+    return value if is_password_column(key) else value.strip()
 
 
 def _duplicate_groups(domain_key: str, domain_payload: Mapping[str, Any], raw_by_domain: Mapping[str, list]):
-    """The groups of a domain's ``duplicates`` tab: from its stored rows when kept, else its stored list."""
+    """The groups of a domain's ``duplicates`` tab, and whether they were worked out from its rows.
+
+    From the stored rows of the cracking file when they are kept. Else from
+    the stored summary, held to the same rules, and marked as not verified.
+    """
 
     domain_rows = raw_by_domain.get(str(domain_key or "").strip().lower() or "nodomain")
     if domain_rows:
-        return group_duplicate_hashes(domain_rows)[0]
-    return stored_duplicate_groups(domain_payload)
+        return group_duplicate_hashes(domain_rows)[0], True
+    return stored_duplicate_groups(domain_payload), False
 
 
 def render_password_workbook(
@@ -252,9 +269,10 @@ def render_password_workbook(
         ):
             write_table(names.claim(sheets.get(key) or _tab_name(base, domain_name)), headers, rows_of(key, headers))
 
-        # No tab when no hash is shared, as in passwordProcessing.ps1.
-        groups = _duplicate_groups(domain_key, domain_payload, raw_by_domain)
-        if not groups:
+        # No tab when the rows show no shared hash, as in passwordProcessing.ps1. Without the
+        # rows nothing is known either way, and the tab says so rather than being left out.
+        groups, from_rows = _duplicate_groups(domain_key, domain_payload, raw_by_domain)
+        if not groups and from_rows:
             continue
         duplicates_sheet = names.claim(sheets.get("duplicates") or _tab_name("duplicates", domain_name))
         overflow_sheet = None
@@ -268,6 +286,9 @@ def render_password_workbook(
             if overflowed:
                 overflow_rows.extend([group.get("hash", ""), name] for name in accounts)
             summary_rows.append([group.get("hash", ""), group.get("password", ""), len(accounts), cell])
+        if not from_rows:
+            summary_rows += [[None] * len(DUPLICATES_HEADERS)]
+            summary_rows.append([UNVERIFIED_SUMMARY_NOTE if groups else NOT_ASSESSED_NOTE, None, None, None])
         write_table(duplicates_sheet, DUPLICATES_HEADERS, summary_rows)
         if overflow_sheet:
             write_table(overflow_sheet, OVERFLOW_HEADERS, overflow_rows)

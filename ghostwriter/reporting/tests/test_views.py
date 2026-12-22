@@ -65,6 +65,7 @@ from ghostwriter.modules.reportwriter.jinja_funcs import (
 )
 from ghostwriter.reporting.templatetags import report_tags
 from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
+from ghostwriter.rolodex.data_parsers import SCANNER_WORKBOOK_RENDERER
 from ghostwriter.rolodex.models import ProjectArtifactFile, ProjectDataFile
 
 logging.disable(logging.CRITICAL)
@@ -2497,7 +2498,9 @@ class GenerateReportTests(TestCase):
     def test_firewall_artifact_file_included_in_supplemental_zip(self):
         artifact_file = self._create_firewall_artifact_file(b"PK\x03\x04firewall")
         self._set_firewall_metrics(
-            xlsx={"artifact_file_id": artifact_file.pk, "filename": "firewall_data.xlsx"}
+            xlsx={"artifact_file_id": artifact_file.pk, "filename": "firewall_data.xlsx"},
+            # Written by the current renderer (review finding CW-12).
+            xlsx_renderer=SCANNER_WORKBOOK_RENDERER,
         )
 
         files = SupplementalDocumentBuilder(self.report.project).build()
@@ -2506,14 +2509,20 @@ class GenerateReportTests(TestCase):
         self.assertIn(self._firewall_supplemental_filename(), contents)
         self.assertEqual(contents[self._firewall_supplemental_filename()], b"PK\x03\x04firewall")
 
-    def test_firewall_legacy_base64_still_included_in_supplemental_zip(self):
+    def test_firewall_base64_included_in_supplemental_zip_only_from_the_current_renderer(self):
+        # A workbook stored as base64 is still read. One from before every cell was written
+        # literally (no renderer mark: every base64 firewall workbook predates file storage)
+        # is left out until the next rebuild makes it again (review finding CW-12).
         self._set_firewall_metrics(xlsx_base64=base64.b64encode(b"PK\x03\x04legacy").decode("ascii"))
+        filenames = [name for name, _ in SupplementalDocumentBuilder(self.report.project).build()]
+        self.assertNotIn(self._firewall_supplemental_filename(), filenames)
 
-        files = SupplementalDocumentBuilder(self.report.project).build()
-        contents = dict(files)
-
-        self.assertIn(self._firewall_supplemental_filename(), contents)
-        self.assertEqual(contents[self._firewall_supplemental_filename()], b"PK\x03\x04legacy")
+        self._set_firewall_metrics(
+            xlsx_base64=base64.b64encode(b"PK\x03\x04current").decode("ascii"),
+            xlsx_renderer=SCANNER_WORKBOOK_RENDERER,
+        )
+        contents = dict(SupplementalDocumentBuilder(self.report.project).build())
+        self.assertEqual(contents[self._firewall_supplemental_filename()], b"PK\x03\x04current")
 
     def test_firewall_missing_artifact_file_is_skipped(self):
         self._set_firewall_metrics(xlsx={"artifact_file_id": 999999, "filename": "firewall_data.xlsx"})

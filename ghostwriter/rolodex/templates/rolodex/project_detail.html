@@ -7946,10 +7946,17 @@
                 if (fileName) {
                   const parts = ['Uploaded: ' + fileName];
                   if (contextFile.key === 'acl_principal_members'
+                      && domain.acl_principal_members_state === 'not read') {
+                    parts.push('no member could be read from it, so it says nothing about who holds these rights');
+                  }
+                  if (contextFile.key === 'acl_principal_members'
                       && typeof domain.acl_principal_members === 'number') {
                     // Who the DCSync and tier-0 principals stand for (D-5).
-                    parts.push(domain.acl_principal_members + ' enabled accounts that are not administrators hold '
-                      + 'these rights (DCSync ' + (domain.acl_principal_members_dcsync || 0) + ', tier-0 '
+                    // A count beside rows that could not be read is a lower bound.
+                    const atLeast = domain.acl_principal_members_state === 'incomplete' ? 'at least ' : '';
+                    parts.push(atLeast + domain.acl_principal_members + ' enabled accounts that are not '
+                      + 'administrators hold these rights (DCSync ' + atLeast
+                      + (domain.acl_principal_members_dcsync || 0) + ', tier-0 ' + atLeast
                       + (domain.acl_principal_members_tier0 || 0) + ')');
                     if (domain.acl_principal_members_truncated) {
                       parts.push('a group has more than 500 members, so not all are listed');
