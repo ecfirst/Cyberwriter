@@ -3529,6 +3529,12 @@ def _projection_status(project: Any) -> ProjectionStatus:
     return ProjectionStatus(projection_current(project), attack_paths_projection_current(project))
 
 
+def projection_status(project: Any) -> ProjectionStatus:
+    """Whether each of the project's projections is current, as the project holds them now. Nothing is changed."""
+
+    return _projection_status(project)
+
+
 def refresh_projections(project: Any) -> ProjectionStatus:
     """Work the project's stored projections out again where they are not current, and say whether each now is.
 
@@ -3550,12 +3556,30 @@ def refresh_projections(project: Any) -> ProjectionStatus:
     and says so (``withheld_projection``, ``withheld_attack_paths``).
     """
 
+    return _refresh(project, take_lock=True)
+
+
+def refresh_projections_held(project: Any) -> ProjectionStatus:
+    """:func:`refresh_projections` for a request that holds the project's data lock already.
+
+    A request that changes the project's data takes the lock before it reads
+    anything; the projections are worked out again under that lock, in a
+    savepoint of the request's transaction, so a failed rebuild leaves the
+    request free to go on, its lock held, with the project read back as it
+    is stored.
+    """
+
+    return _refresh(project, take_lock=False)
+
+
+def _refresh(project: Any, *, take_lock: bool) -> ProjectionStatus:
     before = _projection_status(project)
     if before.current:
         return before
     try:
         with transaction.atomic():
-            project.lock_for_data_update()
+            if take_lock:
+                project.lock_for_data_update()
             if not _projection_status(project).current:
                 project.rebuild_data_artifacts(changed_file_ids=set())
     except Exception as exc:  # pylint: disable=broad-except

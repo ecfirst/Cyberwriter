@@ -8,10 +8,15 @@ UTF-16 with a byte-order mark, CRLF, distinguished names in ``Domain``,
 
 # Standard Libraries
 import json
-from unittest import mock
+import os
+import shutil
+import subprocess
+import tempfile
+from unittest import mock, skipUnless
 
 # Django Imports
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.serializers.json import DjangoJSONEncoder
 from django.test import Client, SimpleTestCase, TestCase
 from django.urls import reverse
 
@@ -20,10 +25,12 @@ from ghostwriter.factories import MgrFactory, ProjectFactory
 from ghostwriter.modules.linting_utils import LINTER_CONTEXT
 from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
 from ghostwriter.rolodex import ad_attack_paths_scoring as aap
+from ghostwriter.rolodex import benchmark_results
 from ghostwriter.rolodex.data_parsers import ATTACK_PATHS_CAP_ISSUES, build_workbook_ad_attack_paths_response
 from ghostwriter.modules.custom_serializers import ProjectSerializer
 from ghostwriter.rolodex.models import Project, ProjectBusyError, normalize_project_scoping
 from ghostwriter.rolodex.scoring import attack_paths as attack_paths_option
+from ghostwriter.rolodex.tests.test_endpoint_workbook import ENDPOINT_CSV
 
 PASSWORD = "Synthetic-Test-Login-7"
 DOMAIN = "corp.example.test"
@@ -102,6 +109,33 @@ def script_file(header, rows, name):
 
 def dict_rows(header, rows):
     return [dict(zip(header, row)) for row in rows]
+
+
+DNS_CSV = "Test,Status\nSPF record,FAIL\nDMARC record,PASS\n"
+REPLAY_SCRIPT = os.path.join(os.path.dirname(__file__), "js", "replay_workbook_answers.js")
+
+
+def script_file_text(name, text):
+    return SimpleUploadedFile(name, text.encode("utf-8"), content_type="text/csv")
+
+
+def replay_on_the_page(context, answers):
+    """What the page's Grades dialog shows as drawn from ``context`` and after each answer, by its own functions."""
+
+    payload = {
+        "risk_score_map": context["risk_score_map_json"],
+        "scoping": context["project_scoping_json"],
+        "workbook": context["workbook_data_json"],
+        "answers": answers,
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "replay.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, cls=DjangoJSONEncoder)
+        result = subprocess.run(["node", REPLAY_SCRIPT, path], capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode:
+        raise AssertionError(f"the replay failed: {result.stderr[-2000:]}")
+    return json.loads(result.stdout)
 
 
 class DeferredScorerTests(SimpleTestCase):
@@ -1041,6 +1075,149 @@ class ProjectionFreshnessTests(DeferredUploadCase):
         self.assertFalse((project.cap.get("ad_attack_paths") or {}).get("ad_attack_paths_cap_map"))
         self.assertNotIn(DOMAIN, json.dumps(ProjectSerializer(project).data["data_responses"]))
 
+    # Round 5: every answer the page draws its workbook state from (review CW-AD-02).
+
+    def upload_to_another_area(self, project, kind):
+        """An upload that changes another area and answers with the whole workbook; neither rebuilds."""
+
+        if kind == "endpoint":
+            data = {"domain": "corp.example.test", "endpoint_csv": script_file_text("endpoint.csv", ENDPOINT_CSV)}
+        else:
+            data = {"domain": "example.test", "dns_csv": script_file_text("dns.csv", DNS_CSV)}
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
+        response = self.http.post(url, data)
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        return response.json(), Project.objects.get(pk=project.pk)
+
+    def assert_answer_withheld(self, answer):
+        self.assertIs(answer["attack_paths_current"], False)
+        grade = answer["workbook_data"]["external_internal_grades"]["iam"]["ad_attack_paths"]
+        self.assertTrue(grade[aap.PROJECTION_WITHHELD_KEY])
+        self.assertEqual((grade["score"], grade["risk"]), (None, None))
+        self.assertEqual(grade[aap.GRADES_WITHHELD_KEY], ["iam", "overall"])
+        self.assertEqual(self.iam_and_overall_of(answer["workbook_data"]), (None, None))
+
+    def assert_answer_current(self, answer, stored):
+        self.assertIs(answer["attack_paths_current"], True)
+        self.assertTrue(aap.attack_paths_projection_current(stored))
+        iam = answer["workbook_data"]["external_internal_grades"]["iam"]
+        self.assertNotIn(aap.PROJECTION_WITHHELD_KEY, iam["ad_attack_paths"])
+        self.assertEqual(iam, stored.workbook_data["external_internal_grades"]["iam"])
+        self.assertNotEqual(iam["grade"], "F")
+        self.assertEqual(self.iam_and_overall_of(answer["workbook_data"]), self.iam_and_overall(stored))
+        self.assertEqual(self.iam_and_overall(stored), (iam["grade"], self.overall_from_totals(stored)))
+
+    @staticmethod
+    def iam_and_overall_of(workbook):
+        return workbook["report_card"].get("iam"), workbook["report_card"].get("overall")
+
+    def stale_page(self):
+        """A tier project with the old D-1 finding, whose page could not work the values out again."""
+
+        project = self.stale_tier_grades({"iam": "F", "overall": "F"}, [])
+        with self.busy():
+            page = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": project.pk}))
+        self.assertEqual(self.iam_and_overall_of(page.context["workbook_data_json"]), (None, None))
+        return project, page
+
+    def test_an_upload_to_another_area_answers_with_the_values_worked_out_again(self):
+        for kind in ("endpoint", "dns"):
+            with self.subTest(kind):
+                project, _page = self.stale_page()
+                answer, stored = self.upload_to_another_area(project, kind)
+                self.assert_answer_current(answer, stored)
+                if kind == "endpoint":
+                    self.assertIn("corp.example.test", stored.data_artifacts["endpoint"]["metrics"])
+                else:
+                    self.assertIn("example.test", json.dumps(stored.workbook_data.get("dns")))
+
+    def test_when_they_cannot_be_worked_out_again_the_upload_answers_with_them_withheld(self):
+        project, _page = self.stale_page()
+        with mock.patch.object(
+            Project, "rebuild_data_artifacts", side_effect=RuntimeError("synthetic cell text")
+        ), mock.patch.object(benchmark_results.logger, "error") as logged:
+            answer, stored = self.upload_to_another_area(project, "endpoint")
+        self.assert_answer_withheld(answer)
+        self.assertNotIn("synthetic cell text", repr(logged.call_args_list))
+        # The upload is kept, and nothing stored is withheld or changed besides it.
+        self.assertIn("corp.example.test", stored.data_artifacts["endpoint"]["metrics"])
+        self.assertFalse(aap.attack_paths_projection_current(stored))
+        self.assertEqual(self.iam_and_overall(stored), ("F", "F"))
+        self.assertEqual(stored.workbook_data["external_internal_grades"]["iam"]["ad_attack_paths"]["score"], 6.0)
+        self.assertEqual(stored.workbook_data["report_card_manual"], [])
+
+    def test_a_score_or_grade_save_is_refused_while_they_cannot_be_worked_out_again(self):
+        project, _page = self.stale_page()
+        kept = Project.objects.get(pk=project.pk).workbook_data
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
+        for payload in (
+            {"grades": {"iam": "High", "overall": None}, "grades_edited": ["iam"]},
+            {"scores": {"iam": {"ad_attack_paths": None}}, "scores_shown": {"iam": {"ad_attack_paths": None}}},
+        ):
+            with self.subTest(sorted(payload)), mock.patch.object(
+                Project, "rebuild_data_artifacts", side_effect=RuntimeError("x")
+            ):
+                response = self.http.post(url, data=json.dumps(payload), content_type="application/json")
+                self.assertEqual(response.status_code, 409, response.content[:300])
+                self.assertIn("no score or grade was saved", response.json()["error"])
+                self.assertEqual(Project.objects.get(pk=project.pk).workbook_data, kept)
+
+    def test_the_workbook_read_after_a_background_upload_follows_the_page(self):
+        project, _page = self.stale_page()
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
+        with self.busy():
+            answer = self.http.get(url).json()
+        self.assert_answer_withheld(answer)
+        self.assertFalse(aap.attack_paths_projection_current(Project.objects.get(pk=project.pk)))
+        self.assertEqual(self.iam_and_overall(Project.objects.get(pk=project.pk)), ("F", "F"))
+        answer = self.http.get(url).json()
+        self.assert_answer_current(answer, Project.objects.get(pk=project.pk))
+        # With the values current, the read works nothing out again.
+        with mock.patch.object(Project, "rebuild_data_artifacts") as rebuilt:
+            answer = self.http.get(url).json()
+        rebuilt.assert_not_called()
+        self.assertIs(answer["attack_paths_current"], True)
+
+    def test_on_a_current_project_an_upload_works_nothing_out_again(self):
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": "F"}, []))
+        with mock.patch.object(Project, "rebuild_data_artifacts") as rebuilt:
+            answer, _stored = self.upload_to_another_area(stored, "endpoint")
+        rebuilt.assert_not_called()
+        self.assertIs(answer["attack_paths_current"], True)
+        self.assertNotIn(
+            aap.PROJECTION_WITHHELD_KEY,
+            answer["workbook_data"]["external_internal_grades"]["iam"]["ad_attack_paths"],
+        )
+
+    def test_a_refused_upload_leaves_the_project_as_it_was_the_refresh_included(self):
+        project, _page = self.stale_page()
+        before = Project.objects.get(pk=project.pk)
+        kept = (before.workbook_data, before.data_artifacts, before.data_responses, before.cap)
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
+        response = self.http.post(url, {"domain": "", "endpoint_csv": script_file_text("endpoint.csv", ENDPOINT_CSV)})
+        self.assertEqual(response.status_code, 400, response.content[:300])
+        again = Project.objects.get(pk=project.pk)
+        self.assertEqual((again.workbook_data, again.data_artifacts, again.data_responses, again.cap), kept)
+        self.assertFalse(aap.attack_paths_projection_current(again))
+
+    @skipUnless(shutil.which("node"), "Node.js runs the page's own functions")
+    def test_the_page_keeps_the_grades_withheld_until_an_answer_is_current(self):
+        project, page = self.stale_page()
+        with mock.patch.object(Project, "rebuild_data_artifacts", side_effect=RuntimeError("x")):
+            withheld, _stored = self.upload_to_another_area(project, "endpoint")
+        # An answer such as a handler that holds to no read contract would give: the stored values.
+        silent = {"workbook_data": Project.objects.get(pk=project.pk).workbook_data}
+        current, stored = self.upload_to_another_area(project, "dns")
+        seen = replay_on_the_page(page.context, [withheld, silent, current])
+        self.assertEqual(len(seen), 4)
+        for entry in seen[:3]:
+            self.assertEqual(entry, {"iam": "", "iam_withheld": True, "overall": "", "overall_withheld": True})
+        iam_grade, overall = self.iam_and_overall(stored)
+        self.assertTrue(iam_grade and overall)
+        self.assertEqual(
+            seen[3], {"iam": iam_grade, "iam_withheld": False, "overall": overall, "overall_withheld": False}
+        )
+
 
 def stale_view_workbook(source=None, manual=None):
     """A workbook as an earlier version left it: an old D-1 finding scored 6, High, and the grades that followed."""
@@ -1267,6 +1444,27 @@ class CaProjectionWithholdingTests(DeferredUploadCase):
         self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
         self.assertIsNotNone(stored.workbook_data["report_card"]["overall"])
         self.assertFalse({"iam", "overall"} & set(stored.workbook_data.get("report_card_manual") or []))
+
+    def test_an_upload_on_the_withheld_page_answers_with_the_values_worked_out_again(self):
+        self.upload_all()
+        self.make_stale(score=6.0, risk="High", computed_score=6.0)
+        with mock.patch.object(Project, "lock_for_data_update", side_effect=ProjectBusyError("x")):
+            page = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        self.assertIsNone(page.context["workbook_data_json"]["report_card"].get("overall"))
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+        response = self.http.post(
+            url, {"domain": "corp.example.test", "endpoint_csv": script_file_text("endpoint.csv", ENDPOINT_CSV)}
+        )
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        answer = response.json()
+        stored = Project.objects.get(pk=self.project.pk)
+        self.assertIs(answer["attack_paths_current"], True)
+        self.assertTrue(aap.attack_paths_projection_current(stored))
+        iam = answer["workbook_data"]["external_internal_grades"]["iam"]
+        self.assertNotIn(aap.PROJECTION_WITHHELD_KEY, iam["ad_attack_paths"])
+        self.assertEqual(iam["ad_attack_paths"]["score"], iam["ad_attack_paths"]["computed_score"])
+        self.assertEqual(answer["workbook_data"]["report_card"]["iam"], iam["grade"])
+        self.assertEqual(answer["workbook_data"]["report_card"], stored.workbook_data["report_card"])
 
 
 class AiReviewInputTests(TestCase):

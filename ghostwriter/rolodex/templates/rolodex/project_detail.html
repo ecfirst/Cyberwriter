@@ -745,14 +745,13 @@
                           <dt class="col-6">Systems</dt>
                           <dd class="col-6 text-right">not available</dd>
                         {% else %}
-                          <dt class="col-6">Total Systems</dt>
-                          <dd class="col-6 text-right">{{ card.summary.total_computers|default:0 }}</dd>
-                          <dt class="col-6">Online Systems</dt>
-                          <dd class="col-6 text-right">{{ card.summary.online_count|default:0 }}</dd>
-                          <dt class="col-6">Systems OOD</dt>
-                          <dd class="col-6 text-right">{{ card.summary.systems_ood|default:0 }}</dd>
-                          <dt class="col-6">Systems on WiFi</dt>
-                          <dd class="col-6 text-right">{{ card.summary.wifi_count|default:0 }}</dd>
+                          {# A count that is not known says so: it is never shown as 0. #}
+                          {% for count in card.summary.counts %}
+                            <dt class="col-6">{{ count.label }}</dt>
+                            <dd class="col-6 text-right">
+                              {% if count.value is None %}not available{% else %}{{ count.value }}{% endif %}
+                            </dd>
+                          {% endfor %}
                         {% endif %}
                       {% elif card.type == "password" %}
                         {% if card.file_name %}
@@ -9871,9 +9870,59 @@
           renderAll();
         };
 
+        // What the page holds as withheld of the attack-path values (review CW-AD-02): the
+        // Attack Paths entry, the IAM total and grade, the grades withheld and the domains'
+        // values. Null when nothing is withheld.
+        const heldWithheldAttackPaths = function() {
+          const grades = workbookState.external_internal_grades;
+          const iam = grades && typeof grades === 'object' ? grades.iam : null;
+          const entry = iam && typeof iam === 'object' ? iam.ad_attack_paths : null;
+          if (!entry || typeof entry !== 'object' || entry.projection_withheld !== true) {
+            return null;
+          }
+          const reportCard = workbookState.report_card && typeof workbookState.report_card === 'object'
+            ? workbookState.report_card : {};
+          const heldGrades = {};
+          withheldGradeKeys().forEach(function(key) { heldGrades[key] = reportCard[key]; });
+          return {
+            entry: entry,
+            total: iam.total,
+            grade: iam.grade,
+            grades: heldGrades,
+            attackPaths: workbookState.ad_attack_paths,
+          };
+        };
+
+        // An answer that says its attack-path values are current replaces the withheld view,
+        // and one that withholds them carries its own marks. Any other answer does not bring
+        // back values the page holds as withheld: a missing mark is not taken for values
+        // worked out again.
+        const keepWithheldAttackPaths = function(held, incoming) {
+          const grades = incoming && incoming.external_internal_grades;
+          const iam = grades && typeof grades === 'object' ? grades.iam : null;
+          const entry = iam && typeof iam === 'object' ? iam.ad_attack_paths : null;
+          if (entry && typeof entry === 'object' && entry.projection_withheld === true) {
+            return;
+          }
+          const stateGrades = workbookState.external_internal_grades;
+          const currentGrades = stateGrades && typeof stateGrades === 'object' ? stateGrades : {};
+          const currentIam = currentGrades.iam && typeof currentGrades.iam === 'object' ? currentGrades.iam : {};
+          workbookState.external_internal_grades = Object.assign({}, currentGrades, {
+            iam: Object.assign({}, currentIam, {ad_attack_paths: held.entry, total: held.total, grade: held.grade}),
+          });
+          const currentCard = workbookState.report_card && typeof workbookState.report_card === 'object'
+            ? workbookState.report_card : {};
+          workbookState.report_card = Object.assign({}, currentCard, held.grades);
+          workbookState.ad_attack_paths = held.attackPaths;
+        };
+
         const handleWorkbookUpdateResponse = function(data, renderOptions) {
           if (data && data.workbook_data) {
+            const held = data.attack_paths_current === true ? null : heldWithheldAttackPaths();
             Object.assign(workbookState, data.workbook_data);
+            if (held) {
+              keepWithheldAttackPaths(held, data.workbook_data);
+            }
           }
           if (data && data.data_artifacts) {
             updateDataArtifactsState(data.data_artifacts);

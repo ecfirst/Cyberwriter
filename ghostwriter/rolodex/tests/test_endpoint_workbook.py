@@ -648,3 +648,79 @@ class EndpointCardTests(EndpointDeliveryCase):
         render.assert_not_called()
         self.assertEqual(card["summary"]["total_computers"], len(self.computers))
         self.assertEqual(links, ["corp.test"])
+
+    # Round 5: a count the card cannot know is said to be not available, never shown as 0.
+
+    def counts_shown(self, html, label):
+        """The counts the card of ``label`` shows, as the page writes them."""
+
+        # Standard Libraries
+        import re
+
+        card = html[html.index(f"Endpoint Data - {label}") :]
+        card = re.sub(r"\s+", " ", card[: card.index("</dl>")])
+        pairs = re.findall(r'<dt class="col-6">([^<]+)</dt> <dd class="col-6 text-right">([^<]*)</dd>', card)
+        return {label: value.strip() for label, value in pairs}
+
+    def test_counts_a_cached_summary_does_not_hold_are_not_available(self):
+        current = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("lab.test", self.computers)
+        not_available = "not available"
+        for summary, expected in (
+            (None, None),
+            ({}, None),
+            ({"file_name": "old.csv"}, None),
+            (
+                {"total_computers": 12},
+                {"Total Systems": "12", "Online Systems": not_available, "Systems OOD": not_available},
+            ),
+            (
+                {"total_computers": 12, "online_count": None, "systems_ood": "3", "wifi_count": True},
+                {"Total Systems": "12", "Online Systems": not_available, "Systems on WiFi": not_available},
+            ),
+            (
+                {"total_computers": 0, "online_count": 0, "systems_ood": 0, "wifi_count": 0},
+                {"Total Systems": "0", "Online Systems": "0", "Systems OOD": "0", "Systems on WiFi": "0"},
+            ),
+        ):
+            with self.subTest(summary=summary):
+                payload = dict(current)
+                payload.pop("summary")
+                if summary is not None:
+                    payload["summary"] = summary
+                self.store_records([], {"lab.test": payload})
+                before = self.stored()
+                (card,), links, html = self.page()
+                # The workbook is delivered whatever the summary says.
+                self.assertEqual(links, ["lab.test"])
+                shown = self.counts_shown(html, "lab.test")
+                if expected is None:
+                    self.assertTrue(card["summary_unavailable"])
+                    self.assertEqual(shown.get("Systems"), not_available)
+                    self.assertNotIn("Total Systems", shown)
+                else:
+                    self.assertFalse(card["summary_unavailable"])
+                    for label, value in expected.items():
+                        self.assertEqual(shown[label], value, label)
+                self.assertEqual(self.stored(), before)
+
+    def test_an_incomplete_cached_summary_is_counted_from_the_kept_computers(self):
+        current = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("corp.test", self.computers)
+        full = dict(current["summary"])
+        for computers, expected in ((True, full), ([], {"total_computers": 0, "online_count": 0})):
+            with self.subTest(computers=bool(computers)):
+                payload = dict(current, summary={"total_computers": 99})
+                self.store_records([self.record(computers=computers)], {"corp.test": payload})
+                before = self.stored()
+                with mock.patch.object(
+                    ProjectWorkbookDataUpdate,
+                    "_render_endpoint_metrics_workbook",
+                    side_effect=AssertionError("no workbook is made to draw a card"),
+                ):
+                    (card,), links, html = self.page()
+                self.assertEqual(links, ["corp.test"])
+                for key in ("total_computers", "online_count"):
+                    self.assertEqual(card["summary"][key], expected[key], key)
+                shown = self.counts_shown(html, "corp.test")
+                self.assertEqual(shown["Total Systems"], str(expected["total_computers"]))
+                self.assertNotIn("not available", shown.values())
+                self.assertEqual(self.stored(), before)

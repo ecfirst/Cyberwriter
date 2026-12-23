@@ -49,6 +49,7 @@ from ghostwriter.rolodex.views import (
     LOCK_DENIED,
     PROJECT_BUSY_MESSAGE,
     _lock_project_for_user,
+    _workbook_answer,
     _strip_large_unused_artifacts,
 )
 
@@ -246,7 +247,9 @@ class BenchmarkView(RoleBasedAccessControlMixin, SingleObjectMixin, View):
             "option_cards": build_option_cards(project),
         }
         payload.update(extra)
-        return JsonResponse(payload)
+        # The page draws its workbook state from this answer: held to the project page's
+        # read contract like every other (review CW-AD-02, round 5).
+        return JsonResponse(_workbook_answer(project, payload, results.projection_status(project)))
 
 
 class BenchmarkFilesUpload(BenchmarkView):

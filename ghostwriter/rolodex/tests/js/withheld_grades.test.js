@@ -10,249 +10,23 @@
  * as they are written there, draws the Scoring groups and the Grades dialog
  * on a small stand-in for the page, and reads the selects they leave: no
  * grade is worked out from part of the evidence, by the dialog or by
- * Adjust Overall, and a grade or score an analyst gave is kept.
+ * Adjust Overall, and a grade or score an analyst gave is kept. An answer
+ * that does not say its attack-path values are current does not bring back
+ * values the page holds as withheld (round 5).
  *
  * Run with `node --test ghostwriter/rolodex/tests/js/`.
  */
 'use strict';
 
 const assert = require('node:assert');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
+const harness = require('./page_harness');
 
-const TEMPLATE = path.join(__dirname, '..', '..', 'templates', 'rolodex', 'project_detail.html');
-const SOURCE = fs.readFileSync(TEMPLATE, 'utf8');
-
-// `const name = function(...) {...};` as the page writes it, braces matched.
-function take(name) {
-  const start = SOURCE.indexOf('const ' + name + ' = function(');
-  assert.ok(start > 0, name + ' is in the page');
-  let depth = 0;
-  for (let index = SOURCE.indexOf('{', start); index < SOURCE.length; index += 1) {
-    if (SOURCE[index] === '{') {
-      depth += 1;
-    } else if (SOURCE[index] === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return SOURCE.slice(start, index + 1) + ';\n';
-      }
-    }
-  }
-  throw new Error('the end of ' + name + ' was not found');
-}
-
-function takeBetween(first, next) {
-  const start = SOURCE.indexOf('const ' + first + ' =');
-  const end = SOURCE.indexOf('const ' + next + ' =', start);
-  assert.ok(start > 0 && end > start, first + ' is in the page');
-  return SOURCE.slice(start, end);
-}
-
-/* ---- a small stand-in for the page ---- */
-
-class Element {
-  constructor(tag) {
-    this.tagName = tag.toUpperCase();
-    this.attributes = {};
-    this.children = [];
-    this.parentNode = null;
-    this.className = '';
-    this.textContent = '';
-    this.id = '';
-    this.listeners = {};
-    this.selected = false;
-    this.rawValue = '';
-  }
-
-  setAttribute(name, value) { this.attributes[name] = String(value); }
-
-  getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; }
-
-  removeAttribute(name) { delete this.attributes[name]; }
-
-  appendChild(child) {
-    if (child.tagName === 'FRAGMENT') {
-      child.children.slice().forEach((grandchild) => this.appendChild(grandchild));
-      child.children = [];
-      return child;
-    }
-    child.parentNode = this;
-    this.children.push(child);
-    return child;
-  }
-
-  insertBefore(child, reference) {
-    child.parentNode = this;
-    const index = reference ? this.children.indexOf(reference) : -1;
-    if (index < 0) {
-      this.children.push(child);
-    } else {
-      this.children.splice(index, 0, child);
-    }
-    return child;
-  }
-
-  get firstChild() { return this.children[0] || null; }
-
-  set innerHTML(_value) { this.children = []; }
-
-  addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); }
-
-  dispatch(type) { (this.listeners[type] || []).forEach((handler) => handler({target: this})); }
-
-  get options() { return this.children.filter((child) => child.tagName === 'OPTION'); }
-
-  get value() {
-    if (this.tagName !== 'SELECT') {
-      return this.rawValue;
-    }
-    let chosen = null;
-    this.options.forEach((option) => { if (option.selected) { chosen = option; } });
-    return (chosen || this.options[0] || {value: ''}).value;
-  }
-
-  set value(value) {
-    if (this.tagName !== 'SELECT') {
-      this.rawValue = String(value);
-      return;
-    }
-    let found = false;
-    this.options.forEach((option) => {
-      option.selected = !found && option.value === value;
-      found = found || option.selected;
-    });
-  }
-
-  matches(selector) {
-    const parsed = /^((?:\.[\w-]+)*)((?:\[[\w-]+\])*)$/.exec(selector);
-    assert.ok(parsed, 'a selector the stand-in reads: ' + selector);
-    const classes = parsed[1].split('.').filter(Boolean);
-    const attributes = (parsed[2].match(/[\w-]+/g) || []);
-    const own = this.className.split(/\s+/);
-    return classes.every((name) => own.includes(name)) && attributes.every((name) => name in this.attributes);
-  }
-
-  querySelectorAll(selector) {
-    const found = [];
-    const walk = (node) => node.children.forEach((child) => {
-      if (child.matches(selector)) { found.push(child); }
-      walk(child);
-    });
-    walk(this);
-    return found;
-  }
-
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-
-  // What a reader sees: its own text and that of everything in it.
-  get text() { return [this.textContent].concat(this.children.map((child) => child.text)).join(' '); }
-}
-
+// The page with an IAM group (Attack Paths and one other option) and an Internal group of one option.
 function page(state) {
-  const body = new Element('body');
-  const document = {
-    body: body,
-    createElement: (tag) => new Element(tag),
-    createDocumentFragment: () => new Element('fragment'),
-    querySelectorAll: (selector) => body.querySelectorAll(selector),
-    getElementById: (id) => {
-      const walk = (node) => {
-        for (const child of node.children) {
-          if (child.id === id) { return child; }
-          const found = walk(child);
-          if (found) { return found; }
-        }
-        return null;
-      };
-      return walk(body);
-    },
-  };
-  const sandbox = {
-    document: document,
-    workbookState: state.workbook,
-    scopingState: state.scoping,
-    scopingWeights: {},
-    scopingConfig: {iam: {label: 'IAM'}, internal: {label: 'Internal'}},
-    riskScoreMap: {Low: {min: 0, max: 1.9}, Medium: {min: 2, max: 3.9}, High: {min: 4, max: 6}},
-    riskLabels: ['Low', 'Medium', 'High'],
-    areaScoreExponent: 3,
-    overallScoreExponent: 2,
-    wirelessOverallWeight: 0.9,
-    ATTACK_PATHS_METRICS: [],
-    optionScoring: {},
-    updateWorkbookCardProgress: () => {},
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(
-    take('toPositiveNumber')
-    + take('scopeSelected')
-    + take('titleize')
-    + take('scoreToRisk')
-    + take('weightedPowerMean')
-    + take('buildOverallAreaWeights')
-    + take('updateTotalsAndGrades')
-    + take('buildAttackPathsScoreBlock')
-    + take('computeOverallFromGrades')
-    + take('manualGradeHint')
-    + take('withheldGradeKeys')
-    + takeBetween('WITHHELD_GRADE_TEXT', 'withheldGradeHint')
-    + take('withheldGradeHint')
-    + take('renderGradeFields')
-    + take('adjustOverallGrade')
-    + take('gradesPayload')
-    + 'this.buildAttackPathsScoreBlock = buildAttackPathsScoreBlock;'
-    + 'this.renderGradeFields = renderGradeFields;'
-    + 'this.adjustOverallGrade = adjustOverallGrade;'
-    + 'this.gradesPayload = gradesPayload;'
-    + 'this.computeOverallFromGrades = computeOverallFromGrades;',
-    sandbox
-  );
-
-  // The Scoring card's groups, as renderScoringGroups draws them: IAM with the
-  // Attack Paths block and one other option, Internal with one option.
-  function scoreBox(category, option, value) {
-    const input = new Element('input');
-    input.className = 'form-control workbook-score-input';
-    input.setAttribute('data-category', category);
-    input.setAttribute('data-option', option);
-    input.value = value;
-    return input;
-  }
-  function group(category, boxes) {
-    const card = new Element('div');
-    card.className = 'card mb-2 workbook-score-group';
-    card.setAttribute('data-category', category);
-    boxes.forEach((box) => card.appendChild(box));
-    ['workbook-score-total', 'workbook-score-grade'].forEach((name) => {
-      const display = new Element('div');
-      display.className = name;
-      card.appendChild(display);
-    });
-    return card;
-  }
-  body.appendChild(group('iam', [
-    sandbox.buildAttackPathsScoreBlock('iam', 'ad_attack_paths'),
-    scoreBox('iam', 'mfa', String(state.otherIamScore)),
-  ]));
-  body.appendChild(group('internal', [scoreBox('internal', 'os', '1')]));
-  const grades = new Element('div');
-  grades.id = 'workbook-grades-fields';
-  body.appendChild(grades);
-  sandbox.renderGradeFields();
-
-  const select = (key) => document.getElementById('grade-' + key);
-  return {
-    sandbox: sandbox,
-    document: document,
-    select: select,
-    total: (key) => body.querySelectorAll('.workbook-score-group')
-      .find((card) => card.getAttribute('data-category') === key)
-      .querySelector('.workbook-score-total').textContent,
-    hint: (key) => select(key).parentNode.text,
-    choose: (key, value) => { select(key).value = value; select(key).dispatch('change'); },
-  };
+  return harness.page(Object.assign({}, state, {
+    boxes: (category) => (category === 'iam' ? [['mfa', String(state.otherIamScore)]] : [['os', '1']]),
+  }));
 }
 
 // What the server's withheld copy holds (withhold_stale_attack_paths).
@@ -396,4 +170,90 @@ test('with nothing withheld, an area with no scores is left out of the overall g
   assert.strictEqual(shown.total('iam'), '—');
   assert.strictEqual(shown.select('overall').value, 'Low');
   assert.strictEqual(shown.select('overall').getAttribute('data-withheld'), null);
+});
+
+/* ---- applying a workbook answer (handleWorkbookUpdateResponse), round 5 ---- */
+
+// The whole workbook an upload answers with, as stored: the Attack Paths score and the
+// grades of the earlier rules, no withheld marks.
+function storedWorkbook(changes) {
+  const options = changes || {};
+  return {
+    external_internal_grades: {
+      iam: {ad_attack_paths: {score: 6, risk: 'High', score_source: 'computed'}, total: 6, grade: 'High'},
+      internal: {total: options.internalTotal || 1, grade: options.internalGrade || 'Low'},
+    },
+    report_card: {iam: 'High', internal: options.internalGrade || 'Low', overall: 'High'},
+    report_card_manual: [],
+    ad_attack_paths: {domains: [{domain: 'corp.example.test', pre_win2000_access: 1}]},
+  };
+}
+
+function withheldPage() {
+  const shown = page(withheldState());
+  shown.sandbox.workbookState.ad_attack_paths = {
+    domains: [{domain: 'corp.example.test', pre_win2000_access: null, pre_win2000_access_state: 'not available'}],
+  };
+  return shown;
+}
+
+function assertWithheld(shown) {
+  assert.strictEqual(shown.select('iam').value, '');
+  assert.strictEqual(shown.select('overall').value, '');
+  assert.match(shown.hint('iam'), /earlier version/);
+  assert.match(shown.hint('overall'), /earlier version/);
+  assert.strictEqual(shown.total('iam'), '—');
+}
+
+test('an answer that withholds the values keeps the grades not available', () => {
+  const shown = withheldPage();
+  const answer = withheldState().workbook;
+  answer.report_card.internal = 'Medium';
+  answer.external_internal_grades.internal = {total: 3, grade: 'Medium'};
+  shown.answer({workbook_data: answer, attack_paths_current: false});
+  assertWithheld(shown);
+  // The rest of the answer is applied.
+  assert.strictEqual(shown.select('internal').value, 'Medium');
+});
+
+test('an answer that says nothing of the values does not bring back those of the earlier rules', () => {
+  const shown = withheldPage();
+  shown.answer({workbook_data: storedWorkbook({internalTotal: 3, internalGrade: 'Medium'})});
+  assertWithheld(shown);
+  const state = shown.sandbox.workbookState;
+  assert.strictEqual(state.external_internal_grades.iam.ad_attack_paths.score, null);
+  assert.strictEqual(state.report_card.iam, null);
+  assert.strictEqual(state.report_card.overall, null);
+  assert.strictEqual(state.ad_attack_paths.domains[0].pre_win2000_access, null);
+  // What else it holds is applied.
+  assert.strictEqual(shown.select('internal').value, 'Medium');
+  assert.strictEqual(state.report_card.internal, 'Medium');
+  // Nor does an answer that says they are not current but carries no marks.
+  const other = withheldPage();
+  other.answer({workbook_data: storedWorkbook(), attack_paths_current: false});
+  assertWithheld(other);
+});
+
+test('an answer whose values were worked out again shows its grades', () => {
+  const shown = withheldPage();
+  const answer = storedWorkbook();
+  answer.external_internal_grades.iam = {ad_attack_paths: {score: 3, risk: 'Medium'}, total: 3, grade: 'Medium'};
+  answer.report_card = {iam: 'Medium', internal: 'Low', overall: 'Low'};
+  shown.answer({workbook_data: answer, attack_paths_current: true});
+  assert.strictEqual(shown.select('iam').value, 'Medium');
+  assert.strictEqual(shown.select('overall').value, 'Low');
+  assert.doesNotMatch(shown.hint('overall'), /earlier version/);
+  assert.strictEqual(shown.sandbox.workbookState.ad_attack_paths.domains[0].pre_win2000_access, 1);
+  // After it, a later answer applies as answers always have.
+  shown.answer({workbook_data: {report_card: {iam: 'High', internal: 'Low', overall: 'Medium'}}});
+  assert.strictEqual(shown.select('overall').value, 'Medium');
+});
+
+test('with nothing withheld an answer applies as it always has', () => {
+  const state = withheldState({otherIamScore: ''});
+  state.workbook.external_internal_grades.iam = {total: null, grade: null};
+  const shown = page(state);
+  shown.answer({workbook_data: storedWorkbook()});
+  assert.strictEqual(shown.select('iam').value, 'High');
+  assert.strictEqual(shown.select('overall').value, 'High');
 });

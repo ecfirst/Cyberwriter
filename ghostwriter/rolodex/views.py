@@ -141,7 +141,6 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS,
     domains_in_rows,
     filter_rows_for_domain,
-    attack_paths_projection_current,
 )
 from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported for callers/tests
     AI_REVIEW_SECTION_LABELS,
@@ -1276,6 +1275,79 @@ def _lock_project_for_user(project, user, *, privileged: bool = False) -> str:
     return LOCK_OK if allowed else LOCK_DENIED
 
 
+
+# The keys of a workbook save that set or keep a score or a report card grade.
+_SCORE_OR_GRADE_KEYS = (
+    "scores",
+    "scores_shown",
+    "grades",
+    "grades_edited",
+    "score_overrides",
+    "score_override_notes",
+    "score_resets",
+    "score_confirmations",
+)
+
+
+def _decides_scores_or_grades(request) -> bool:
+    """Whether a workbook save sets or keeps a score or a report card grade. Uploads do not."""
+
+    if request.FILES:
+        return False
+    try:
+        payload = json.loads(request.body.decode("utf-8")) if request.body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # Refused as invalid further on.
+        return False
+    return isinstance(payload, dict) and any(payload.get(key) for key in _SCORE_OR_GRADE_KEYS)
+
+
+def _workbook_answer(project, answer: Dict[str, Any], projections) -> Dict[str, Any]:
+    """Return ``answer`` with its workbook data and artifacts as the project page shows them.
+
+    The read contract of the project page (``ProjectDetailView.get_context_data``),
+    for every answer the page draws its workbook state from: where the
+    benchmark counts or the attack-path values are not current
+    (``projections``), copies without them, carrying the marks that say so.
+    ``attack_paths_current`` says which the answer is, so the page does not
+    take a missing mark for values worked out again. Nothing stored is
+    changed.
+    """
+
+    answer = dict(answer)
+    workbook, artifacts = answer.get("workbook_data"), answer.get("data_artifacts")
+    if not projections.benchmark:
+        workbook, artifacts = benchmark_results.withheld_projection(project, workbook, artifacts)
+    if not projections.attack_paths and isinstance(workbook, Mapping):
+        workbook = benchmark_results.withheld_attack_paths(project, workbook, {}, {})[0]
+    answer["workbook_data"] = workbook
+    if "data_artifacts" in answer:
+        answer["data_artifacts"] = artifacts
+    answer["attack_paths_current"] = bool(projections.attack_paths)
+    return answer
+
+
+def _answer_by_read_contract(project, response):
+    """Return a workbook update's answer held to the project page's read contract (:func:`_workbook_answer`).
+
+    Every successful answer that carries the workbook state replaces what the
+    page holds, whichever handler made it: an upload that changes one area
+    answers with the whole workbook. Whether the projections are current is
+    read from ``project`` as the handler left it, which is as it is stored.
+    """
+
+    if not isinstance(response, JsonResponse) or not 200 <= response.status_code < 300:
+        return response
+    try:
+        answer = json.loads(response.content)
+    except ValueError:
+        return response
+    if not isinstance(answer, dict) or not isinstance(answer.get("workbook_data"), Mapping):
+        return response
+    projections = benchmark_results.projection_status(project)
+    return JsonResponse(_workbook_answer(project, answer, projections), status=response.status_code)
+
+
 _ATTACK_PATHS_UPLOAD_SPECS: Dict[str, UploadSpec] = {}
 
 
@@ -1569,23 +1641,10 @@ def _build_processed_cards(
     # is built or stored here, and no workbook is made to decide what the card says.
     endpoint_artifacts = artifacts.get("endpoint")
     for domain_key, domain_label, cached in endpoint_workbook_domains(endpoint_artifacts):
-        status, _content, record = endpoint_workbook_status(endpoint_artifacts, domain_key, cached)
-        summary = cached.get("summary") if isinstance(cached, Mapping) else None
-        summary = dict(summary) if isinstance(summary, Mapping) else None
-        if summary is None and record is not None:
-            try:
-                summary = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
-                    domain_label,
-                    record["computers"],
-                    systems_ood=record.get("systems_ood"),
-                    wifi_count=record.get("open_wifi"),
-                    file_name=record.get("file_name"),
-                    render=False,
-                )["summary"]
-            except Exception as exc:  # pylint: disable=broad-except
-                # The type only: the message could quote a cell of the file.
-                logger.error("Unable to count the endpoint summary: %s", type(exc).__name__)
-                summary = None
+        status, _content, _record = endpoint_workbook_status(endpoint_artifacts, domain_key, cached)
+        # Each count on its own: one the cache does not hold is worked out from the kept
+        # computers, or said to be not available, never shown as 0 (review CW-EP-01, round 5).
+        summary = endpoint_card_summary(endpoint_artifacts, domain_key, domain_label, cached)
         note = None
         if status == "stored":
             note = ENDPOINT_STORED_ONLY_MESSAGE
@@ -1595,9 +1654,8 @@ def _build_processed_cards(
             {
                 "label": f"Endpoint Data - {domain_label}",
                 "metrics_key": domain_key,
-                # Counts that cannot be read are said to be not available, never shown as 0.
-                "summary": summary or {},
-                "summary_unavailable": summary is None,
+                "summary": summary,
+                "summary_unavailable": summary["unavailable"],
                 "has_file": status in ("current", "rebuildable"),
                 "workbook_problem": None if note is None else status,
                 "workbook_note": note,
@@ -6177,18 +6235,29 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         view's post().
         """
         project = self.get_object()
+        # Read as the project page reads it (review CW-AD-02, round 5): projections that are
+        # not current are worked out again first, as on the page (nothing is written when they
+        # are current), and what could not be is left out of the answer.
+        projections = benchmark_results.refresh_projections(project)
         return JsonResponse(
-            {
-                "workbook_data": project.workbook_data,
-                "data_artifacts": _strip_large_unused_artifacts(project.data_artifacts, strip_xlsx_base64=False),
-            }
+            _workbook_answer(
+                project,
+                {
+                    "workbook_data": project.workbook_data,
+                    "data_artifacts": _strip_large_unused_artifacts(
+                        project.data_artifacts, strip_xlsx_base64=False
+                    ),
+                },
+                projections,
+            )
         )
 
     def post(self, request, *args, **kwargs):
         project = self.get_object()
         if "option_upload" in request.FILES:
-            # Reads its file before it takes the lock: see the handler.
-            return self._handle_option_upload(request, project)
+            # Reads its file before it takes the lock: see the handler. It rebuilds, which
+            # works the projections out again; the answer says whether that held.
+            return _answer_by_read_contract(project, self._handle_option_upload(request, project))
         # Every other change here reads the project's stored data, changes it
         # and saves it back: take the project's data lock first and work from
         # what is stored now, so two requests cannot undo each other.
@@ -6197,13 +6266,30 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             return JsonResponse({"error": PROJECT_BUSY_MESSAGE}, status=409)
         if locked == LOCK_DENIED:
             return JsonResponse({"error": "You do not have permission to modify that project."}, status=403)
+        # Projections worked out by earlier rules are worked out again under the lock held
+        # here, before anything is applied to them, whatever the request: an upload that
+        # changes another area answers with the whole workbook, which the page then shows
+        # (review CW-AD-02, round 5). Where they cannot be, a save that decides a score or a
+        # grade is refused, since a box the page left blank keeps the stored score of the
+        # earlier rules; anything else goes on, and its answer leaves them out. A request that
+        # is refused keeps nothing, the refresh included: the project is left as it was.
+        before_refresh = transaction.savepoint()
+        projections = benchmark_results.refresh_projections_held(project)
+        if not projections.attack_paths and _decides_scores_or_grades(request):
+            transaction.savepoint_rollback(before_refresh)
+            return JsonResponse({"error": STALE_ATTACK_PATHS_SAVE_MESSAGE}, status=409)
         try:
-            return self._post_locked(request, project)
+            response = self._post_locked(request, project)
         except OverrideError as exc:
             # A score override that cannot be accepted (no reason given, say)
             # refuses the whole save: nothing of it is kept.
             transaction.set_rollback(True)
             return JsonResponse({"error": str(exc), "field": exc.field}, status=getattr(exc, "status", 400))
+        if response.status_code >= 400:
+            transaction.savepoint_rollback(before_refresh)
+            return response
+        transaction.savepoint_commit(before_refresh)
+        return _answer_by_read_contract(project, response)
 
     def _post_locked(self, request, project):
         if request.FILES:
@@ -6813,15 +6899,6 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             payload = json.loads(request.body.decode("utf-8")) if request.body else {}
         except json.JSONDecodeError:
             return JsonResponse({"error": "Invalid JSON payload."}, status=400)
-
-        # Attack-path values worked out by earlier rules are worked out again, under the lock
-        # held here, before what was posted is applied to them. A page drawn while they could
-        # not be shows the Attack Paths score blank and posts it as shown, which keeps the
-        # stored score: that must be the current one, or the grades saved here would follow
-        # a score of the earlier rules (review CW-AD-02, round 4).
-        if not attack_paths_projection_current(project):
-            project.rebuild_data_artifacts(changed_file_ids=set())
-            project.refresh_from_db(fields=["workbook_data", "data_artifacts", "data_responses", "cap", "risks"])
 
         dns_payload = payload.get("dns") if isinstance(payload, dict) else None
         artifacts_updated = False
@@ -8191,16 +8268,85 @@ def endpoint_workbook_status(
     if payload.get("xlsx_renderer") == ENDPOINT_WORKBOOK_RENDERER and _is_workbook_bytes(stored_bytes):
         return "current", stored_bytes, None
 
+    record = endpoint_domain_record(endpoint_artifacts, domain_key)
+    if record is not None:
+        return "rebuildable", None, record
+    if stored_bytes:
+        return "stored", None, None
+    return "unavailable", None, None
+
+
+def endpoint_domain_record(endpoint_artifacts: Any, domain_key: str) -> Optional[Mapping]:
+    """Return the domain's stored record with its computers (a list, an empty one included), or ``None``."""
+
     key = str(domain_key or "").strip().lower()
     records = endpoint_artifacts.get("domains") if isinstance(endpoint_artifacts, Mapping) else None
     for record in records if isinstance(records, list) else []:
         if not isinstance(record, Mapping) or not isinstance(record.get("computers"), list):
             continue
         if _endpoint_record_domain(record).lower() == key:
-            return "rebuildable", None, record
-    if stored_bytes:
-        return "stored", None, None
-    return "unavailable", None, None
+            return record
+    return None
+
+
+# The counts an endpoint card shows, in order, with their labels.
+ENDPOINT_SUMMARY_COUNTS = (
+    ("total_computers", "Total Systems"),
+    ("online_count", "Online Systems"),
+    ("systems_ood", "Systems OOD"),
+    ("wifi_count", "Systems on WiFi"),
+)
+
+
+def _known_count(value: Any) -> Optional[int]:
+    """Return ``value`` as a count when it is one (a whole number, zero included), else ``None``."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not (math.isfinite(value) and value.is_integer()):
+        return None
+    return int(value) if value >= 0 else None
+
+
+def endpoint_card_summary(endpoint_artifacts: Any, domain_key: str, domain_label: str, cached: Any) -> Dict[str, Any]:
+    """Return what an endpoint card says of a domain's systems, without building or storing anything.
+
+    Each count is taken from the cached summary when it holds one. Where it
+    holds no summary, or one without every count, and the domain's computers
+    are kept, the counts are worked out from them (``render=False``: no
+    workbook is made), an empty list giving genuine zeroes. Otherwise a count
+    the cache does not hold is ``None``, and the card says it is not
+    available: a count is never taken to be zero because it is missing.
+    """
+
+    summary = cached.get("summary") if isinstance(cached, Mapping) else None
+    summary = dict(summary) if isinstance(summary, Mapping) else {}
+    counts = {key: _known_count(summary.get(key)) for key, _label in ENDPOINT_SUMMARY_COUNTS}
+    if any(value is None for value in counts.values()):
+        record = endpoint_domain_record(endpoint_artifacts, domain_key)
+        if record is not None:
+            try:
+                worked_out = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
+                    domain_label,
+                    record["computers"],
+                    systems_ood=record.get("systems_ood"),
+                    wifi_count=record.get("open_wifi"),
+                    file_name=record.get("file_name"),
+                    render=False,
+                )["summary"]
+            except Exception as exc:  # pylint: disable=broad-except
+                # The type only: the message could quote a cell of the file.
+                logger.error("Unable to count the endpoint summary: %s", type(exc).__name__)
+            else:
+                counts = {key: _known_count(worked_out.get(key)) for key, _label in ENDPOINT_SUMMARY_COUNTS}
+                if not summary.get("file_name") and worked_out.get("file_name"):
+                    summary["file_name"] = worked_out.get("file_name")
+    return {
+        "file_name": summary.get("file_name"),
+        **counts,
+        "counts": [{"label": label, "value": counts[key]} for key, label in ENDPOINT_SUMMARY_COUNTS],
+        "unavailable": all(value is None for value in counts.values()),
+    }
 
 
 def endpoint_workbook_for_delivery(
@@ -8239,6 +8385,11 @@ def endpoint_workbook_for_delivery(
     return content, "rebuilt"
 
 
+STALE_ATTACK_PATHS_SAVE_MESSAGE = (
+    "The AD attack path results were worked out by an earlier version and could not be worked out again just "
+    "now, so no score or grade was saved: it would have been decided from the earlier results. Load the page "
+    "again and save once more; if this stays, ask an administrator to look at the project's AD attack path files."
+)
 STALE_ATTACK_PATHS_WARNING = (
     "The AD attack path results were worked out by an earlier version and could not be worked out again just now, "
     "so the deferred checks, the Attack Paths score and what follows from it are shown as not available. Load the "
