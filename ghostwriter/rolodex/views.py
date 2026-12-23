@@ -1294,7 +1294,7 @@ _UPLOADS_NEEDING_A_DOMAIN = frozenset({"ad_csv", "ad_admin_users", "ad_log", "at
 DOMAIN_REQUIRED_MESSAGE = "A domain name is required for this upload."
 
 
-def _upload_refused_before_refresh(request):
+def _upload_refused_before_refresh(request, project=None):
     """The refusal an upload of one file meets before its handler reads anything, or ``None``.
 
     Decided before the projections are worked out again, so such a request
@@ -1306,7 +1306,69 @@ def _upload_refused_before_refresh(request):
     (field,) = request.FILES.keys()
     if field in _UPLOADS_NEEDING_A_DOMAIN and not (request.POST.get("domain") or "").strip():
         return JsonResponse({"error": DOMAIN_REQUIRED_MESSAGE}, status=400)
+    if (
+        field == "wireless_xlsx"
+        and getattr(project, "is_ca_model", False)
+        and not (request.POST.get("facility") or "").strip()
+    ):
+        return JsonResponse({"error": WIRELESS_FACILITY_REQUIRED_MESSAGE}, status=400)
     return None
+
+
+WIRELESS_SURVEY_SHEETS = frozenset({"Client", "Rogue", "Open", "PSKs", "Hidden", "802.1x"})
+# Where the survey workbooks of a project with a scope are held (scoring/wireless_extra.py).
+WIRELESS_SURVEY_KEY = "wireless_survey"
+WIRELESS_SURVEY_FILES_KEY = "wireless_data_files"
+WIRELESS_COUNTS_KEPT_FOR_SURVEYS = (
+    "open_count_typed",
+    "psk_count_typed",
+    "hidden_count_typed",
+    "rogue_count_typed",
+    "facility_counts_source",
+)
+WIRELESS_FACILITY_REQUIRED_MESSAGE = "Choose the facility this survey workbook is for."
+WIRELESS_FACILITY_UNKNOWN_MESSAGE = (
+    "No facility of that name is listed. Add the facility on the Wireless card first, then upload its "
+    "survey workbook."
+)
+
+
+def _read_wireless_survey(upload) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    """The four counts of a survey workbook, or why it cannot be taken.
+
+    A count is the rows with data on its sheet (Open, PSKs, Hidden, Rogue),
+    one per access point. The workbook must hold every sheet
+    process-wireless writes. Leaves the upload at its start.
+    """
+
+    if not (upload.name or "").strip().lower().endswith(".xlsx"):
+        return None, "Wireless data file must be an .xlsx file."
+    try:
+        workbook = load_workbook(io.BytesIO(upload.read()), read_only=True)
+    except (InvalidFileException, zipfile.BadZipFile, KeyError, ValueError, OSError):
+        return None, "Wireless data file could not be read as an .xlsx workbook."
+    try:
+        missing_sheets = WIRELESS_SURVEY_SHEETS.difference(workbook.sheetnames)
+        if missing_sheets:
+            return None, (
+                f"Wireless data file is missing required worksheets: {', '.join(sorted(missing_sheets))}."
+            )
+
+        def _row_has_data(row: tuple) -> bool:
+            return any(cell.strip() if isinstance(cell, str) else cell is not None for cell in row)
+
+        def _count_data_rows(sheet_name: str) -> int:
+            return sum(1 for row in workbook[sheet_name].iter_rows(min_row=2, values_only=True) if _row_has_data(row))
+
+        return {
+            "open_count": _count_data_rows("Open"),
+            "psk_count": _count_data_rows("PSKs"),
+            "hidden_count": _count_data_rows("Hidden"),
+            "rogue_count": _count_data_rows("Rogue"),
+        }, None
+    finally:
+        workbook.close()
+        upload.seek(0)
 
 
 def _decides_scores_or_grades(request) -> bool:
@@ -5696,6 +5758,128 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             }
         )
 
+    def _drop_facility_surveys(self, project, workbook_payload, named):
+        """Delete the survey workbooks of one facility, or of every facility (``named`` is ``None``), and their counts.
+
+        The counts typed on the facility's row go too. ``workbook_payload``
+        and ``project.data_artifacts`` are changed; neither is saved. Returns
+        a refusal when ``named`` is no facility the list or a held workbook
+        names, with nothing changed, else ``None``.
+        """
+
+        from ghostwriter.rolodex.scoring import wireless_extra
+        from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key
+
+        wireless_area = workbook_payload.get("wireless")
+        wireless_area = wireless_area if isinstance(wireless_area, dict) else {}
+        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        survey = wireless_extra.survey_entries(artifacts)
+        listed = facility_index(wireless_area)
+        key = None if named is None else facility_key(named)
+        if named is not None and (not key or (key not in survey and key not in listed)):
+            return JsonResponse({"error": WIRELESS_FACILITY_UNKNOWN_MESSAGE}, status=400)
+
+        only_facility = len(listed) == 1
+        for held in project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG):
+            held_for = wireless_extra.survey_file_facility(held.requirement_context)
+            if key is None or held_for == key or (held_for is None and only_facility and key in listed):
+                if held.file:
+                    held.file.delete(save=False)
+                held.delete()
+        survey = {} if key is None else {entry_key: entry for entry_key, entry in survey.items() if entry_key != key}
+        if survey:
+            artifacts[wireless_extra.SURVEY_KEY] = survey
+        else:
+            artifacts.pop(wireless_extra.SURVEY_KEY, None)
+            artifacts.pop(wireless_extra.SURVEY_FILES_KEY, None)
+        if not project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).exists():
+            artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
+        project.data_artifacts = artifacts
+
+        rows = wireless_area.get("facilities")
+        if isinstance(rows, list):
+            blanked = []
+            for row in rows:
+                row = dict(row) if isinstance(row, dict) else row
+                if isinstance(row, dict) and (key is None or facility_key(row.get("name")) == key):
+                    for count in wireless_extra.FACILITY_COUNT_KEYS:
+                        row[count] = None
+                        row[f"{count}_typed"] = None
+                blanked.append(row)
+            wireless_area["facilities"] = blanked
+        return None
+
+    @staticmethod
+    def _wireless_removal_response(project):
+        """Work the project out again after a survey workbook is removed, and answer as a wireless removal does."""
+
+        project.rebuild_data_artifacts(changed_file_ids=set())
+        project.refresh_from_db(fields=["workbook_data", "data_artifacts", "data_responses", "cap"])
+        return JsonResponse(
+            {
+                "workbook_data": project.workbook_data,
+                "data_artifacts": _strip_large_unused_artifacts(project.data_artifacts, strip_xlsx_base64=False),
+                "cap": project.cap,
+                "data_responses": project.data_responses,
+            }
+        )
+
+    def _handle_facility_survey(self, request, project, upload):
+        """Keep a survey workbook for one facility of a project with a scope (CA collection additions spec D.2).
+
+        The facility must be a row of the Wireless card's facility list. The
+        workbook is checked as before; its four counts go to that facility
+        (``wireless_survey``), and the project's counts become the sums over
+        the facilities when the project is worked out again. The new file is
+        stored before the one it replaces is deleted, and only the file held
+        for this facility is replaced: a file from before surveys were kept
+        per facility counts as this facility's only when it is the only one.
+        """
+
+        from ghostwriter.rolodex.scoring import wireless_extra
+        from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key, resolve_facility
+
+        named = request.POST.get("facility")
+        if not (named or "").strip():
+            return JsonResponse({"error": WIRELESS_FACILITY_REQUIRED_MESSAGE}, status=400)
+        workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
+        wireless_area = workbook.get("wireless") if isinstance(workbook.get("wireless"), dict) else {}
+        facility = resolve_facility(wireless_area, named)
+        if facility is None:
+            return JsonResponse({"error": WIRELESS_FACILITY_UNKNOWN_MESSAGE}, status=400)
+        counts, survey_error = _read_wireless_survey(upload)
+        if survey_error:
+            return JsonResponse({"error": survey_error}, status=400)
+
+        filename = (upload.name or "").strip()
+        key = facility_key(facility)
+        data_file = ProjectDataFile(
+            project=project,
+            requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG,
+            requirement_label=WIRELESS_DATA_REQUIREMENT_LABEL,
+            requirement_context=wireless_extra.survey_context(facility),
+            description="",
+        )
+        data_file.file.save(filename, upload)
+        data_file.save()
+        only_facility = len(facility_index(wireless_area)) == 1
+        for held in project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).exclude(
+            pk=data_file.pk
+        ):
+            held_for = wireless_extra.survey_file_facility(held.requirement_context)
+            if held_for == key or (held_for is None and only_facility):
+                if held.file:
+                    held.file.delete(save=False)
+                held.delete()
+
+        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        survey = wireless_extra.survey_entries(artifacts)
+        survey[key] = {"facility": facility, "file_name": filename[:255], "data_file_id": data_file.pk, **counts}
+        artifacts[wireless_extra.SURVEY_KEY] = survey
+        project.data_artifacts = artifacts
+        project.save(update_fields=["data_artifacts"])
+        return self._option_upload_response(project)
+
     def _handle_option_upload(self, request, project):
         """Store a file uploaded from an option card (rolodex/option_uploads.py).
 
@@ -6297,7 +6481,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         # once the request is over, and the file the stored row names is kept (review
         # CW-AD-02-R1, rolodex.artifact_storage). An upload refused before it reads anything
         # is refused before the refresh too.
-        refused = _upload_refused_before_refresh(request)
+        refused = _upload_refused_before_refresh(request, project)
         if refused is not None:
             return refused
         before_refresh = transaction.savepoint()
@@ -6696,62 +6880,14 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                     return JsonResponse(
                         {"error": "No wireless data file provided."}, status=400
                     )
+                if getattr(project, "is_ca_model", False):
+                    # One survey workbook per facility (CA collection additions spec D.2).
+                    return self._handle_facility_survey(request, project, upload)
 
                 filename = (upload.name or "").strip()
-                if not filename.lower().endswith(".xlsx"):
-                    return JsonResponse(
-                        {"error": "Wireless data file must be an .xlsx file."}, status=400
-                    )
-
-                try:
-                    wireless_bytes = upload.read()
-                    workbook = load_workbook(io.BytesIO(wireless_bytes), read_only=True)
-                except InvalidFileException:
-                    return JsonResponse(
-                        {
-                            "error": "Wireless data file could not be read as an .xlsx workbook.",
-                        },
-                        status=400,
-                    )
-
-                required_sheets = {"Client", "Rogue", "Open", "PSKs", "Hidden", "802.1x"}
-                missing_sheets = required_sheets.difference(workbook.sheetnames)
-                if missing_sheets:
-                    workbook.close()
-                    missing_sheet_list = ", ".join(sorted(missing_sheets))
-                    return JsonResponse(
-                        {
-                            "error": f"Wireless data file is missing required worksheets: {missing_sheet_list}.",
-                        },
-                        status=400,
-                    )
-
-                def _row_has_data(row: tuple[Any, ...]) -> bool:
-                    for cell in row:
-                        if isinstance(cell, str):
-                            if cell.strip():
-                                return True
-                        elif cell is not None:
-                            return True
-                    return False
-
-                def _count_data_rows(sheet_name: str) -> int:
-                    worksheet = workbook[sheet_name]
-                    return sum(
-                        1
-                        for row in worksheet.iter_rows(min_row=2, values_only=True)
-                        if _row_has_data(row)
-                    )
-
-                wireless_metrics = {
-                    "open_count": _count_data_rows("Open"),
-                    "psk_count": _count_data_rows("PSKs"),
-                    "hidden_count": _count_data_rows("Hidden"),
-                    "rogue_count": _count_data_rows("Rogue"),
-                }
-
-                workbook.close()
-                upload.seek(0)
+                wireless_metrics, survey_error = _read_wireless_survey(upload)
+                if survey_error:
+                    return JsonResponse({"error": survey_error}, status=400)
 
                 existing_files = list(
                     project.data_files.filter(
@@ -7468,6 +7604,21 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 }
             )
 
+        wireless_facility = (payload.get("facility") or "") if isinstance(payload.get("facility"), str) else ""
+        if (
+            (payload.get("remove_wireless_walkthru") or payload.get("remove_wireless"))
+            and wireless_facility.strip()
+            and getattr(project, "is_ca_model", False)
+        ):
+            # One facility's survey workbook and its counts (CA collection additions spec D.2).
+            workbook_payload = normalize_workbook_payload(project.workbook_data)
+            refused = self._drop_facility_surveys(project, workbook_payload, wireless_facility)
+            if refused is not None:
+                return refused
+            project.workbook_data = workbook_payload
+            project.save(update_fields=["workbook_data", "data_artifacts"])
+            return self._wireless_removal_response(project)
+
         if payload.get("remove_wireless_walkthru"):
             workbook_payload = normalize_workbook_payload(project.workbook_data)
             wireless_payload = (
@@ -7487,12 +7638,21 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                     "weak_psks",
                     "wep_inuse",
                     "802_1x_used",
+                    # Kept while the facilities' survey workbooks gave the counts: reset with them.
+                    *WIRELESS_COUNTS_KEPT_FOR_SURVEYS,
                 }:
                     preserved_wireless[key] = value
 
             default_wireless = copy.deepcopy(WORKBOOK_DEFAULTS.get("wireless")) or {}
             default_wireless.update(preserved_wireless)
             workbook_payload["wireless"] = default_wireless
+
+            if getattr(project, "is_ca_model", False):
+                # Every facility's survey workbook goes with the counts it gave.
+                self._drop_facility_surveys(project, workbook_payload, None)
+                project.workbook_data = workbook_payload
+                project.save(update_fields=["workbook_data", "data_artifacts"])
+                return self._wireless_removal_response(project)
 
             project.workbook_data = workbook_payload
             project.save(update_fields=["workbook_data"])
@@ -7537,6 +7697,8 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
             artifacts = dict(artifacts)
             artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
+            artifacts.pop(WIRELESS_SURVEY_KEY, None)
+            artifacts.pop(WIRELESS_SURVEY_FILES_KEY, None)
 
             project.workbook_data = workbook_payload
             project.cap = project_cap

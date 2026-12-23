@@ -7,7 +7,7 @@ import binascii
 import io
 import logging
 import re
-from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from django.apps import apps
 from django.utils import timezone
@@ -1164,10 +1164,63 @@ class SupplementalDocumentBuilder:
         )
 
     def _append_wireless_upload(self, files: List[Tuple[str, bytes]]):
-        data_file = self.data_files_by_slug.get(WIRELESS_DATA_REQUIREMENT_SLUG)
-        if not data_file or not getattr(data_file, "file", None):
+        surveys = self._facility_surveys()
+        if surveys is not None:
+            # One survey workbook per facility (CA collection additions spec D.2): named for
+            # its facility when there is more than one, as before when there is one.
+            for facility, data_file in surveys:
+                content = self._read_wireless_file(data_file)
+                if content is None:
+                    continue
+                if len(surveys) > 1 and facility:
+                    from ghostwriter.rolodex.benchmark_results import clean_file_part
+
+                    name = f"{self.client_name} Detailed Wireless Findings - {clean_file_part(facility, 90)}.xlsx"
+                else:
+                    name = f"{self.client_name} Detailed Wireless Findings.xlsx"
+                files.append((name, content))
             return
 
+        data_file = self.data_files_by_slug.get(WIRELESS_DATA_REQUIREMENT_SLUG)
+        content = self._read_wireless_file(data_file)
+        if content is None:
+            return
+
+        files.append(
+            (f"{self.client_name} Detailed Wireless Findings.xlsx", content)
+        )
+
+    def _facility_surveys(self) -> Optional[List[Tuple[str, Any]]]:
+        """The survey workbooks of a project that keeps one per facility, in the facility list's order.
+
+        ``None`` for a project that does not (a tier project, or one with
+        only a survey from before), which delivers its one survey as before.
+        A workbook held for no facility (from before) comes last, unnamed.
+        """
+
+        from ghostwriter.rolodex.scoring import wireless_extra
+
+        if not getattr(self.project, "is_ca_model", False):
+            return None
+        survey = wireless_extra.survey_entries(self.artifacts)
+        if not survey:
+            return None
+        data_files = getattr(self.project, "data_files", None)
+        if data_files is None:
+            return None
+        held = list(data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).order_by("pk"))
+        by_id = {data_file.pk: data_file for data_file in held}
+        surveys: List[Tuple[str, Any]] = []
+        for entry in survey.values():
+            data_file = by_id.pop(entry.get("data_file_id"), None)
+            if data_file is not None:
+                surveys.append((str(entry.get("facility") or ""), data_file))
+        surveys.extend(("", data_file) for data_file in by_id.values())
+        return surveys
+
+    def _read_wireless_file(self, data_file: Any) -> Optional[bytes]:
+        if not data_file or not getattr(data_file, "file", None):
+            return None
         try:
             content = data_file.file.read()
             if hasattr(data_file.file, "seek"):
@@ -1177,14 +1230,10 @@ class SupplementalDocumentBuilder:
                 "Failed to read wireless XLSX upload for project ID=%s",
                 getattr(self.project, "id", "?"),
             )
-            return
-
+            return None
         if not isinstance(content, (bytes, bytearray)) or not content:
-            return
-
-        files.append(
-            (f"{self.client_name} Detailed Wireless Findings.xlsx", content)
-        )
+            return None
+        return bytes(content)
 
     def _append_sql_upload(self, files: List[Tuple[str, bytes]]):
         data_file = self.data_files_by_slug.get(SQL_DATA_REQUIREMENT_SLUG)

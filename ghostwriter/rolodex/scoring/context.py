@@ -50,6 +50,13 @@ def build_scoring_context(project: Any, workbook: Any, artifacts: Any) -> Dict[s
     entra_flags = dict(_mapping(context["option_flags"].get("iam.entra_identity")))
     entra_flags["account_hygiene"] = bool(is_ca_model and iam.get("entra_identity") and not iam.get("ad"))
     context["option_flags"]["iam.entra_identity"] = entra_flags
+    # How many facilities the scope says have wireless to survey, read from the scope's counts so it
+    # holds for a project scoped before it was read (CA collection additions spec D.5).
+    if is_ca_model:
+        wireless_flags = dict(_mapping(context["option_flags"].get("wireless.walkthru")))
+        wifi_sites = _mapping(_mapping(getattr(project, "ca_scope", None)).get("counts")).get("wifiSites")
+        wireless_flags["wifi_sites"] = wifi_sites if isinstance(wifi_sites, int) and wifi_sites >= 0 else None
+        context["option_flags"]["wireless.walkthru"] = wireless_flags
     # Whether a cloud platform's benchmark results were uploaded as the
     # scripts' own files. With them the counts are worked out, not typed.
     if is_ca_model:

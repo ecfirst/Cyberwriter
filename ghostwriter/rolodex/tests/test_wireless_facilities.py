@@ -1,0 +1,438 @@
+"""Tests for one wireless survey per facility (CA collection additions spec, Part D).
+
+Each facility on the Wireless card has its own survey workbook, whose four
+counts stand in for what was typed on its row; the project's counts are the
+sums over the facilities. Every value here is made up.
+"""
+
+# Standard Libraries
+import io
+import json
+
+# Django Imports
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, SimpleTestCase, TestCase
+from django.urls import reverse
+
+# 3rd Party Libraries
+from openpyxl import Workbook
+
+# Ghostwriter Libraries
+from ghostwriter.factories import MgrFactory, ProjectFactory
+from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
+from ghostwriter.rolodex import ca_scope, option_cards, views
+from ghostwriter.rolodex.models import Project, ProjectDataFile
+from ghostwriter.rolodex.scoring import wireless_extra
+from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
+from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key, legacy_scope, resolve_facility
+from ghostwriter.rolodex.tests.ca_helpers import apply_scope
+from ghostwriter.rolodex.tests.test_ca_remediation import answers_for
+from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
+
+PASSWORD = "SuperNaturalReporting!"
+COUNT_KEYS = ("open_count", "psk_count", "hidden_count", "rogue_count")
+
+
+def survey_bytes(open_rows=1, psk_rows=2, hidden_rows=0, rogue_rows=3):
+    """A survey workbook as process-wireless writes it, with that many access points per sheet."""
+
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    rows = {"Client": 1, "Rogue": rogue_rows, "Open": open_rows, "PSKs": psk_rows, "Hidden": hidden_rows, "802.1x": 0}
+    for name, count in rows.items():
+        sheet = workbook.create_sheet(name)
+        sheet.append(["SSID", "BSSID"])
+        for index in range(count):
+            sheet.append([f"Net-{name}-{index}", f"AA:BB:CC:00:00:{index:02X}"])
+    output = io.BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def context(answers=None, flags=None):
+    return {
+        "is_ca_model": True,
+        "depth": "comprehensive",
+        "is_express": False,
+        "package_answers": answers or {},
+        "option_flags": {"wireless.walkthru": dict({"rogue_validation": True}, **(flags or {}))},
+    }
+
+
+def derive(area, artifacts=None, answers=None):
+    return wireless_extra.derive_wireless_extra(dict(area), artifacts or {}, context(answers))
+
+
+def ca_project(facilities=1, wifi_sites=1):
+    project = ProjectFactory()
+    form = answers_for("Hybrid", "comprehensive", facilities=facilities, wifiSites=wifi_sites)
+    apply_scope(project, {"form": form, "adjustments": {}})
+    project.save()
+    return Project.objects.get(pk=project.pk)
+
+
+class FacilityKeyTests(SimpleTestCase):
+    def test_names_that_give_one_storage_key_are_one_facility(self):
+        self.assertEqual(facility_key("Main/Campus"), facility_key(" maincampus "))
+        self.assertNotEqual(facility_key("Main Campus"), facility_key("MainCampus"))
+        area = {"facilities": [{"name": "Main Campus"}, {"name": "North Clinic"}, "junk"]}
+        self.assertEqual(facility_index(area), {"main campus": "Main Campus", "north clinic": "North Clinic"})
+        self.assertEqual(resolve_facility(area, "  MAIN campus"), "Main Campus")
+        self.assertIsNone(resolve_facility(area, "South"))
+
+    def test_a_file_from_before_belongs_to_the_only_facility(self):
+        self.assertEqual(legacy_scope({"facilities": [{"name": "HQ"}]}), "HQ")
+        self.assertEqual(legacy_scope({"facilities": [{"name": "HQ"}, {"name": "Annex"}]}), "not stated")
+        self.assertEqual(legacy_scope({}), "not stated")
+
+
+class UniqueFacilityTests(SimpleTestCase):
+    def normalize(self, rows):
+        return option_cards.normalize_card_payload(
+            wireless_extra.WIRELESS_WALKTHRU, {"facilities": rows}, {}, context()
+        )
+
+    def test_two_rows_of_one_facility_are_refused(self):
+        for second in ("hq", " HQ ", "H/Q"):
+            with self.subTest(second=second), self.assertRaises(option_cards.CardValueError) as raised:
+                self.normalize([{"name": "HQ"}, {"name": second}])
+            self.assertEqual(raised.exception.field, "facilities.name")
+            self.assertEqual(raised.exception.status, 400)
+
+    def test_a_row_needs_a_name_that_can_be_a_key(self):
+        for name in ("", "!!!"):
+            with self.subTest(name=name), self.assertRaises(option_cards.CardValueError):
+                self.normalize([{"name": name, "address": "1 Example Way"}])
+
+    def test_distinct_names_and_blank_rows_are_kept(self):
+        values = self.normalize([{"name": "HQ", "open_count_typed": 2}, {}, {"name": "Annex"}])
+        self.assertEqual([row["name"] for row in values["facilities"]], ["HQ", "Annex"])
+        self.assertEqual(values["facilities"][0]["open_count_typed"], 2)
+
+
+class FacilityValueTests(SimpleTestCase):
+    def test_a_survey_stands_in_for_the_typed_counts_and_the_project_sums(self):
+        area = {
+            "open_count": 9,
+            "facilities": [
+                {"name": "HQ", "open_count_typed": 5, "psk_count_typed": 5, "hidden_count_typed": 5},
+                {
+                    "name": "Annex",
+                    "open_count_typed": 1,
+                    "psk_count_typed": 0,
+                    "hidden_count_typed": 2,
+                    "rogue_count_typed": 4,
+                },
+            ],
+        }
+        artifacts = {
+            "wireless_survey": {
+                "hq": {
+                    "facility": "HQ",
+                    "file_name": "hq.xlsx",
+                    "open_count": 3,
+                    "psk_count": 2,
+                    "hidden_count": 0,
+                    "rogue_count": 7,
+                },
+            }
+        }
+        values = derive(area, artifacts)
+        hq, annex = values["facilities"]
+        self.assertEqual([hq[key] for key in COUNT_KEYS], [3, 2, 0, 7])
+        self.assertEqual(hq["open_count_typed"], 5)
+        self.assertEqual(hq["survey_file"], "hq.xlsx")
+        self.assertEqual([annex[key] for key in COUNT_KEYS], [1, 0, 2, 4])
+        self.assertEqual(annex["survey_file"], "")
+        self.assertEqual([values[key] for key in COUNT_KEYS], [4, 2, 2, 11])
+        self.assertEqual(values["facility_counts_source"], "facilities")
+        # What was typed for the project is kept, to come back when the workbooks go.
+        self.assertEqual(values["open_count_typed"], 9)
+
+    def test_a_sum_is_not_known_while_a_facility_lacks_its_count(self):
+        area = {"facilities": [{"name": "HQ"}, {"name": "Annex", "open_count_typed": 1}]}
+        artifacts = {
+            "wireless_survey": {
+                "hq": {"facility": "HQ", "open_count": 3, "psk_count": 2, "hidden_count": 0, "rogue_count": 1}
+            }
+        }
+        values = derive(area, artifacts)
+        self.assertEqual(values["open_count"], 4)
+        self.assertIsNone(values["psk_count"])
+        self.assertIsNone(values["rogue_count"])
+
+    def test_the_typed_counts_come_back_when_the_last_workbook_goes(self):
+        area = {
+            "facility_counts_source": "facilities",
+            "open_count": 4,
+            "open_count_typed": 9,
+            "psk_count_typed": None,
+            "hidden_count_typed": 1,
+            "rogue_count_typed": 2,
+            "facilities": [{"name": "HQ"}],
+        }
+        values = derive(area)
+        self.assertEqual([values[key] for key in COUNT_KEYS], [9, None, 1, 2])
+        self.assertEqual(values["facility_counts_source"], "typed")
+
+    def test_a_project_without_surveys_keeps_its_counts_as_they_are(self):
+        values = derive({"open_count": 4, "facilities": [{"name": "HQ", "open_count": 2}]})
+        for key in (*COUNT_KEYS, "facility_counts_source", "open_count_typed"):
+            self.assertNotIn(key, values)
+        self.assertEqual(values["facilities"][0]["open_count"], 2)
+
+    def test_a_workbook_held_for_no_listed_facility_is_warned_about_and_not_counted(self):
+        artifacts = {
+            "wireless_survey": {
+                "old name": {
+                    "facility": "Old Name",
+                    "open_count": 3,
+                    "psk_count": 0,
+                    "hidden_count": 0,
+                    "rogue_count": 0,
+                }
+            }
+        }
+        values = derive({"facilities": [{"name": "HQ", "open_count_typed": 1}]}, artifacts)
+        self.assertTrue(any("Old Name" in warning for warning in values["warnings"]))
+        self.assertEqual(values["facilities"][0]["open_count"], 1)
+
+    def test_the_addresses_answer_from_before_goes_to_every_facility_once(self):
+        values = derive({"rogue_not_windows_dhcp": True, "facilities": [{"name": "HQ"}, {"name": "Annex"}]})
+        self.assertEqual([row["rogue_not_windows_dhcp"] for row in values["facilities"]], [True, True])
+        self.assertIs(values["rogue_not_windows_dhcp"], True)
+        area = {
+            "rogue_not_windows_dhcp": True,
+            "facilities": [{"name": "HQ", "rogue_not_windows_dhcp": True}, {"name": "Annex"}],
+        }
+        values = derive(area)
+        self.assertEqual([row["rogue_not_windows_dhcp"] for row in values["facilities"]], [True, False])
+        self.assertIs(values["rogue_not_windows_dhcp"], False)
+
+
+class PackageFacilityTests(SimpleTestCase):
+    def test_the_package_fills_an_empty_list(self):
+        answers = {"WLS-01": [{"name": "HQ", "address": "1 Example Way"}, {"name": "Annex", "address": ""}]}
+        values = derive({}, answers=answers)
+        self.assertEqual(
+            [(row["name"], row["address"]) for row in values["facilities"]], [("HQ", "1 Example Way"), ("Annex", "")]
+        )
+
+    def test_the_package_leaves_a_typed_list_alone(self):
+        values = derive({"facilities": [{"name": "Typed"}]}, answers={"WLS-01": [{"name": "HQ"}]})
+        self.assertEqual([row["name"] for row in values["facilities"]], ["Typed"])
+
+    def test_the_package_answer_is_kept_as_names_and_addresses_only(self):
+        kept, left_out = ca_scope.clean_package_answers(
+            {
+                "WLS-01": [
+                    "HQ",
+                    {"facility": "Annex", "street_address": "2 Example Way", "secret": "x"},
+                    {"name": "hq"},
+                    {"name": "!!!"},
+                    42,
+                    {"name": "N" * 300},
+                ],
+                "XYZ-99": "dropped",
+            }
+        )
+        self.assertEqual(left_out, 1)
+        self.assertEqual(
+            kept["WLS-01"],
+            [
+                {"name": "HQ", "address": ""},
+                {"name": "Annex", "address": "2 Example Way"},
+                {"name": "N" * ca_scope.FACILITY_NAME_MAX, "address": ""},
+            ],
+        )
+        self.assertEqual(ca_scope.clean_package_answers({"WLS-01": "HQ"}), ({}, 1))
+
+
+class MissingSurveyTests(SimpleTestCase):
+    def test_each_facility_without_a_workbook_is_named(self):
+        area = {"facilities": [{"name": "HQ"}, {"name": "Annex"}]}
+        artifacts = {"wireless_survey": {"hq": {"facility": "HQ"}}}
+        self.assertEqual(
+            wireless_extra.facilities_without_survey(area, artifacts, True), ["Wireless Data file for Annex"]
+        )
+        self.assertEqual(
+            wireless_extra.facilities_without_survey(area, {}, False),
+            ["Wireless Data file for HQ", "Wireless Data file for Annex"],
+        )
+
+    def test_a_project_without_facilities_or_with_a_survey_from_before_needs_one_file(self):
+        self.assertEqual(wireless_extra.facilities_without_survey({}, {}, False), ["Wireless Data file"])
+        self.assertEqual(wireless_extra.facilities_without_survey({}, {}, True), [])
+        self.assertEqual(wireless_extra.facilities_without_survey({"facilities": [{"name": "HQ"}]}, {}, True), [])
+
+    def test_the_view_and_the_scoring_name_the_same_keys(self):
+        self.assertEqual(views.WIRELESS_SURVEY_KEY, wireless_extra.SURVEY_KEY)
+        self.assertEqual(views.WIRELESS_SURVEY_FILES_KEY, wireless_extra.SURVEY_FILES_KEY)
+        self.assertEqual(
+            set(views.WIRELESS_COUNTS_KEPT_FOR_SURVEYS),
+            {f"{key}_typed" for key in COUNT_KEYS} | {wireless_extra.COUNTS_SOURCE_KEY},
+        )
+
+
+class FacilitySurveyViewTests(TestCase):
+    """The survey workbooks on a real project: stored per facility, summed, replaced, removed and delivered."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = MgrFactory(password=PASSWORD)
+
+    def setUp(self):
+        self.client_auth = Client()
+        self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
+        self.project = ca_project(facilities=2, wifi_sites=2)
+        self.url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+
+    def post_json(self, payload):
+        return self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
+
+    def name_facilities(self, *rows):
+        response = self.post_json({"areas": {"wireless": {"facilities": list(rows)}}})
+        self.assertEqual(response.status_code, 200, response.content)
+
+    def upload(self, facility, name="survey.xlsx", **counts):
+        data = {"wireless_xlsx": SimpleUploadedFile(name, survey_bytes(**counts))}
+        if facility is not None:
+            data["facility"] = facility
+        return self.client_auth.post(self.url, data)
+
+    def wireless(self):
+        self.project.refresh_from_db()
+        return self.project.workbook_data.get("wireless") or {}
+
+    def survey_files(self):
+        return list(
+            ProjectDataFile.objects.filter(project=self.project, requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG)
+        )
+
+    def test_the_wifi_sites_the_scope_names_reach_the_card(self):
+        flag = option_flag(build_scoring_context(self.project, {}, {}), "wireless.walkthru", "wifi_sites")
+        self.assertEqual(flag, 2)
+
+    def test_two_facilities_keep_two_workbooks_and_the_project_sums_them(self):
+        self.name_facilities({"name": "HQ"}, {"name": "Annex"})
+        response = self.upload("hq", name="hq.xlsx", open_rows=1, psk_rows=2, hidden_rows=0, rogue_rows=3)
+        self.assertEqual(response.status_code, 200, response.content)
+        response = self.upload("Annex", name="annex.xlsx", open_rows=2, psk_rows=0, hidden_rows=1, rogue_rows=0)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIn("wireless_survey", response.json()["data_artifacts"])
+
+        area = self.wireless()
+        self.assertEqual([area[key] for key in COUNT_KEYS], [3, 2, 1, 3])
+        self.assertEqual(area["facility_counts_source"], "facilities")
+        self.assertEqual([row["survey_file"] for row in area["facilities"]], ["hq.xlsx", "annex.xlsx"])
+        self.assertEqual(len(self.survey_files()), 2)
+        self.assertEqual(self.project.data_artifacts["wireless_data_files"], {"HQ": "hq.xlsx", "Annex": "annex.xlsx"})
+        self.assertEqual(self.project.data_artifacts["wireless_data_file_name"], "hq.xlsx")
+
+        builder = SupplementalDocumentBuilder(self.project)
+        names = [name for name, _content in builder.build() if "Wireless Findings" in name]
+        client = builder.client_name
+        self.assertEqual(
+            names,
+            [f"{client} Detailed Wireless Findings - HQ.xlsx", f"{client} Detailed Wireless Findings - Annex.xlsx"],
+        )
+
+        # A new workbook for one facility replaces that facility's only.
+        annex_file = next(
+            data_file for data_file in self.survey_files() if data_file.requirement_context.endswith("Annex")
+        )
+        response = self.upload("HQ", name="hq-2.xlsx", open_rows=0, psk_rows=1, hidden_rows=0, rogue_rows=0)
+        self.assertEqual(response.status_code, 200, response.content)
+        files = self.survey_files()
+        self.assertEqual(len(files), 2)
+        self.assertIn(annex_file.pk, [data_file.pk for data_file in files])
+        self.assertEqual([self.wireless()[key] for key in COUNT_KEYS], [2, 1, 1, 0])
+
+        # Removing one facility's workbook leaves the other's; the removed one's typed counts are blank.
+        response = self.post_json({"remove_wireless_walkthru": True, "facility": "HQ"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([data_file.pk for data_file in self.survey_files()], [annex_file.pk])
+        area = self.wireless()
+        self.assertEqual(list(self.project.data_artifacts["wireless_survey"]), ["annex"])
+        self.assertIsNone(area["open_count"])
+        self.assertEqual(area["facilities"][1]["open_count"], 2)
+
+        # Removing the walkthru removes every workbook and the counts they gave.
+        response = self.post_json({"remove_wireless_walkthru": True})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.survey_files(), [])
+        self.project.refresh_from_db()
+        self.assertNotIn("wireless_survey", self.project.data_artifacts)
+        self.assertNotIn("wireless_data_file_name", self.project.data_artifacts)
+        area = self.wireless()
+        self.assertNotIn("open_count_typed", area)
+        self.assertEqual([row["survey_file"] for row in area["facilities"]], ["", ""])
+
+    def test_one_facility_is_delivered_under_the_name_it_always_had(self):
+        self.name_facilities({"name": "HQ", "address": "1 Example Way"})
+        self.assertEqual(self.upload("HQ", name="hq.xlsx").status_code, 200)
+        self.assertEqual([self.wireless()[key] for key in COUNT_KEYS], [1, 2, 0, 3])
+        builder = SupplementalDocumentBuilder(self.project)
+        names = [name for name, _content in builder.build() if "Wireless Findings" in name]
+        self.assertEqual(names, [f"{builder.client_name} Detailed Wireless Findings.xlsx"])
+
+    def test_a_workbook_for_no_listed_facility_is_refused_with_nothing_changed(self):
+        self.name_facilities({"name": "HQ"})
+        self.assertEqual(self.upload("HQ", name="hq.xlsx").status_code, 200)
+        before = self.wireless()
+        for facility, message in (
+            ("", "Choose the facility"),
+            (None, "Choose the facility"),
+            ("South", "Add the facility"),
+        ):
+            with self.subTest(facility=facility):
+                response = self.upload(facility, name="other.xlsx")
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(message, response.json()["error"])
+        self.assertEqual(len(self.survey_files()), 1)
+        self.assertEqual(self.wireless(), before)
+
+    def test_a_workbook_missing_a_sheet_is_refused_before_anything_is_stored(self):
+        self.name_facilities({"name": "HQ"})
+        workbook = Workbook()
+        workbook.active.title = "Open"
+        output = io.BytesIO()
+        workbook.save(output)
+        response = self.client_auth.post(
+            self.url, {"wireless_xlsx": SimpleUploadedFile("bad.xlsx", output.getvalue()), "facility": "HQ"}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("missing required worksheets", response.json()["error"])
+        self.assertEqual(self.survey_files(), [])
+
+    def test_two_facilities_of_one_name_are_refused_with_nothing_saved(self):
+        self.name_facilities({"name": "HQ"})
+        response = self.post_json({"areas": {"wireless": {"facilities": [{"name": "HQ"}, {"name": "hq"}]}}})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["field"], "facilities.name")
+        self.assertEqual([row["name"] for row in self.wireless()["facilities"]], ["HQ"])
+
+    def test_a_workbook_deleted_from_the_data_files_drops_its_counts(self):
+        self.name_facilities({"name": "HQ", "open_count_typed": 6})
+        self.assertEqual(self.upload("HQ", name="hq.xlsx").status_code, 200)
+        self.assertEqual(self.wireless()["open_count"], 1)
+        for data_file in self.survey_files():
+            data_file.file.delete(save=False)
+            data_file.delete()
+        self.project.refresh_from_db()
+        self.project.rebuild_data_artifacts(changed_file_ids=set())
+        self.project.refresh_from_db()
+        self.assertNotIn("wireless_survey", self.project.data_artifacts)
+        self.assertEqual(self.wireless()["facilities"][0]["open_count"], 6)
+
+    def test_a_tier_project_keeps_one_survey_as_before(self):
+        project = ProjectFactory()
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
+        response = self.client_auth.post(url, {"wireless_xlsx": SimpleUploadedFile("w.xlsx", survey_bytes())})
+        self.assertEqual(response.status_code, 200, response.content)
+        project.refresh_from_db()
+        self.assertEqual([project.workbook_data["wireless"][key] for key in COUNT_KEYS], [1, 2, 0, 3])
+        self.assertNotIn("wireless_survey", project.data_artifacts)
+        self.assertEqual(project.data_artifacts["wireless_data_file_name"], "w.xlsx")
+        files = ProjectDataFile.objects.filter(project=project, requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG)
+        self.assertEqual([data_file.requirement_context for data_file in files], ["wireless data"])

@@ -109,12 +109,19 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
                 "open_count", "psk_count", "hidden_count", "rogue_count", "open_captive_guest_count",
                 # Worked out from the wireless uploads where they are in scope.
                 "rogue_confirmed", "undeclared_count", "psk_recovered_count",
+                # What was typed, kept while the facilities' survey workbooks give the counts.
+                "open_count_typed", "psk_count_typed", "hidden_count_typed", "rogue_count_typed",
             }
         ),
     ),
     (
         ("wireless", "facilities", "[]"),
-        frozenset({"open_count", "psk_count", "hidden_count", "rogue_count"}),
+        frozenset(
+            {
+                "open_count", "psk_count", "hidden_count", "rogue_count",
+                "open_count_typed", "psk_count_typed", "hidden_count_typed", "rogue_count_typed",
+            }
+        ),
     ),
     (
         ("endpoint", "domains", "[]"),

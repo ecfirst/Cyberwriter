@@ -231,8 +231,19 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "psk_count": 2,
                 "hidden_count": 0,
                 "rogue_count": 6,
+                "open_count_typed": None,
+                "psk_count_typed": None,
+                "hidden_count_typed": None,
+                "rogue_count_typed": None,
+                "survey_file": "main-campus.xlsx",
+                "rogue_not_windows_dhcp": False,
             }
         ],
+        "facility_counts_source": "facilities",
+        "open_count_typed": None,
+        "psk_count_typed": None,
+        "hidden_count_typed": None,
+        "rogue_count_typed": None,
         "psk_networks": [
             {
                 "ssid": "Corp-Staff",

@@ -15,7 +15,10 @@ Section types
               ``path_prefix + row key + suffix``
 ``list``      a list the analyst adds rows to: ``path`` and ``fields``. With
               ``"stamp": True`` each row records who added or changed it and
-              when, as ``by`` and ``at``
+              when, as ``by`` and ``at``. With ``"unique": <field>`` every row
+              must give that field, and no two rows the same value, compared
+              as a storage key (``option_uploads.clean_scope``) without regard
+              to case; a save that breaks this is refused (:class:`CardValueError`)
 ``table``     read-only rows held in the workbook values: ``path`` and ``columns``
 ``scores``    each metric's computed score, explanation, override and note
 ``warnings``  a list of sentences held in the workbook values at ``path``
@@ -63,6 +66,7 @@ from ghostwriter.rolodex.scoring.overrides import (
     OVERRIDE_BY_SUFFIX,
     OVERRIDE_NOTE_SUFFIX,
     OVERRIDE_SUFFIX,
+    OverrideError,
     read_override_payload,
     user_label,
 )
@@ -96,6 +100,13 @@ STAMP_AT_SUFFIX = "_stamp_at"
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]{1,128}")
 LIST_MAX = 200
 _MISSING = object()
+
+
+class CardValueError(OverrideError):
+    """A card value that cannot be saved as posted (two facilities of one name, say). Nothing of the save is kept.
+
+    Refused as an :class:`OverrideError` is: 400, with ``field`` naming the input at fault.
+    """
 
 
 def _visible(item: Mapping[str, Any], definition: OptionDefinition, context: Mapping[str, Any]) -> bool:
@@ -535,7 +546,37 @@ def _normalize_list(
                 item["by"] = user_label(user) or None
                 item["at"] = timezone.now().isoformat(timespec="seconds")
         items.append(item)
+    _check_unique(section, items)
     return items
+
+
+def _check_unique(section: Mapping[str, Any], items: List[Dict[str, Any]]) -> None:
+    """Refuse a list whose ``unique`` field is missing from a row or repeated (see the module notes)."""
+
+    from ghostwriter.rolodex.option_uploads import clean_scope
+
+    path = section.get("unique")
+    if not path:
+        return
+    field = next((field for field in section.get("fields", []) if field.get("path") == path), {})
+    label = str(field.get("label") or path)
+    title = str(section.get("title") or "the list")
+    seen: Dict[str, str] = {}
+    for item in items:
+        value = item.get(path)
+        key = clean_scope(value).casefold()
+        if not key:
+            raise CardValueError(
+                f"Each row of {title} needs a {label.lower()} made of letters or digits.",
+                f"{section.get('path')}.{path}",
+            )
+        if key in seen:
+            raise CardValueError(
+                f"Two rows of {title} have the same {label.lower()} ({clean_scope(value)}). "
+                "Give each row its own.",
+                f"{section.get('path')}.{path}",
+            )
+        seen[key] = str(value)
 
 
 def _stamp_field(values: MutableMapping[str, Any], path: str, value: Any, existing: Any, user: Any) -> None:

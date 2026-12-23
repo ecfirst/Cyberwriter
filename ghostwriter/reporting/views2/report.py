@@ -412,8 +412,18 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
         if iam_scope.get("password") and not (artifacts.get("password") or {}).get("file_name"):
             missing.append("Password CSV")
 
-        if wireless_scope.get("selected") and not has_data_file(WIRELESS_DATA_REQUIREMENT_SLUG):
-            missing.append("Wireless Data file")
+        if wireless_scope.get("selected"):
+            if getattr(project, "is_ca_model", False):
+                # One survey workbook per facility (CA collection additions spec D.2).
+                from ghostwriter.rolodex.scoring import wireless_extra
+
+                missing.extend(
+                    wireless_extra.facilities_without_survey(
+                        workbook.get("wireless"), artifacts, has_data_file(WIRELESS_DATA_REQUIREMENT_SLUG)
+                    )
+                )
+            elif not has_data_file(WIRELESS_DATA_REQUIREMENT_SLUG):
+                missing.append("Wireless Data file")
 
         if firewall_scope.get("configuration"):
             firewall_slug = _slugify_identifier("required", "firewall_xml.xml")

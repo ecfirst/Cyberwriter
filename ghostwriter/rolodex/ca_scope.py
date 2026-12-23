@@ -987,11 +987,47 @@ def _attribute_adjustments(
 # of the Virtualization & Backup card. Each is an object, and is kept only as
 # far as ``backup_questionnaire.clean_answers`` accepts it: the fields and
 # stored values the questionnaire defines, with free text capped.
+#
+# WLS-01 names the facilities whose wireless is surveyed, to pre-fill the
+# Wireless card's facility list (CA collection additions spec D.1). Each
+# entry is kept as a name and an address only, from a string or from an
+# object's ``name`` (or ``facility``) and ``address`` (or ``street_address``).
+# The shape is assumed until the engagement package is confirmed to carry it.
 PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE = "backup_questionnaire"
+PACKAGE_ANSWER_FACILITY_LIST = "facility_list"
 PACKAGE_ANSWER_SCHEMA: Dict[str, str] = {
-    f"BKQ-{number:02d}": PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE for number in range(1, 17)
+    **{f"BKQ-{number:02d}": PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE for number in range(1, 17)},
+    "WLS-01": PACKAGE_ANSWER_FACILITY_LIST,
 }
 _PACKAGE_TEXT_MAX = 200
+FACILITY_NAME_MAX = 120
+FACILITY_ADDRESS_MAX = 200
+FACILITY_LIST_MAX = 200
+
+
+def clean_facility_list(value: Any) -> List[Dict[str, str]]:
+    """The facilities a WLS-01 answer names: a name and an address each, no name twice, at most 200."""
+
+    from ghostwriter.rolodex.option_uploads import clean_scope
+
+    facilities: List[Dict[str, str]] = []
+    seen = set()
+    for entry in value[:FACILITY_LIST_MAX] if isinstance(value, list) else []:
+        if isinstance(entry, str):
+            name, address = entry, ""
+        elif isinstance(entry, Mapping):
+            name = entry.get("name") if entry.get("name") is not None else entry.get("facility")
+            address = entry.get("address") if entry.get("address") is not None else entry.get("street_address")
+        else:
+            continue
+        name = _clean(name if isinstance(name, str) else "", FACILITY_NAME_MAX)
+        address = _clean(address if isinstance(address, str) else "", FACILITY_ADDRESS_MAX)
+        key = clean_scope(name).casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        facilities.append({"name": name, "address": address})
+    return facilities
 
 
 def clean_package_answers(value: Any) -> Tuple[Dict[str, Any], int]:
@@ -1014,6 +1050,10 @@ def clean_package_answers(value: Any) -> Tuple[Dict[str, Any], int]:
                 kept[question_id] = answer
         elif kind == "text" and isinstance(answer, str) and len(answer) <= _PACKAGE_TEXT_MAX:
             kept[question_id] = _clean(answer, _PACKAGE_TEXT_MAX)
+        elif kind == PACKAGE_ANSWER_FACILITY_LIST and isinstance(answer, list):
+            facilities = clean_facility_list(answer)
+            if facilities:
+                kept[question_id] = facilities
         elif kind == PACKAGE_ANSWER_BACKUP_QUESTIONNAIRE and isinstance(answer, Mapping):
             from ghostwriter.rolodex import backup_questionnaire
 

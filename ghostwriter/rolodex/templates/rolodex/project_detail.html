@@ -1635,6 +1635,7 @@
         // Profile, Depth and Size scope. Null on a project scoped by tier, where
         // every item counts as in scope and nothing below changes.
         const caScope = parseJsonScript('project-ca-scope');
+        const WIRELESS_FACILITY_COUNT_KEYS = ['open_count', 'psk_count', 'hidden_count', 'rogue_count'];
         const caItemInScope = function(itemId) {
           if (!caScope) {
             return true;
@@ -4539,6 +4540,16 @@
             input.addEventListener('input', function() {
               updateWorkbookCardProgress(areaKey);
             });
+            if (
+              caScope && areaKey === 'wireless' && subkey === 'walkthru'
+              && WIRELESS_FACILITY_COUNT_KEYS.indexOf(field.key) >= 0
+              && existingArea.facility_counts_source === 'facilities'
+            ) {
+              // The sum of the facilities' survey workbooks (CA collection additions spec D.2).
+              input.readOnly = true;
+              input.title = "The sum over the facilities' survey workbooks. "
+                + 'Type a count for a facility without a workbook on the Wireless card.';
+            }
           }
           if (inlineLayout) {
             const inputWrapper = document.createElement('div');
@@ -5756,7 +5767,7 @@
           });
         };
 
-        const uploadWirelessData = function(file, areaKey, modalId) {
+        const uploadWirelessData = function(file, areaKey, modalId, facility) {
           if (!workbookUpdateUrl || !file) {
             return;
           }
@@ -5768,6 +5779,10 @@
 
           const formData = new FormData();
           formData.append('wireless_xlsx', file);
+          if (facility) {
+            // A project with a scope keeps one survey workbook per facility.
+            formData.append('facility', facility);
+          }
           return fetch(workbookUpdateUrl, {
             method: 'POST',
             headers: {
@@ -5919,8 +5934,11 @@
           });
         };
 
-        const removeWirelessWalkthruData = function(areaKey, modalId) {
+        const removeWirelessWalkthruData = function(areaKey, modalId, facility) {
           const payload = {remove_wireless_walkthru: true};
+          if (facility) {
+            payload.facility = facility;
+          }
           return submitWorkbookUpdate(payload, null, {
             reopenModalId: modalId,
             forceCloseModalId: modalId,
@@ -8965,9 +8983,42 @@
                 return removeWirelessData(areaKey, modalId);
               });
             });
+            // A project with a scope keeps one survey workbook per facility, named on the
+            // Wireless card's facility list (CA collection additions spec D.2).
+            const facilitySelect = document.createElement('select');
+            facilitySelect.className = 'form-control form-control-sm d-inline-block w-auto mr-2';
+            facilitySelect.setAttribute('aria-label', 'Facility');
+            const facilityNames = ((workbookState.wireless || {}).facilities || [])
+              .map(function(row) { return row && row.name ? String(row.name).trim() : ''; })
+              .filter(function(name) { return name; });
+            if (caScope) {
+              const prompt = document.createElement('option');
+              prompt.value = '';
+              prompt.textContent = facilityNames.length ? 'Choose a facility' : 'Add a facility on the Wireless card';
+              facilitySelect.appendChild(prompt);
+              facilityNames.forEach(function(name) {
+                const option = document.createElement('option');
+                option.value = name;
+                option.textContent = name;
+                facilitySelect.appendChild(option);
+              });
+              if (facilityNames.length === 1) {
+                facilitySelect.value = facilityNames[0];
+              }
+              uploadButton.addEventListener('click', function(event) {
+                if (!facilitySelect.value) {
+                  event.stopImmediatePropagation();
+                  alert('Choose the facility this survey workbook is for.');
+                }
+              }, true);
+            }
             const handleWirelessUpload = function(file) {
+              if (caScope && !facilitySelect.value) {
+                alert('Choose the facility this survey workbook is for.');
+                return Promise.resolve();
+              }
               return runWithButtonLoading(uploadButton, 'Uploading...', function() {
-                return uploadWirelessData(file, areaKey, modalId);
+                return uploadWirelessData(file, areaKey, modalId, caScope ? facilitySelect.value : '');
               });
             };
             uploadInput.addEventListener('change', function(event) {
@@ -8985,8 +9036,42 @@
                 ? 'Uploaded file: ' + name
                 : 'No wireless data file uploaded.';
             };
-            updateFileName();
+            const surveys = dataArtifactsState.wireless_survey;
+            const surveyKeys = caScope && surveys && typeof surveys === 'object' ? Object.keys(surveys) : [];
+            if (surveyKeys.length) {
+              // One line per facility's survey workbook, each with its own remove button.
+              fileNameDisplay.textContent = '';
+              surveyKeys.forEach(function(key) {
+                const entry = surveys[key] || {};
+                const facility = String(entry.facility || key);
+                const line = document.createElement('div');
+                line.className = 'd-flex align-items-center mb-1';
+                const text = document.createElement('span');
+                text.className = 'mr-2';
+                text.textContent = facility + ': ' + String(entry.file_name || '')
+                  + ' (open ' + entry.open_count + ', PSK ' + entry.psk_count
+                  + ', hidden ' + entry.hidden_count + ', rogue ' + entry.rogue_count + ')';
+                const removeOne = document.createElement('button');
+                removeOne.type = 'button';
+                removeOne.className = 'btn btn-sm btn-outline-danger';
+                removeOne.textContent = 'Remove';
+                removeOne.setAttribute('aria-label', 'Remove the survey workbook of ' + facility);
+                removeOne.addEventListener('click', function() {
+                  runWithButtonLoading(removeOne, 'Removing...', function() {
+                    return removeWirelessWalkthruData(areaKey, modalId, facility);
+                  });
+                });
+                line.appendChild(text);
+                line.appendChild(removeOne);
+                fileNameDisplay.appendChild(line);
+              });
+            } else {
+              updateFileName();
+            }
             uploadWrapper.appendChild(uploadInput);
+            if (caScope) {
+              uploadWrapper.appendChild(facilitySelect);
+            }
             uploadWrapper.appendChild(uploadButton);
             uploadWrapper.appendChild(removeButton);
             uploadWrapper.appendChild(fileNameDisplay);

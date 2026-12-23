@@ -648,28 +648,55 @@ class RogueValidationTests(SimpleTestCase):
         ]
         values = wireless({"facilities": facilities, "open_count": 4})
         self.assertIs(values["client_networks"], True)
-        self.assertEqual(values["facilities"], [facilities[0]])
+        # A row from before the counts were kept apart has them copied to *_typed, which
+        # stand while the facility has no survey workbook (CA collection additions spec D.1).
+        self.assertEqual(
+            values["facilities"],
+            [
+                {
+                    **facilities[0],
+                    "open_count_typed": 1,
+                    "psk_count_typed": 2,
+                    "hidden_count_typed": None,
+                    "rogue_count_typed": None,
+                    "hidden_count": None,
+                    "rogue_count": None,
+                    "survey_file": "",
+                    "rogue_not_windows_dhcp": False,
+                }
+            ],
+        )
         self.assertNotIn("open_count", values)
         self.assertIs(wireless(client_networks=False)["client_networks"], False)
         self.assertEqual(wireless()["facilities"], [])
 
     def test_card_holds_the_fields_the_spec_names(self):
         sections = {section.get("path"): section for section in wireless_extra.CARD["sections"] if section.get("path")}
-        self.assertEqual(
-            [field["path"] for field in sections["facilities"]["fields"]],
-            ["name", "address", "open_count", "psk_count", "hidden_count", "rogue_count"],
+        facility_list = next(
+            section
+            for section in wireless_extra.CARD["sections"]
+            if section.get("path") == "facilities" and section["type"] == "list"
         )
+        self.assertEqual(
+            [field["path"] for field in facility_list["fields"]],
+            [
+                "name",
+                "address",
+                "open_count_typed",
+                "psk_count_typed",
+                "hidden_count_typed",
+                "rogue_count_typed",
+                "rogue_not_windows_dhcp",
+            ],
+        )
+        self.assertEqual(facility_list["unique"], "name")
         raised = sections["rogue_raised"]
         self.assertEqual((raised["type"], raised["stamp"], raised["flag"]), ("list", True, "rogue_validation"))
         self.assertEqual([field["path"] for field in raised["fields"]], ["bssid", "note"])
         self.assertEqual(sections["warnings"]["type"], "warnings")
-        tick = next(
-            section for section in wireless_extra.CARD["sections"] if section.get("title") == "Where addresses come from"
-        )
-        self.assertEqual(tick["flag"], "rogue_validation")
-        self.assertEqual(
-            (tick["fields"][0]["path"], tick["fields"][0]["type"]), ("rogue_not_windows_dhcp", "checkbox")
-        )
+        # Where addresses come from is asked per facility (CA collection additions spec D.3).
+        tick = facility_list["fields"][-1]
+        self.assertEqual((tick["flag"], tick["type"]), ("rogue_validation", "checkbox"))
         self.assertEqual(sections["psk_networks"]["flag"], "psk_crack")
 
 

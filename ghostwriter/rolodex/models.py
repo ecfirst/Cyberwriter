@@ -2152,6 +2152,23 @@ class Project(models.Model):
             if key in existing_artifacts and key not in artifacts:
                 artifacts[key] = existing_artifacts[key]
 
+        # What each facility's survey workbook gave (CA collection additions spec D.2),
+        # kept in step with the survey files the project still holds.
+        from ghostwriter.rolodex.scoring import wireless_extra
+        from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
+
+        for key in (wireless_extra.SURVEY_KEY, wireless_extra.SURVEY_FILES_KEY):
+            if key in existing_artifacts and key not in artifacts:
+                artifacts[key] = existing_artifacts[key]
+        if wireless_extra.SURVEY_KEY in artifacts:
+            stored_workbook = self.workbook_data if isinstance(self.workbook_data, dict) else {}
+            survey_file_ids = (
+                self.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).values_list("pk", flat=True)
+                if self.pk
+                else ()
+            )
+            wireless_extra.reconcile_survey(artifacts, stored_workbook.get("wireless"), survey_file_ids)
+
         if ad_artifacts and "ad" not in artifacts:
             artifacts["ad"] = dict(ad_artifacts)
 
