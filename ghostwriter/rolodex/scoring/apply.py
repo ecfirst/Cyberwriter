@@ -374,8 +374,9 @@ def ensure_report_card_provenance(project: Any, scoping: Optional[Mapping[str, A
     For a workbook saved before ``report_card_manual`` existed. Called
     before a project's scope is changed, with the project as it is stored,
     so that the overall grade is compared with what the scores gave under
-    the scope it was worked out for. Returns ``True`` when the workbook was
-    changed (in memory; the caller saves it).
+    the scope it was worked out for, and before a rebuild changes totals the
+    grades are then to follow (``follow_stored_area_grades``). Returns
+    ``True`` when the workbook was changed (in memory; the caller saves it).
 
     A grade the workbook holds only under an older name is written into
     the report card before the grades are judged, and every older name is
@@ -522,6 +523,70 @@ def recompute_area_totals(
         workbook[REPORT_CARD_OUT_OF_SCOPE_KEY] = put_aside
     else:
         workbook.pop(REPORT_CARD_OUT_OF_SCOPE_KEY, None)
+    report_card_grades.sync_grade_aliases(workbook)
+
+
+
+def follow_stored_area_grades(
+    workbook: MutableMapping[str, Any],
+    areas: Set[str],
+    risk_score_map: Mapping[str, Any],
+    scoping: Mapping[str, Any],
+) -> None:
+    """Set the report card grades of ``areas``, and the overall grade, to what the stored totals give.
+
+    For a project scoped by tier, whose area totals are worked out in a way
+    of its own: they are taken as they stand, and only the report card
+    follows them, as it does when the Scoring card is saved.
+
+    A grade the workbook's ``report_card_manual`` list names as set by hand
+    is left as it is (one named there with nothing set follows the scores).
+    The grade of an area that is not in the scope is left as it is too, and
+    nothing is put aside here; with none of ``areas`` in the scope nothing
+    changes at all, the overall grade included, which they are then no part
+    of. The caller records the list before any total changes
+    (``ensure_report_card_provenance``), so that a workbook saved before the
+    list existed is judged against the totals its grades were worked out
+    from.
+    """
+
+    from ghostwriter.rolodex.workbook_entry import _as_decimal, _compute_overall_grade, manual_report_card_grades
+
+    def _in_scope(area_key: str) -> bool:
+        area_scope = scoping.get(area_key) if isinstance(scoping, Mapping) else None
+        return isinstance(area_scope, Mapping) and bool(area_scope.get("selected"))
+
+    grades = workbook.get("external_internal_grades")
+    areas = {area_key for area_key in areas if _in_scope(area_key)}
+    if not isinstance(grades, Mapping) or not areas:
+        return
+    report_card_grades.adopt_legacy_grades(workbook)
+    report_card = workbook.get("report_card")
+    report_card = dict(report_card) if isinstance(report_card, Mapping) else {}
+    manual, _recorded = manual_report_card_grades(workbook, risk_score_map, [scoping])
+
+    def _set_by_hand(key: str) -> bool:
+        if key not in manual:
+            return False
+        if report_card.get(key) in (None, ""):
+            manual.discard(key)
+            return False
+        return True
+
+    for area_key in areas:
+        if _set_by_hand(area_key):
+            continue
+        entry = grades.get(area_key)
+        report_card[area_key] = entry.get("grade") if isinstance(entry, Mapping) else None
+    if not _set_by_hand("overall"):
+        totals = {
+            str(key): _as_decimal(value.get("total")) for key, value in grades.items() if isinstance(value, Mapping)
+        }
+        report_card["overall"] = _compute_overall_grade(
+            category_scores=totals, risk_score_map=risk_score_map, scoping=scoping
+        )
+    workbook["report_card"] = report_card
+    workbook[REPORT_CARD_MANUAL_KEY] = sorted(manual)
     report_card_grades.sync_grade_aliases(workbook)
 
 

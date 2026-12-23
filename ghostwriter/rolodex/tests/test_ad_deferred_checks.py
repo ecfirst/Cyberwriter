@@ -22,7 +22,7 @@ from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilde
 from ghostwriter.rolodex import ad_attack_paths_scoring as aap
 from ghostwriter.rolodex.data_parsers import ATTACK_PATHS_CAP_ISSUES, build_workbook_ad_attack_paths_response
 from ghostwriter.modules.custom_serializers import ProjectSerializer
-from ghostwriter.rolodex.models import Project, ProjectBusyError
+from ghostwriter.rolodex.models import Project, ProjectBusyError, normalize_project_scoping
 from ghostwriter.rolodex.scoring import attack_paths as attack_paths_option
 
 PASSWORD = "Synthetic-Test-Login-7"
@@ -832,6 +832,97 @@ class ProjectionFreshnessTests(DeferredUploadCase):
     def busy(self):
         return mock.patch.object(Project, "lock_for_data_update", side_effect=ProjectBusyError("x"))
 
+    def stale_tier_grades(self, report_card, manual, iam_in_scope=True):
+        """The old D-1 finding, with these report card grades, hand-set list (None: none kept) and scope."""
+
+        project = self.with_an_old_d1_finding()
+        workbook = json.loads(json.dumps(project.workbook_data))
+        workbook["report_card"] = dict(report_card)
+        if manual is None:
+            workbook.pop("report_card_manual", None)
+        else:
+            workbook["report_card_manual"] = list(manual)
+        scoping = normalize_project_scoping({"iam": {"selected": iam_in_scope, "ad_attack_paths": iam_in_scope}})
+        Project.objects.filter(pk=project.pk).update(workbook_data=workbook, scoping=scoping)
+        return Project.objects.get(pk=project.pk)
+
+    def overall_from_totals(self, project):
+        """The overall grade the project's stored area totals give under its scope."""
+
+        from ghostwriter.reporting.models import RiskScoreRangeMapping
+        from ghostwriter.rolodex.workbook_entry import _as_decimal, _compute_overall_grade, _normalize_score_map
+
+        grades = project.workbook_data["external_internal_grades"]
+        totals = {key: _as_decimal(value.get("total")) for key, value in grades.items() if isinstance(value, dict)}
+        return _compute_overall_grade(
+            category_scores=totals,
+            risk_score_map=_normalize_score_map(RiskScoreRangeMapping.get_risk_score_map()),
+            scoping=normalize_project_scoping(project.scoping),
+        )
+
+    def iam_and_overall(self, project):
+        report_card = project.workbook_data["report_card"]
+        return report_card.get("iam"), report_card.get("overall")
+
+    def upgraded(self, project):
+        """The project after a read has worked its attack-path values out again."""
+
+        ProjectSerializer(project).data
+        stored = Project.objects.get(pk=project.pk)
+        self.assertTrue(aap.attack_paths_projection_current(stored))
+        return stored
+
+    def test_the_upgrade_brings_the_tier_grades_to_the_new_values(self):
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": "F"}, []))
+        iam = stored.workbook_data["external_internal_grades"]["iam"]
+        self.assertNotEqual(iam["grade"], "F")
+        self.assertIsNotNone(iam["grade"])
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        self.assertIsNotNone(self.overall_from_totals(stored))
+        self.assertEqual(stored.workbook_data["report_card"]["overall"], self.overall_from_totals(stored))
+        self.assertEqual(stored.workbook_data["report_card_manual"], [])
+
+    def test_grades_set_by_hand_stay_through_the_upgrade(self):
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": "F"}, ["iam"]))
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], "F")
+        self.assertEqual(stored.workbook_data["report_card"]["overall"], self.overall_from_totals(stored))
+        self.assertEqual(stored.workbook_data["report_card_manual"], ["iam"])
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": "Low"}, ["overall"]))
+        iam = stored.workbook_data["external_internal_grades"]["iam"]
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        self.assertEqual(stored.workbook_data["report_card"]["overall"], "Low")
+        self.assertEqual(stored.workbook_data["report_card_manual"], ["overall"])
+
+    def test_a_workbook_with_no_hand_set_list_is_judged_by_the_scores_its_grades_came_from(self):
+        old = self.stale_tier_grades({"iam": "F", "overall": "F"}, None)
+        worked_out = self.overall_from_totals(old)
+        self.assertIsNotNone(worked_out)
+        # Worked out from the old totals: they follow the new ones, though the IAM total moves in the rebuild.
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": worked_out}, None))
+        iam = stored.workbook_data["external_internal_grades"]["iam"]
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        self.assertEqual(stored.workbook_data["report_card"]["overall"], self.overall_from_totals(stored))
+        self.assertEqual(stored.workbook_data["report_card_manual"], [])
+        # An overall grade the old totals never gave was typed: it stays, and is recorded as that.
+        typed = "Low" if worked_out != "Low" else "Medium"
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": typed}, None))
+        self.assertEqual(stored.workbook_data["report_card"]["overall"], typed)
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        self.assertEqual(stored.workbook_data["report_card_manual"], ["overall"])
+
+    def test_iam_out_of_scope_and_a_current_projection_leave_the_tier_grades_alone(self):
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": "F"}, None, iam_in_scope=False))
+        self.assertEqual(self.iam_and_overall(stored), ("F", "F"))
+        self.assertNotIn("report_card_manual", stored.workbook_data)
+        # Values that are current: a tier project's grades follow its scores when they are saved, as before.
+        stored = self.upgraded(self.stale_tier_grades({"iam": "F", "overall": "F"}, []))
+        workbook = json.loads(json.dumps(stored.workbook_data))
+        workbook["report_card"] = {"iam": "Low", "overall": "Low"}
+        Project.objects.filter(pk=stored.pk).update(workbook_data=workbook)
+        again = Project.objects.get(pk=stored.pk)
+        again.rebuild_data_artifacts()
+        self.assertEqual(self.iam_and_overall(Project.objects.get(pk=stored.pk)), ("Low", "Low"))
+
     def test_a_failed_refresh_leaves_no_stale_aggregate_in_the_report_the_page_or_the_prompt(self):
         from ghostwriter.rolodex import benchmark_results
         from ghostwriter.rolodex import views as rolodex_views
@@ -849,8 +940,13 @@ class ProjectionFreshnessTests(DeferredUploadCase):
         self.assertNotIn("ad_attack_paths", data["risks"])
         self.assertNotIn("ad_attack_paths_rt", data["risks"])
         self.assertEqual(page.status_code, 200)
-        shown = page.context["workbook_data_json"]["external_internal_grades"]["iam"]["ad_attack_paths"]
+        shown_workbook = page.context["workbook_data_json"]
+        shown = shown_workbook["external_internal_grades"]["iam"]["ad_attack_paths"]
         self.assertEqual((shown["score"], shown["risk"]), (None, None))
+        self.assertEqual((shown[aap.SCORE_WITHHELD_KEY], shown[aap.GRADES_WITHHELD_KEY]), (True, ["iam", "overall"]))
+        self.assertEqual(
+            (shown_workbook["report_card"]["iam"], shown_workbook["report_card"]["overall"]), (None, None)
+        )
         page_messages = [str(message) for message in page.wsgi_request._messages]
         self.assertTrue(any("worked out by an earlier version" in message for message in page_messages))
         withheld = benchmark_results.withheld_attack_paths(project, project.workbook_data, {}, {})[0]
@@ -862,6 +958,50 @@ class ProjectionFreshnessTests(DeferredUploadCase):
         grade = data["workbook_data"]["external_internal_grades"]["iam"]["ad_attack_paths"]
         self.assertIsNone(grade["metric_scores"]["pre_win2000_access"])
         self.assertTrue(aap.attack_paths_projection_current(Project.objects.get(pk=project.pk)))
+
+    def post_from_the_page(self, project, payload):
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
+        response = self.http.post(url, data=json.dumps(payload), content_type="application/json")
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        return response.json()["workbook_data"], Project.objects.get(pk=project.pk)
+
+    def test_a_grades_save_from_the_withheld_page_pins_nothing_and_answers_with_what_is_current(self):
+        project = self.stale_tier_grades({"iam": "F", "overall": "F"}, [])
+        with self.busy():
+            page = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": project.pk}))
+        self.assertEqual(page.context["workbook_data_json"]["report_card"]["overall"], None)
+        # As the page posts it: the grades shown as not available are blank, none changed here.
+        answered, stored = self.post_from_the_page(
+            project, {"grades": {"iam": None, "overall": None}, "grades_edited": []}
+        )
+        self.assertFalse({"iam", "overall"} & set(stored.workbook_data.get("report_card_manual") or []))
+        self.assertTrue(aap.attack_paths_projection_current(stored))
+        iam = stored.workbook_data["external_internal_grades"]["iam"]
+        self.assertIsNone(iam["ad_attack_paths"]["metric_scores"]["pre_win2000_access"])
+        # No grade is set from what the page showed: the grades are what the new values give.
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        self.assertEqual(stored.workbook_data["report_card"]["overall"], self.overall_from_totals(stored))
+        # The answer the page draws from again holds no withheld marks.
+        self.assertNotIn(aap.PROJECTION_WITHHELD_KEY, answered["external_internal_grades"]["iam"]["ad_attack_paths"])
+        self.assertNotIn(aap.GRADES_WITHHELD_KEY, answered["external_internal_grades"]["iam"]["ad_attack_paths"])
+
+    def test_a_scoring_save_from_the_withheld_page_does_not_store_the_blank_score(self):
+        project = self.with_an_old_d1_finding()
+        # The tier project's Attack Paths box is blank on the withheld page, and posted as it showed.
+        _answered, stored = self.post_from_the_page(
+            project,
+            {"scores": {"iam": {"ad_attack_paths": None}}, "scores_shown": {"iam": {"ad_attack_paths": None}}},
+        )
+        iam = stored.workbook_data["external_internal_grades"]["iam"]
+        score = iam["ad_attack_paths"]["score"]
+        self.assertIsNotNone(score)
+        self.assertIsNotNone(iam["total"])
+        # Saving scores puts the grades to what the scores give: with Attack Paths in them.
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        # What a rebuild of its own gives.
+        stored.rebuild_data_artifacts()
+        again = Project.objects.get(pk=project.pk)
+        self.assertEqual(again.workbook_data["external_internal_grades"]["iam"]["ad_attack_paths"]["score"], score)
 
     def test_a_rebuild_whose_save_fails_is_not_taken_for_current_and_is_tried_again(self):
         from django.db import DatabaseError
@@ -983,6 +1123,9 @@ class StaleProjectionViewTests(TestCase):
         grade = iam["ad_attack_paths"]
         self.assertEqual((grade["score"], grade["risk"]), (None, None))
         self.assertTrue(grade[aap.PROJECTION_WITHHELD_KEY])
+        # What the page follows: the score was taken out, and these grades with it.
+        self.assertTrue(grade[aap.SCORE_WITHHELD_KEY])
+        self.assertEqual(grade[aap.GRADES_WITHHELD_KEY], ["iam", "overall"])
         self.assertEqual(grade["metric_scores"]["kerberoastable"], 2)
         self.assertEqual({grade["metric_scores"][metric] for metric in aap.STALE_PROJECTION_METRICS}, {None})
         self.assertEqual((iam["total"], iam["grade"], iam["iam_grade"]), (None, None, None))
@@ -1023,12 +1166,16 @@ class StaleProjectionViewTests(TestCase):
                 self.assertEqual(grade["override_reason"], "Checked by hand")
                 self.assertIsNone(grade["computed_score"])
                 self.assertIsNone(grade["metric_scores"]["pre_win2000_access"])
+                self.assertNotIn(aap.SCORE_WITHHELD_KEY, grade)
+                self.assertNotIn(aap.GRADES_WITHHELD_KEY, grade)
                 # The area's total rests on the analyst's score, not on the withheld values.
                 self.assertEqual((iam["total"], iam["grade"]), (6.0, "F"))
                 self.assertEqual(workbook["report_card"]["iam"], "F")
 
     def test_a_grade_set_by_hand_is_kept(self):
         workbook, _responses, _cap = self.withhold(stale_view_workbook(manual=["iam"]))
+        grade = workbook["external_internal_grades"]["iam"]["ad_attack_paths"]
+        self.assertEqual(grade[aap.GRADES_WITHHELD_KEY], ["overall"])
         self.assertEqual(workbook["report_card"]["iam"], "F")
         self.assertEqual(workbook["report_card"]["iam_grade"], "F")
         self.assertIsNone(workbook["report_card"]["overall"])
@@ -1096,6 +1243,30 @@ class CaProjectionWithholdingTests(DeferredUploadCase):
         )
         self.assertIsNone(kept["computed_score"])
         self.assertTrue(kept[aap.PROJECTION_WITHHELD_KEY])
+
+    def test_a_grades_save_from_the_withheld_page_restores_the_computed_grades(self):
+        self.upload_all()
+        self.make_stale(score=6.0, risk="High", computed_score=6.0)
+        with mock.patch.object(Project, "lock_for_data_update", side_effect=ProjectBusyError("x")):
+            page = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        shown = page.context["workbook_data_json"]
+        self.assertIsNone(shown["report_card"].get("overall"))
+        url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+        response = self.http.post(
+            url,
+            data=json.dumps({"grades": {"iam": None, "overall": None}, "grades_edited": []}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        stored = Project.objects.get(pk=self.project.pk)
+        self.assertTrue(aap.attack_paths_projection_current(stored))
+        iam = stored.workbook_data["external_internal_grades"]["iam"]
+        self.assertEqual(iam["ad_attack_paths"]["score_source"], "computed")
+        self.assertEqual(iam["ad_attack_paths"]["score"], iam["ad_attack_paths"]["computed_score"])
+        self.assertIsNone(shown["external_internal_grades"]["iam"]["ad_attack_paths"]["score"])
+        self.assertEqual(stored.workbook_data["report_card"]["iam"], iam["grade"])
+        self.assertIsNotNone(stored.workbook_data["report_card"]["overall"])
+        self.assertFalse({"iam", "overall"} & set(stored.workbook_data.get("report_card_manual") or []))
 
 
 class AiReviewInputTests(TestCase):

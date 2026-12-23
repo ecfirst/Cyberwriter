@@ -741,14 +741,19 @@
                           <dt class="col-6">Source File</dt>
                           <dd class="col-6 text-right">{{ card.summary.file_name }}</dd>
                         {% endif %}
-                        <dt class="col-6">Total Systems</dt>
-                        <dd class="col-6 text-right">{{ card.summary.total_computers|default:0 }}</dd>
-                        <dt class="col-6">Online Systems</dt>
-                        <dd class="col-6 text-right">{{ card.summary.online_count|default:0 }}</dd>
-                        <dt class="col-6">Systems OOD</dt>
-                        <dd class="col-6 text-right">{{ card.summary.systems_ood|default:0 }}</dd>
-                        <dt class="col-6">Systems on WiFi</dt>
-                        <dd class="col-6 text-right">{{ card.summary.wifi_count|default:0 }}</dd>
+                        {% if card.summary_unavailable %}
+                          <dt class="col-6">Systems</dt>
+                          <dd class="col-6 text-right">not available</dd>
+                        {% else %}
+                          <dt class="col-6">Total Systems</dt>
+                          <dd class="col-6 text-right">{{ card.summary.total_computers|default:0 }}</dd>
+                          <dt class="col-6">Online Systems</dt>
+                          <dd class="col-6 text-right">{{ card.summary.online_count|default:0 }}</dd>
+                          <dt class="col-6">Systems OOD</dt>
+                          <dd class="col-6 text-right">{{ card.summary.systems_ood|default:0 }}</dd>
+                          <dt class="col-6">Systems on WiFi</dt>
+                          <dd class="col-6 text-right">{{ card.summary.wifi_count|default:0 }}</dd>
+                        {% endif %}
                       {% elif card.type == "password" %}
                         {% if card.file_name %}
                           <dt class="col-6">Source File</dt>
@@ -846,81 +851,90 @@
                         </ul>
                       </div>
                     {% endif %}
-                      {% if card.has_file %}
-                        {% if card.type == "web" %}
-                          <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_web_data_download' project.id %}">
-                            Download Web Data file
+                    {% if card.type == "nexpose" %}
+                      {# The updated Nexpose deliverable: whatever the state of the scan's workbook. #}
+                      <div class="d-flex flex-wrap align-items-center">
+                        {% if card.has_file %}
+                          <a class="btn btn-outline-primary btn-sm mr-2 mb-2" href="{% url 'rolodex:project_nexpose_data_download' project.id %}?artifact={{ card.metrics_key }}">
+                            Download Nexpose Data file
                           </a>
-                        {% elif card.type == "endpoint" %}
-                          <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_endpoint_data_download' project.id %}?domain={{ card.metrics_key }}">
-                            Download Endpoint Data file
-                          </a>
-                        {% elif card.type == "firewall" %}
-                          <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_firewall_data_download' project.id %}">
-                            Download Firewall Data file
-                          </a>
-                        {% elif card.type == "password" %}
-                          <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_password_data_download' project.id %}">
-                            Download Password Data file
-                          </a>
-                        {% elif card.type == "nexpose" %}
-                          <div class="d-flex flex-wrap align-items-center">
-                            <a class="btn btn-outline-primary btn-sm mr-2 mb-2" href="{% url 'rolodex:project_nexpose_data_download' project.id %}?artifact={{ card.metrics_key }}">
-                              Download Nexpose Data file
-                            </a>
-                            {% if card.upload %}
-                              <form
-                                method="post"
-                                action="{% url 'rolodex:project_data_file_upload' project.id %}"
-                                enctype="multipart/form-data"
-                                class="mb-2 mr-2 project-required-data-form"
+                        {% endif %}
+                        {% if card.upload %}
+                          <form
+                            method="post"
+                            action="{% url 'rolodex:project_data_file_upload' project.id %}"
+                            enctype="multipart/form-data"
+                            class="mb-2 mr-2 project-required-data-form"
+                          >
+                            {% csrf_token %}
+                            <input type="hidden" name="requirement_slug" value="{{ card.upload.slug }}"/>
+                            <input type="hidden" name="requirement_label" value="{{ card.upload.label }}"/>
+                            <input type="hidden" name="requirement_context" value="{{ card.label }}"/>
+                            <input type="hidden" name="description" value="{{ card.upload.label }}"/>
+                            <input type="hidden" name="redirect_url" value="{{ request.path }}#processed-data"/>
+                            <label class="btn btn-outline-primary btn-sm mb-0 text-primary text-center">
+                              <span class="d-block">Upload Updated</span>
+                              <span class="d-block">Nexpose Data file</span>
+                              <input
+                                type="file"
+                                name="file"
+                                class="d-none project-required-data-input"
+                                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                                required
                               >
-                                {% csrf_token %}
-                                <input type="hidden" name="requirement_slug" value="{{ card.upload.slug }}"/>
-                                <input type="hidden" name="requirement_label" value="{{ card.upload.label }}"/>
-                                <input type="hidden" name="requirement_context" value="{{ card.label }}"/>
-                                <input type="hidden" name="description" value="{{ card.upload.label }}"/>
-                                <input type="hidden" name="redirect_url" value="{{ request.path }}#processed-data"/>
-                                <label class="btn btn-outline-primary btn-sm mb-0 text-primary text-center">
-                                  <span class="d-block">Upload Updated</span>
-                                  <span class="d-block">Nexpose Data file</span>
-                                  <input
-                                    type="file"
-                                    name="file"
-                                    class="d-none project-required-data-input"
-                                    accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                                    required
-                                  >
-                                </label>
-                              </form>
-                              {% with has_updated_upload=card.upload_file_url %}
-                                <a
-                                  class="btn btn-warning btn-sm mr-2 mb-2 text-center{% if not has_updated_upload %} disabled{% endif %}"
-                                  {% if has_updated_upload %}
-                                    href="{{ card.upload_file_url }}"
-                                    download
-                                  {% else %}
-                                    href="#"
-                                    tabindex="-1"
-                                    aria-disabled="true"
-                                  {% endif %}
-                                >
-                                  <span class="d-block">Download Updated</span>
-                                  <span class="d-block">Nexpose file</span>
-                                </a>
-                              {% endwith %}
-                              {% if card.upload_filename %}
-                                <p class="text-muted small mb-0 w-100">
-                                  Uploaded file: {{ card.upload_filename }}
-                                </p>
+                            </label>
+                          </form>
+                          {% with has_updated_upload=card.upload_file_url %}
+                            <a
+                              class="btn btn-warning btn-sm mr-2 mb-2 text-center{% if not has_updated_upload %} disabled{% endif %}"
+                              {% if has_updated_upload %}
+                                href="{{ card.upload_file_url }}"
+                                download
+                              {% else %}
+                                href="#"
+                                tabindex="-1"
+                                aria-disabled="true"
                               {% endif %}
-                            {% endif %}
-                        </div>
-                      {% else %}
-                        <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_nexpose_data_download' project.id %}?artifact={{ card.metrics_key }}">
-                          Download Nexpose Data file
+                            >
+                              <span class="d-block">Download Updated</span>
+                              <span class="d-block">Nexpose file</span>
+                            </a>
+                          {% endwith %}
+                          {% if card.upload_filename %}
+                            <p class="text-muted small mb-0 w-100">
+                              Uploaded file: {{ card.upload_filename }}
+                            </p>
+                          {% endif %}
+                        {% endif %}
+                      </div>
+                      {% if not card.has_file %}
+                        {% if card.workbook_note %}
+                          <p class="text-warning small mb-0 processed-workbook-note">{{ card.workbook_note }}</p>
+                        {% else %}
+                          <p class="text-muted small mb-0">The data file will be available after processing completes.</p>
+                        {% endif %}
+                      {% endif %}
+                    {% elif card.has_file %}
+                      {% if card.type == "web" %}
+                        <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_web_data_download' project.id %}">
+                          Download Web Data file
+                        </a>
+                      {% elif card.type == "endpoint" %}
+                        <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_endpoint_data_download' project.id %}?domain={{ card.metrics_key|urlencode }}">
+                          Download Endpoint Data file
+                        </a>
+                      {% elif card.type == "firewall" %}
+                        <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_firewall_data_download' project.id %}">
+                          Download Firewall Data file
+                        </a>
+                      {% elif card.type == "password" %}
+                        <a class="btn btn-outline-primary btn-sm" href="{% url 'rolodex:project_password_data_download' project.id %}">
+                          Download Password Data file
                         </a>
                       {% endif %}
+                    {% elif card.workbook_note %}
+                      {# Not deliverable: why, and how to have it made again, not a wait. #}
+                      <p class="text-warning small mb-0 processed-workbook-note">{{ card.workbook_note }}</p>
                     {% else %}
                       <p class="text-muted small mb-0">The data file will be available after processing completes.</p>
                     {% endif %}
@@ -9149,10 +9163,16 @@
           totalInput.setAttribute('data-category', categoryKey);
           totalInput.setAttribute('data-option', optionKey);
           totalInput.value = typeof attackPathsGrades.score === 'number' ? attackPathsGrades.score : '';
+          // What the box showed (getScoresShown): posted unchanged, the stored score stands. A
+          // box left blank because the score was withheld then keeps the stored score, worked
+          // out again by the save, rather than storing no score and grades without it.
+          totalInput.setAttribute('data-shown', totalInput.value);
           // Values worked out by an earlier version that could not be worked out again: the
-          // computed score is not shown, and no area total is worked out without it.
+          // computed score is not shown, and no area total is worked out without it. Only
+          // where the server took a score out (score_withheld): a score an analyst gave is
+          // kept and counts, and a blank one was blank before and counts as it always did.
           const attackPathsWithheld = attackPathsGrades.projection_withheld === true;
-          if (attackPathsWithheld) {
+          if (attackPathsWithheld && attackPathsGrades.score_withheld === true) {
             totalInput.setAttribute('data-withheld', '1');
             totalInput.placeholder = 'n/a';
             totalInput.title = 'Not available: worked out by an earlier version. Load the page again.';
@@ -9675,6 +9695,28 @@
           return hint;
         };
 
+        // The report card grades the server left out because the AD attack path results
+        // were worked out by an earlier version and could not be worked out again
+        // (withhold_stale_attack_paths, rolodex/ad_attack_paths_scoring.py). Only the
+        // server says which: a grade blank for any other reason follows the scores as it
+        // always has. Kept on the option's entry, so the next save, whose answer holds what
+        // was worked out again, clears it.
+        const withheldGradeKeys = function() {
+          const entry = ((workbookState.external_internal_grades || {}).iam || {}).ad_attack_paths;
+          const keys = entry && entry.projection_withheld === true && Array.isArray(entry.grades_withheld)
+            ? entry.grades_withheld
+            : [];
+          return keys.filter(function(key) { return typeof key === 'string'; });
+        };
+        const WITHHELD_GRADE_TEXT = 'Not available: the AD attack path results were worked out by an earlier '
+          + 'version and could not be worked out again. Load the page again; if this stays, save the Workbook tab.';
+        const withheldGradeHint = function() {
+          const hint = document.createElement('small');
+          hint.className = 'form-text text-muted workbook-grade-withheld';
+          hint.textContent = WITHHELD_GRADE_TEXT;
+          return hint;
+        };
+
         const renderGradeFields = function() {
           const container = document.getElementById('workbook-grades-fields');
           if (!container) {
@@ -9684,6 +9726,7 @@
           const fragment = document.createDocumentFragment();
           const calculatedGrades = {};
           const computedTotals = updateTotalsAndGrades();
+          const withheldGrades = withheldGradeKeys();
           Object.keys(scopingState).forEach(function(categoryKey) {
             if (!scopeSelected(categoryKey)) {
               return;
@@ -9699,8 +9742,10 @@
             select.className = 'form-control workbook-grade-select';
             select.id = 'grade-' + categoryKey;
             select.setAttribute('data-category', categoryKey);
+            const gradeWithheld = withheldGrades.indexOf(categoryKey) !== -1;
             const currentGrade = (workbookState.report_card && workbookState.report_card[categoryKey])
-              || (computedTotals && computedTotals[categoryKey] && computedTotals[categoryKey].grade) || '';
+              || (!gradeWithheld && computedTotals && computedTotals[categoryKey] && computedTotals[categoryKey].grade)
+              || '';
             riskLabels.forEach(function(labelValue) {
               const option = document.createElement('option');
               option.value = labelValue;
@@ -9713,9 +9758,12 @@
             if (!currentGrade) {
               const placeholder = document.createElement('option');
               placeholder.value = '';
-              placeholder.textContent = 'Select grade';
+              placeholder.textContent = gradeWithheld ? 'Not available' : 'Select grade';
               placeholder.selected = true;
               select.insertBefore(placeholder, select.firstChild);
+            }
+            if (gradeWithheld && !currentGrade) {
+              select.setAttribute('data-withheld', '1');
             }
             select.addEventListener('change', function() {
               select.setAttribute('data-grade-edited', '1');
@@ -9734,6 +9782,9 @@
             if (areaHint) {
               card.appendChild(areaHint);
             }
+            if (gradeWithheld && !currentGrade) {
+              card.appendChild(withheldGradeHint());
+            }
             fragment.appendChild(card);
           });
           const overallWrapper = document.createElement('div');
@@ -9747,7 +9798,10 @@
           overallSelect.id = 'grade-overall';
           overallSelect.setAttribute('data-category', 'overall');
           const existingOverall = workbookState.report_card && workbookState.report_card.overall;
-          const computedOverall = computeOverallFromGrades(calculatedGrades);
+          // Left out by the server: worked out from the other areas it would be a grade of
+          // part of the evidence. (A grade set by hand is never in the list.)
+          const overallWithheld = withheldGrades.indexOf('overall') !== -1;
+          const computedOverall = overallWithheld ? null : computeOverallFromGrades(calculatedGrades);
           riskLabels.forEach(function(labelValue) {
             const option = document.createElement('option');
             option.value = labelValue;
@@ -9760,9 +9814,12 @@
           if (!existingOverall && !computedOverall) {
             const placeholder = document.createElement('option');
             placeholder.value = '';
-            placeholder.textContent = 'Select grade';
+            placeholder.textContent = overallWithheld ? 'Not available' : 'Select grade';
             placeholder.selected = true;
             overallSelect.insertBefore(placeholder, overallSelect.firstChild);
+          }
+          if (overallWithheld && !existingOverall) {
+            overallSelect.setAttribute('data-withheld', '1');
           }
           overallSelect.addEventListener('change', function() {
             overallSelect.setAttribute('data-grade-edited', '1');
@@ -9773,6 +9830,9 @@
           const overallHint = manualGradeHint('overall', null);
           if (overallHint) {
             overallWrapper.appendChild(overallHint);
+          }
+          if (overallWithheld && !existingOverall) {
+            overallWrapper.appendChild(withheldGradeHint());
           }
           fragment.appendChild(overallWrapper);
           container.appendChild(fragment);
@@ -10071,24 +10131,29 @@
           });
         }
 
+        // Every grade shown is posted; grades_edited names the ones changed
+        // here. Only those can become a grade set by hand, so a page opened
+        // before the scores changed cannot pin an old grade. A grade shown as
+        // not available is posted blank, which the server leaves as it is.
+        const gradesPayload = function() {
+          const selects = document.querySelectorAll('.workbook-grade-select');
+          const payload = {grades: {}, grades_edited: []};
+          selects.forEach(function(select) {
+            const category = select.getAttribute('data-category');
+            if (!category) {
+              return;
+            }
+            payload.grades[category] = select.value || null;
+            if (select.getAttribute('data-grade-edited') === '1') {
+              payload.grades_edited.push(category);
+            }
+          });
+          return payload;
+        };
         const saveGradesButton = document.getElementById('saveGradeWorkbookData');
         if (saveGradesButton) {
           saveGradesButton.addEventListener('click', function() {
-            const selects = document.querySelectorAll('.workbook-grade-select');
-            // Every grade shown is posted; grades_edited names the ones
-            // changed here. Only those can become a grade set by hand, so a
-            // page opened before the scores changed cannot pin an old grade.
-            const payload = {grades: {}, grades_edited: []};
-            selects.forEach(function(select) {
-              const category = select.getAttribute('data-category');
-              if (!category) {
-                return;
-              }
-              payload.grades[category] = select.value || null;
-              if (select.getAttribute('data-grade-edited') === '1') {
-                payload.grades_edited.push(category);
-              }
-            });
+            const payload = gradesPayload();
             runWithButtonLoading(saveGradesButton, 'Saving...', function() {
               return submitWorkbookUpdate(payload, function() {
                 $('#workbookGradesModal').modal('hide');
@@ -10104,27 +10169,48 @@
           });
         }
 
+        // Adjust Overall: the overall grade from the area grades shown. An area grade the
+        // server left out (withheldGradeKeys) and nobody has chosen since is missing
+        // evidence, not an area that was not assessed: no overall grade is worked out
+        // without it, and nothing is marked as changed. One the analyst chose here is
+        // their grade, and counts.
+        const adjustOverallGrade = function() {
+          const selects = document.querySelectorAll('.workbook-grade-select');
+          const grades = {};
+          let missing = false;
+          selects.forEach(function(select) {
+            const category = select.getAttribute('data-category');
+            if (!category || category === 'overall') {
+              return;
+            }
+            grades[category] = select.value || null;
+            if (!select.value && select.getAttribute('data-withheld') === '1' && scopeSelected(category)) {
+              missing = true;
+            }
+          });
+          const overallSelect = document.getElementById('grade-overall');
+          if (missing) {
+            if (overallSelect && overallSelect.parentNode
+              && !overallSelect.parentNode.querySelector('.workbook-grade-withheld')) {
+              overallSelect.parentNode.appendChild(withheldGradeHint());
+            }
+            updateWorkbookCardProgress('grades');
+            return null;
+          }
+          const overall = computeOverallFromGrades(grades);
+          if (overall && overallSelect) {
+            if (overallSelect.value !== overall) {
+              overallSelect.setAttribute('data-grade-edited', '1');
+            }
+            overallSelect.value = overall;
+          }
+          updateWorkbookCardProgress('grades');
+          return overall;
+        };
         const adjustButton = document.getElementById('adjustGradeOverall');
         if (adjustButton) {
           adjustButton.addEventListener('click', function() {
-            const selects = document.querySelectorAll('.workbook-grade-select');
-            const grades = {};
-            selects.forEach(function(select) {
-              const category = select.getAttribute('data-category');
-              if (!category || category === 'overall') {
-                return;
-              }
-              grades[category] = select.value || null;
-            });
-            const overall = computeOverallFromGrades(grades);
-            const overallSelect = document.getElementById('grade-overall');
-            if (overall && overallSelect) {
-              if (overallSelect.value !== overall) {
-                overallSelect.setAttribute('data-grade-edited', '1');
-              }
-              overallSelect.value = overall;
-            }
-            updateWorkbookCardProgress('grades');
+            adjustOverallGrade();
           });
         }
 

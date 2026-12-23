@@ -5184,6 +5184,9 @@ def _record_stored_workbook(payload: Dict[str, Any], xlsx_info: Optional[Dict[st
 SCANNER_WORKBOOK_STALE = "stale"
 SCANNER_WORKBOOK_PENDING = "pending"
 SCANNER_WORKBOOK_MISSING = "missing"
+# What every payload made from a scan holds at least one of (each builder names
+# its workbook file). A payload with none of them was never made from a scan.
+_SCANNER_WORKBOOK_TRACE_KEYS = ("xlsx", "xlsx_base64", "xlsx_renderer", "xlsx_pending", "xlsx_filename")
 
 
 def scanner_workbook_problem(project: Any, payload: Any) -> Optional[str]:
@@ -5194,11 +5197,16 @@ def scanner_workbook_problem(project: Any, payload: Any) -> Optional[str]:
     gone (its row or its bytes), or holds no workbook at all although every
     payload with findings is made with one: that is how an earlier version
     left a workbook that failed, marked current with nothing stored (review
-    CW-SC-01). An empty payload (no findings) needs no workbook. Nothing is
-    parsed: one query and a storage check at most.
+    CW-SC-01). An empty payload (no findings) needs no workbook, nor does one
+    with no trace of a workbook at all: the placeholder the project page
+    fills in for a scan that was never uploaded
+    (:func:`normalize_nexpose_artifacts_map`), which has not failed. Nothing
+    is parsed: one query and a storage check at most.
     """
 
     if not isinstance(payload, Mapping) or not payload:
+        return None
+    if not any(payload.get(key) for key in _SCANNER_WORKBOOK_TRACE_KEYS):
         return None
     if scanner_workbook_stale(payload):
         return SCANNER_WORKBOOK_STALE
@@ -5824,6 +5832,10 @@ def _build_web_metrics_payload(findings: List[Dict[str, Any]]) -> Dict[str, Any]
     if workbook_bytes:
         metrics_payload["xlsx_base64"] = base64.b64encode(workbook_bytes).decode("ascii")
         metrics_payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
+    else:
+        # Not made: said as the Nexpose and firewall workbooks say it, so the card and the
+        # checklist tell the analyst to save again rather than to wait (review CW-SC-01).
+        metrics_payload["xlsx_pending"] = True
 
     # Deliberately return the full payload here, not just what a *stored*
     # data_artifacts needs -- ProjectSerializer.to_representation

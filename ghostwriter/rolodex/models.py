@@ -2072,6 +2072,22 @@ class Project(models.Model):
             CONTEXT_RESULT_KEY as ATTACK_PATHS_CONTEXT_RESULT_KEY,
         )
 
+        # A project scoped by tier works its report card grades out when its scores are saved.
+        # The rebuild that works out again the attack-path values of earlier rules is the one
+        # exception: the IAM and overall grades then follow the new values, as the next save of
+        # the Scoring card would make them, unless the analyst set them by hand (review CW-AD-02).
+        from ghostwriter.rolodex.ad_attack_paths_scoring import attack_paths_projection_current
+        from ghostwriter.rolodex.scoring.apply import ensure_report_card_provenance, follow_stored_area_grades
+
+        follow_attack_path_grades = (
+            not self.is_ca_model
+            and bool(normalize_project_scoping(self.scoping).get("iam", {}).get("selected"))
+            and not attack_paths_projection_current(self)
+        )
+        if follow_attack_path_grades:
+            # Which grades were set by hand, judged before any total changes below.
+            ensure_report_card_provenance(self)
+
         existing_artifacts = dict(self.data_artifacts or {})
         artifacts = build_project_artifacts(self, changed_file_ids=changed_file_ids)
 
@@ -2878,6 +2894,8 @@ class Project(models.Model):
             option_context,
             general_cap_map,
         )
+        if follow_attack_path_grades:
+            follow_stored_area_grades(workbook_payload, {"iam"}, risk_score_map, option_context.get("scoping") or {})
 
         # While the account hygiene score is the option's score (pre-fill),
         # each metric's risk word that the analyst has not chosen is filled

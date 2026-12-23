@@ -139,6 +139,8 @@ class RendererMarkTests(SimpleTestCase):
         # Nothing to report needs no workbook.
         self.assertIsNone(problem(None, None))
         self.assertIsNone(problem(None, {}))
+        # Nor the placeholder the page fills in for a scan never uploaded: it has not failed.
+        self.assertIsNone(problem(None, data_parsers._normalize_nexpose_metrics_payload(None)))
         # Healthy: an embedded workbook of the current renderer.
         self.assertIsNone(problem(None, {"summary": {"total": 1}, "xlsx_base64": "UEs=", "xlsx_renderer": current}))
         self.assertEqual(problem(None, {"summary": {"total": 1}, "xlsx_base64": "UEs="}), "stale")
@@ -472,3 +474,131 @@ class FirewallRebuildTests(TestCase):
         response = self.download()
         self.assertEqual(response.status_code, 302)
         self.assertTrue(any("cannot be found in storage" in text for text in self.messages(response)))
+
+
+class ProcessedScannerCardTests(TestCase):
+    """The Processed Data cards say why a scanner workbook is not offered and how to have it made (round 4)."""
+
+    def setUp(self):
+        self.manager = UserFactory(password=LOGIN, role="manager")
+        self.project = ProjectFactory()
+        upload = ProjectDataFile.objects.create(
+            project=self.project,
+            file=SimpleUploadedFile("internal_nexpose_xml.xml", NEXPOSE_XML, content_type="text/xml"),
+            requirement_label="internal_nexpose_xml.xml",
+            requirement_slug="required_internal_nexpose_xml-xml",
+        )
+        self.addCleanup(lambda: ProjectDataFile.objects.filter(pk=upload.pk).delete())
+        self.project.rebuild_data_artifacts()
+        self.http = Client()
+        self.assertTrue(self.http.login(username=self.manager.username, password=LOGIN))
+        self.link = (
+            reverse("rolodex:project_nexpose_data_download", kwargs={"pk": self.project.pk})
+            + "?artifact=internal_nexpose_metrics"
+        )
+
+    def card(self):
+        response = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        self.assertEqual(response.status_code, 200)
+        (card,) = [
+            card
+            for card in response.context["processed_data_cards"]
+            if card["metrics_key"] == "internal_nexpose_metrics"
+        ]
+        return card, response.content.decode()
+
+    def change_metrics(self, change):
+        project = Project.objects.get(pk=self.project.pk)
+        artifacts = dict(project.data_artifacts)
+        metrics = dict(artifacts["internal_nexpose_metrics"])
+        change(metrics)
+        artifacts["internal_nexpose_metrics"] = metrics
+        Project.objects.filter(pk=self.project.pk).update(data_artifacts=artifacts)
+
+    def rebuild(self, **patches):
+        project = Project.objects.get(pk=self.project.pk)
+        if patches:
+            ((name, value),) = patches.items()
+            with mock.patch.object(data_parsers, name, return_value=value):
+                project.rebuild_data_artifacts(changed_file_ids=set())
+        else:
+            project.rebuild_data_artifacts(changed_file_ids=set())
+
+    def assert_offered(self):
+        card, html = self.card()
+        self.assertTrue(card["has_file"])
+        self.assertIsNone(card["workbook_note"])
+        self.assertIn(self.link, html)
+        # No card says a workbook failed: the Nexpose scans never uploaded have nothing to say.
+        self.assertNotIn("processed-workbook-note", html)
+
+    def assert_explained(self, words):
+        # Django Imports
+        from django.utils.html import escape
+
+        card, html = self.card()
+        self.assertFalse(card["has_file"])
+        self.assertIn(words, card["workbook_note"])
+        self.assertIn(escape(card["workbook_note"]), html)
+        self.assertIn("save the workbook tab", card["workbook_note"].lower())
+        self.assertNotIn(self.link, html)
+        # The updated Nexpose deliverable is still uploaded here.
+        self.assertIn('name="requirement_slug" value="internal_nexpose_xlsx"', html)
+        self.assertIn("Upload Updated", html)
+
+    def test_a_healthy_workbook_is_offered(self):
+        self.assert_offered()
+
+    def test_a_scan_never_uploaded_is_not_said_to_have_failed(self):
+        response = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        cards = {card["metrics_key"]: card for card in response.context["processed_data_cards"]}
+        self.assertEqual(
+            (cards["external_nexpose_metrics"]["has_file"], cards["external_nexpose_metrics"]["workbook_note"]),
+            (False, None),
+        )
+
+    def test_one_that_could_not_be_made_says_to_save_again_and_is_offered_once_made(self):
+        self.change_metrics(lambda metrics: metrics.pop("xlsx_renderer"))
+        self.rebuild(_render_nexpose_metrics_workbook_to_tempfile=None)
+        self.assert_explained("could not be made or stored")
+        self.rebuild()
+        self.assert_offered()
+
+    def test_one_that_could_not_be_stored_says_the_same(self):
+        self.change_metrics(lambda metrics: metrics.pop("xlsx_renderer"))
+        self.rebuild(_persist_generated_workbook=None)
+        self.assert_explained("could not be made or stored")
+
+    def test_the_earlier_marked_but_never_stored_state_is_explained(self):
+        self.change_metrics(lambda metrics: metrics.pop("xlsx"))
+        self.assert_explained("cannot be found")
+
+    def test_a_file_gone_from_storage_is_explained(self):
+        metrics = Project.objects.get(pk=self.project.pk).data_artifacts["internal_nexpose_metrics"]
+        artifact_file = ProjectArtifactFile.objects.get(pk=metrics["xlsx"]["artifact_file_id"])
+        artifact_file.file.storage.delete(artifact_file.file.name)
+        self.assert_explained("cannot be found")
+        # Drawing the page makes nothing: the next save does.
+        self.assertFalse(artifact_file.file.storage.exists(artifact_file.file.name))
+
+    def test_an_older_workbook_is_explained(self):
+        self.change_metrics(lambda metrics: metrics.pop("xlsx_renderer"))
+        self.assert_explained("made before every cell was written as plain text")
+
+    def test_the_firewall_and_web_cards_explain_theirs_too(self):
+        project = Project.objects.get(pk=self.project.pk)
+        artifacts = dict(project.data_artifacts)
+        artifacts["firewall_metrics"] = {"summary": {"rule_count": 1}, "xlsx_pending": True}
+        with mock.patch.object(data_parsers, "_render_web_metrics_workbook", return_value=None):
+            artifacts["web_metrics"] = data_parsers._build_web_metrics_payload(WEB_FINDINGS)
+        Project.objects.filter(pk=project.pk).update(data_artifacts=artifacts)
+        response = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        cards = {card["type"]: card for card in response.context["processed_data_cards"]}
+        html = response.content.decode()
+        for kind, label in (("firewall", "firewall"), ("web", "web application")):
+            with self.subTest(card=kind):
+                self.assertFalse(cards[kind]["has_file"])
+                self.assertEqual(cards[kind]["workbook_problem"], data_parsers.SCANNER_WORKBOOK_PENDING)
+                self.assertIn(f"The {label} workbook could not be made or stored.", html)
+        self.assertNotIn(reverse("rolodex:project_firewall_data_download", kwargs={"pk": self.project.pk}), html)
+        self.assertNotIn(reverse("rolodex:project_web_data_download", kwargs={"pk": self.project.pk}), html)

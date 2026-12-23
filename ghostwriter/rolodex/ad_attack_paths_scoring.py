@@ -1553,6 +1553,11 @@ _STALE_DOMAIN_VALUE_KEYS = tuple(
 ) + ("acl_principal_members_truncated",)
 # Set on the option's grade entry in a withheld copy: its computed values are not shown.
 PROJECTION_WITHHELD_KEY = "projection_withheld"
+# Beside it, when the option's score itself was taken out: that it was, and
+# which report card grades went with it. The project page follows these, so
+# it works out no grade the server left out (review CW-AD-02, round 4).
+SCORE_WITHHELD_KEY = "score_withheld"
+GRADES_WITHHELD_KEY = "grades_withheld"
 _ANALYST_SCORE_SOURCES = ("typed", "override")
 
 
@@ -1574,13 +1579,15 @@ def withhold_stale_attack_paths(
       per domain, their explanations, and the computed score. The option's
       score and risk go with it unless an analyst gave the score (typed, or
       an override with its reason): that score is kept with where it came
-      from. The entry is marked ``projection_withheld``.
+      from. The entry is marked ``projection_withheld``, and also
+      ``score_withheld`` when its score was taken out.
     * When the option's score is withheld, the IAM area's total and grade,
       and the report card grades that follow the scores (the IAM grade and
       the overall one, with every older name they are kept under). A grade
       set by hand (``manual_grades``; by default the workbook's own list) is
       kept. Nothing is worked out again from what is left: a total without
-      this option would be a total of part of the evidence.
+      this option would be a total of part of the evidence. The grades
+      left out are named in ``grades_withheld`` on the option's entry.
     * In the report responses: those counts, states and risk words.
     * In the CAP: the deferred checks' entries.
 
@@ -1637,15 +1644,17 @@ def withhold_stale_attack_paths(
             grade["risk"] = None
         if held_score not in (None, "") and grade.get("score") is None:
             # The area's total and grade were worked out with the score taken out above.
+            grade[SCORE_WITHHELD_KEY] = True
             iam["total"] = None
             iam["grade"] = None
             manual = set(manual_grades) if manual_grades is not None else None
             if manual is None:
                 recorded = workbook.get(REPORT_CARD_MANUAL_KEY)
                 manual = set(recorded) if isinstance(recorded, list) else set()
-            for key in ("iam", OVERALL_KEY):
-                if key not in manual:
-                    withhold_grade(workbook, key)
+            withheld_grades = [key for key in ("iam", OVERALL_KEY) if key not in manual]
+            for key in withheld_grades:
+                withhold_grade(workbook, key)
+            grade[GRADES_WITHHELD_KEY] = withheld_grades
 
     section = responses.get("ad_attack_paths") if isinstance(responses, dict) else None
     if isinstance(section, dict):

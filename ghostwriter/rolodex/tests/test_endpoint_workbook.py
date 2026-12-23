@@ -329,6 +329,26 @@ class EndpointDeliveryCase(TestCase):
         Project.objects.filter(pk=project.pk).update(scoping=scoping)
         return ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=project.pk))
 
+    def store_records(self, records, metrics=None):
+        endpoint = {"domains": records}
+        if metrics is not None:
+            endpoint["metrics"] = metrics
+        self.project.data_artifacts = {"endpoint": endpoint}
+        self.project.save(update_fields=["data_artifacts"])
+
+    def record(self, domain="corp.test", computers=True):
+        record = {"domain": domain, "file_name": "endpoint.csv"}
+        if computers is True:
+            record["computers"] = self.computers
+        elif computers is not None:
+            record["computers"] = computers
+        return record
+
+    def assert_no_formula_or_link(self, content):
+        for part, xml in xl_parts(content).items():
+            self.assertNotIn("<f>", xml, part)
+            self.assertNotIn("hyperlink", xml.lower(), part)
+
 
 class EndpointCacheDeliveryTests(EndpointDeliveryCase):
     """A cached endpoint workbook from the earlier writer is never delivered as it is (review CW-EP-01)."""
@@ -430,26 +450,6 @@ class EndpointCacheDeliveryTests(EndpointDeliveryCase):
 class EndpointOwedDomainTests(EndpointDeliveryCase):
     """Every domain owed a workbook reaches the same checks, cached or not (review CW-EP-01, round 3)."""
 
-    def store_records(self, records, metrics=None):
-        endpoint = {"domains": records}
-        if metrics is not None:
-            endpoint["metrics"] = metrics
-        self.project.data_artifacts = {"endpoint": endpoint}
-        self.project.save(update_fields=["data_artifacts"])
-
-    def record(self, domain="corp.test", computers=True):
-        record = {"domain": domain, "file_name": "endpoint.csv"}
-        if computers is True:
-            record["computers"] = self.computers
-        elif computers is not None:
-            record["computers"] = computers
-        return record
-
-    def assert_no_formula_or_link(self, content):
-        for part, xml in xl_parts(content).items():
-            self.assertNotIn("<f>", xml, part)
-            self.assertNotIn("hyperlink", xml.lower(), part)
-
     def test_kept_computers_without_a_cached_workbook_are_built_for_both_and_nothing_is_saved(self):
         for metrics in (None, {}):
             with self.subTest(metrics=metrics):
@@ -527,3 +527,124 @@ class EndpointOwedDomainTests(EndpointDeliveryCase):
         ):
             response = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
         self.assertEqual(response.status_code, 200)
+
+
+class EndpointCardTests(EndpointDeliveryCase):
+    """The Processed Data tab offers every owed endpoint workbook, or says why not (review CW-EP-01, round 4)."""
+
+    def page(self):
+        # Standard Libraries
+        import re
+
+        response = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        self.assertEqual(response.status_code, 200)
+        cards = [card for card in response.context["processed_data_cards"] if card["type"] == "endpoint"]
+        html = response.content.decode()
+        base = reverse("rolodex:project_endpoint_data_download", kwargs={"pk": self.project.pk})
+        links = sorted(re.findall(re.escape(base) + r'\?domain=([^"]+)"', html))
+        return cards, links, html
+
+    def follow(self, key):
+        url = reverse("rolodex:project_endpoint_data_download", kwargs={"pk": self.project.pk})
+        return self.http.get(url, {"domain": key})
+
+    def stored(self):
+        # Ghostwriter Libraries
+        from ghostwriter.rolodex.models import Project
+
+        return Project.objects.get(pk=self.project.pk).data_artifacts
+
+    def test_a_file_with_no_computers_and_no_cached_workbook_has_its_download_on_the_card(self):
+        self.store_records([self.record(computers=[])])
+        before = self.stored()
+        cards, links, _html = self.page()
+        self.assertEqual(
+            [(card["metrics_key"], card["has_file"], card["summary"]["total_computers"]) for card in cards],
+            [("corp.test", True, 0)],
+        )
+        self.assertEqual(links, ["corp.test"])
+        response = self.follow(links[0])
+        self.assertEqual(response.status_code, 200)
+        self.assert_no_formula_or_link(response.content)
+        # Drawing the page stored nothing.
+        self.assertEqual(self.stored(), before)
+
+    def test_a_cached_workbook_kept_without_its_domain_record_has_its_download(self):
+        current = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("lab.test", self.computers)
+        self.store_records([], {"lab.test": current})
+        cards, links, _html = self.page()
+        self.assertEqual(links, ["lab.test"])
+        self.assertEqual(cards[0]["summary"]["total_computers"], len(self.computers))
+        response = self.follow("lab.test")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, base64.b64decode(current["xlsx_base64"]))
+
+    def test_mixed_domains_in_any_case_have_one_download_each(self):
+        current = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("corp.test", self.computers)
+        older = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("old.test", self.computers)
+        self.store_records(
+            [self.record("Corp.Test"), self.record("lab.test", computers=[])],
+            {"CORP.TEST": current, "Old.Test": older},
+        )
+        cards, links, _html = self.page()
+        self.assertEqual(links, ["corp.test", "lab.test", "old.test"])
+        self.assertEqual(
+            sorted(card["label"] for card in cards),
+            ["Endpoint Data - Corp.Test", "Endpoint Data - lab.test", "Endpoint Data - old.test"],
+        )
+        for key in links:
+            with self.subTest(domain=key):
+                response = self.follow(key)
+                self.assertEqual(response.status_code, 200)
+                self.assert_no_formula_or_link(response.content)
+
+    def test_an_older_workbook_with_nothing_to_build_from_says_to_upload_again(self):
+        # Ghostwriter Libraries
+        from ghostwriter.rolodex.views import ENDPOINT_STORED_ONLY_MESSAGE
+
+        self.store(self.legacy_payload(), computers=False)
+        (card,), links, html = self.page()
+        self.assertEqual(links, [])
+        self.assertFalse(card["has_file"])
+        self.assertEqual(card["workbook_note"], ENDPOINT_STORED_ONLY_MESSAGE)
+        # Said on the card in place of the download, not as a wait for processing.
+        self.assertIn(f'processed-workbook-note">{ENDPOINT_STORED_ONLY_MESSAGE}</p>', html)
+        # The counts kept from the upload are still shown.
+        self.assertEqual(card["summary"]["total_computers"], 3)
+
+    def test_a_record_without_its_computers_says_so_and_shows_no_counts(self):
+        # Ghostwriter Libraries
+        from ghostwriter.rolodex.views import ENDPOINT_UNAVAILABLE_MESSAGE
+
+        for computers in (None, "not a list"):
+            with self.subTest(computers=computers):
+                self.store_records([self.record(computers=computers)])
+                (card,), links, html = self.page()
+                self.assertEqual(links, [])
+                self.assertTrue(card["summary_unavailable"])
+                self.assertIn(f'processed-workbook-note">{ENDPOINT_UNAVAILABLE_MESSAGE}</p>', html)
+                self.assertIn("not available", html)
+                self.assertNotIn("Total Systems", html)
+
+    def test_a_build_that_fails_on_download_names_the_domain(self):
+        self.store_records([self.record("lab.test")])
+        _cards, links, _html = self.page()
+        self.assertEqual(links, ["lab.test"])
+        with mock.patch.object(
+            ProjectWorkbookDataUpdate, "_build_endpoint_metrics_payload", side_effect=ValueError("cell text")
+        ):
+            response = self.follow("lab.test")
+        self.assertEqual(response.status_code, 302)
+        shown = [str(message) for message in response.wsgi_request._messages]
+        self.assertTrue(any("Unable to build the endpoint data file for lab.test" in message for message in shown))
+        self.assertFalse(any("cell text" in message for message in shown))
+
+    def test_the_card_counts_the_computers_without_making_a_workbook(self):
+        self.store_records([self.record()])
+        with mock.patch.object(
+            ProjectWorkbookDataUpdate, "_render_endpoint_metrics_workbook", side_effect=AssertionError("made")
+        ) as render:
+            (card,), links, _html = self.page()
+        render.assert_not_called()
+        self.assertEqual(card["summary"]["total_computers"], len(self.computers))
+        self.assertEqual(links, ["corp.test"])

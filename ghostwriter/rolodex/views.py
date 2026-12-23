@@ -141,6 +141,7 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     ATTACK_PATHS_UNKNOWN_COUNT_FUNCTIONS,
     domains_in_rows,
     filter_rows_for_domain,
+    attack_paths_projection_current,
 )
 from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported for callers/tests
     AI_REVIEW_SECTION_LABELS,
@@ -152,7 +153,11 @@ from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported 
 from ghostwriter.rolodex.data_parsers import (
     MISSING_SCANNER_WORKBOOK_MESSAGE,
     PENDING_SCANNER_WORKBOOK_MESSAGE,
+    SCANNER_WORKBOOK_MISSING,
+    SCANNER_WORKBOOK_PENDING,
+    SCANNER_WORKBOOK_STALE,
     STALE_SCANNER_WORKBOOK_MESSAGE,
+    scanner_workbook_problem,
     scanner_workbook_stale,
 )
 from ghostwriter.rolodex.data_parsers import (
@@ -1398,6 +1403,28 @@ def _strip_large_unused_artifacts(
     return value
 
 
+# What a processed scanner card says in place of its download when the workbook
+# cannot be delivered (scanner_workbook_problem): the same words the download
+# gives, so the way to make it again is on the card (review CW-SC-01, round 4).
+_SCANNER_CARD_NOTES = {
+    SCANNER_WORKBOOK_STALE: STALE_SCANNER_WORKBOOK_MESSAGE,
+    SCANNER_WORKBOOK_PENDING: PENDING_SCANNER_WORKBOOK_MESSAGE,
+    SCANNER_WORKBOOK_MISSING: MISSING_SCANNER_WORKBOOK_MESSAGE,
+}
+
+
+def _scanner_card_workbook(project: Project, payload: Mapping[str, Any], label: str) -> Dict[str, Any]:
+    """Say whether a processed scanner card offers its workbook, and if not why and what to do.
+
+    Nothing is made or parsed here: one query and a storage check at most.
+    """
+
+    problem = scanner_workbook_problem(project, payload)
+    has_file = problem is None and bool(payload.get("xlsx") or payload.get("xlsx_base64"))
+    note = _SCANNER_CARD_NOTES[problem].format(label=label) if problem in _SCANNER_CARD_NOTES else None
+    return {"has_file": has_file, "workbook_problem": problem, "workbook_note": note}
+
+
 def _build_processed_cards(
     project: Project,
     artifacts: Mapping[str, Any],
@@ -1430,7 +1457,7 @@ def _build_processed_cards(
                 "label": label,
                 "metrics_key": metrics_key,
                 "summary": summary,
-                "has_file": bool(payload.get("xlsx") or payload.get("xlsx_base64")),
+                **_scanner_card_workbook(project, payload, "Nexpose"),
                 "type": "nexpose",
                 "upload": upload_meta,
                 "upload_filename": upload_file.filename if upload_file else None,
@@ -1449,7 +1476,7 @@ def _build_processed_cards(
                 "label": "Web Findings",
                 "metrics_key": "web_metrics",
                 "summary": summary,
-                "has_file": bool(web_metrics.get("xlsx_base64")),
+                **_scanner_card_workbook(project, web_metrics, "web application"),
                 "type": "web",
             }
         )
@@ -1467,7 +1494,7 @@ def _build_processed_cards(
                 "metrics_key": "firewall_metrics",
                 "summary": summary,
                 "devices": firewall_metrics.get("devices", []),
-                "has_file": bool(firewall_metrics.get("xlsx") or firewall_metrics.get("xlsx_base64")),
+                **_scanner_card_workbook(project, firewall_metrics, "firewall"),
                 "type": "firewall",
             }
         )
@@ -1535,63 +1562,49 @@ def _build_processed_cards(
             }
         )
 
+    # One card for every domain an endpoint workbook is owed for, from the same list and the
+    # same status as the report checklist, the download and the client's bundle (review
+    # CW-EP-01, round 4). A domain whose workbook is not cached offers the download all the
+    # same: the download builds it from the stored computers, an empty list included. Nothing
+    # is built or stored here, and no workbook is made to decide what the card says.
     endpoint_artifacts = artifacts.get("endpoint")
-    if isinstance(endpoint_artifacts, dict):
-        endpoint_metrics = (
-            endpoint_artifacts.get("metrics")
-            if isinstance(endpoint_artifacts.get("metrics"), dict)
-            else {}
+    for domain_key, domain_label, cached in endpoint_workbook_domains(endpoint_artifacts):
+        status, _content, record = endpoint_workbook_status(endpoint_artifacts, domain_key, cached)
+        summary = cached.get("summary") if isinstance(cached, Mapping) else None
+        summary = dict(summary) if isinstance(summary, Mapping) else None
+        if summary is None and record is not None:
+            try:
+                summary = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
+                    domain_label,
+                    record["computers"],
+                    systems_ood=record.get("systems_ood"),
+                    wifi_count=record.get("open_wifi"),
+                    file_name=record.get("file_name"),
+                    render=False,
+                )["summary"]
+            except Exception as exc:  # pylint: disable=broad-except
+                # The type only: the message could quote a cell of the file.
+                logger.error("Unable to count the endpoint summary: %s", type(exc).__name__)
+                summary = None
+        note = None
+        if status == "stored":
+            note = ENDPOINT_STORED_ONLY_MESSAGE
+        elif status == "unavailable":
+            note = ENDPOINT_UNAVAILABLE_MESSAGE
+        processed_cards.append(
+            {
+                "label": f"Endpoint Data - {domain_label}",
+                "metrics_key": domain_key,
+                # Counts that cannot be read are said to be not available, never shown as 0.
+                "summary": summary or {},
+                "summary_unavailable": summary is None,
+                "has_file": status in ("current", "rebuildable"),
+                "workbook_problem": None if note is None else status,
+                "workbook_note": note,
+                "type": "endpoint",
+                "domain": domain_label,
+            }
         )
-        domain_records = (
-            endpoint_artifacts.get("domains")
-            if isinstance(endpoint_artifacts.get("domains"), list)
-            else []
-        )
-        for record in domain_records:
-            if not isinstance(record, dict):
-                continue
-            domain_value = (record.get("domain") or record.get("name") or "").strip()
-            if not domain_value:
-                continue
-            domain_key = domain_value.lower()
-            metrics_payload = endpoint_metrics.get(domain_key)
-            if not metrics_payload and isinstance(record.get("computers"), list) and record["computers"]:
-                try:
-                    metrics_payload = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
-                        domain_value,
-                        record["computers"],
-                        systems_ood=record.get("systems_ood"),
-                        wifi_count=record.get("open_wifi"),
-                        file_name=record.get("file_name"),
-                    )
-                except Exception as exc:  # pylint: disable=broad-except
-                    # The type only: the message could quote a cell of the file. The card is left
-                    # out, and the report checklist and the download say what is missing.
-                    logger.error("Unable to build the endpoint summary: %s", type(exc).__name__)
-                    continue
-                endpoint_metrics = dict(endpoint_metrics)
-                endpoint_metrics[domain_key] = metrics_payload
-                endpoint_artifacts["metrics"] = endpoint_metrics
-                artifacts["endpoint"] = endpoint_artifacts
-                project.data_artifacts = artifacts
-                artifacts_updated = True
-            if not metrics_payload:
-                continue
-            summary = (
-                metrics_payload.get("summary")
-                if isinstance(metrics_payload, dict)
-                else {}
-            )
-            processed_cards.append(
-                {
-                    "label": f"Endpoint Data - {domain_value}",
-                    "metrics_key": domain_key,
-                    "summary": summary,
-                    "has_file": bool(metrics_payload.get("xlsx_base64")),
-                    "type": "endpoint",
-                    "domain": domain_value,
-                }
-            )
 
     return processed_cards, artifacts_updated
 
@@ -4771,8 +4784,13 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         systems_ood: Optional[int] = None,
         wifi_count: Optional[int] = None,
         file_name: Optional[str] = None,
+        render: bool = True,
     ) -> Dict[str, Any]:
-        """Create summary metrics and workbook payload for Endpoint data."""
+        """Create summary metrics and workbook payload for Endpoint data.
+
+        With ``render`` false, only the summary: no workbook is made (the
+        project page's card counts the computers without one).
+        """
 
         normalized_domain = (domain or "").strip() or "Endpoint"
         rows: List[List[str]] = []
@@ -4929,6 +4947,8 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             },
             "xlsx_filename": f"endpoint_data_{_slugify_identifier('endpoint', normalized_domain)}.xlsx",
         }
+        if not render:
+            return metrics_payload
 
         workbook_bytes = ProjectWorkbookDataUpdate._render_endpoint_metrics_workbook(
             normalized_domain, rows, wifi_rows, ood_rows
@@ -6794,6 +6814,15 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         except json.JSONDecodeError:
             return JsonResponse({"error": "Invalid JSON payload."}, status=400)
 
+        # Attack-path values worked out by earlier rules are worked out again, under the lock
+        # held here, before what was posted is applied to them. A page drawn while they could
+        # not be shows the Attack Paths score blank and posts it as shown, which keeps the
+        # stored score: that must be the current one, or the grades saved here would follow
+        # a score of the earlier rules (review CW-AD-02, round 4).
+        if not attack_paths_projection_current(project):
+            project.rebuild_data_artifacts(changed_file_ids=set())
+            project.refresh_from_db(fields=["workbook_data", "data_artifacts", "data_responses", "cap", "risks"])
+
         dns_payload = payload.get("dns") if isinstance(payload, dict) else None
         artifacts_updated = False
         areas_payload = payload.get("areas") if isinstance(payload.get("areas"), dict) else {}
@@ -8225,6 +8254,10 @@ ENDPOINT_UNAVAILABLE_MESSAGE = (
     "No endpoint workbook can be made for this domain from what is stored. Upload the endpoint CSV for this domain "
     "again."
 )
+ENDPOINT_BUILD_FAILED_MESSAGE = (
+    "Unable to build the endpoint data file for {domain}. Try the download again; if this stays, upload the "
+    "endpoint CSV for this domain again."
+)
 
 
 class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin, View):
@@ -8269,7 +8302,7 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
 
         workbook_bytes, source = endpoint_workbook_for_delivery(endpoint_artifacts, domain_key, payload)
         if source == "failed":
-            messages.error(request, "Unable to build the endpoint data file.")
+            messages.error(request, ENDPOINT_BUILD_FAILED_MESSAGE.format(domain=domain_label))
             return HttpResponseRedirect(self.get_success_url(project))
         if source == "stored":
             # Only a workbook written by an older renderer is kept, with no computers to build
