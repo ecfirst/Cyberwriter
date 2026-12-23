@@ -829,6 +829,62 @@ def _survey_warnings(rows: List[Dict[str, Any]], artifacts: Mapping[str, Any]) -
     ]
 
 
+def _completeness_warnings(
+    facilities: List[Dict[str, Any]], area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> List[str]:
+    """What the wireless evidence still lacks, facility by facility (CA collection additions spec D.5)."""
+
+    warnings: List[str] = []
+    wifi_sites = option_flag(context, OPTION_ID, "wifi_sites")
+    if isinstance(wifi_sites, int) and not isinstance(wifi_sites, bool) and len(facilities) < wifi_sites:
+        warnings.append(
+            f"The scope names {wifi_sites} facilities with wireless to survey, and the facility list holds "
+            f"{len(facilities)}. Add the missing facilities."
+        )
+    if not facilities:
+        return warnings
+    survey = survey_entries(artifacts)
+    if survey or not artifacts.get(WIRELESS_DATA_FILE_NAME_KEY):
+        missing = [row["name"] for row in facilities if facility_key(row.get("name")) not in survey]
+        if missing:
+            warnings.append(f"No survey workbook is held for: {', '.join(missing)}.")
+    if context.get("is_express"):
+        return warnings
+    if _flag_on(context, "psk_crack"):
+        crack_units, _unlisted = facility_units(area, artifacts, PSK_CRACK)
+        cracked = {facility_key(facility) for facility, _rows, present in crack_units if facility and present}
+        if any(facility is None and present for facility, _rows, present in crack_units):
+            cracked = {facility_key(row.get("name")) for row in facilities}
+        missing = [
+            row["name"]
+            for row in facilities
+            if (row.get("psk_count") or 0) > 0 and facility_key(row.get("name")) not in cracked
+        ]
+        if missing:
+            warnings.append(
+                f"Pre-shared key networks were surveyed and no cracking results are held for: {', '.join(missing)}."
+            )
+    from ghostwriter.rolodex.workbook import scoping_option_selected
+
+    if scoping_option_selected(context.get("scoping"), "wireless", "segmentation"):
+        tested = {
+            facility_key(entry.get("facility"))
+            for entry in area.get("segmentation_facilities") or []
+            if isinstance(entry, Mapping) and entry.get("reach")
+        }
+        missing = [
+            row["name"]
+            for row in facilities
+            if (row.get("open_count") or 0) > 0 and facility_key(row.get("name")) not in tested
+        ]
+        if missing:
+            warnings.append(
+                "Open networks were surveyed and no guest network segmentation result is recorded for: "
+                f"{', '.join(missing)}."
+            )
+    return warnings
+
+
 def derive_wireless_extra(
     area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Dict[str, Any]:
@@ -847,6 +903,8 @@ def derive_wireless_extra(
     warnings.extend(_survey_warnings(facilities, artifacts))
     values.update(_rogue_values(area, artifacts, context, warnings, facilities))
     values.update(_psk_values(artifacts, context, warnings, area))
+    if context.get("is_ca_model"):
+        warnings.extend(_completeness_warnings(facilities, area, artifacts, context))
     values["warnings"] = warnings
     return values
 

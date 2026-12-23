@@ -22,7 +22,7 @@ from ghostwriter.factories import MgrFactory, ProjectFactory
 from ghostwriter.reporting.supplemental_export import SupplementalDocumentBuilder
 from ghostwriter.rolodex import ca_scope, option_cards, views
 from ghostwriter.rolodex.models import Project, ProjectDataFile
-from ghostwriter.rolodex.scoring import wireless_extra
+from ghostwriter.rolodex.scoring import rule_inputs, wireless_extra
 from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
 from ghostwriter.rolodex.scoring.facilities import (
     adopt_unscoped,
@@ -33,7 +33,7 @@ from ghostwriter.rolodex.scoring.facilities import (
 )
 from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_ca_remediation import answers_for
-from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
+from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG, scoping_option_selected
 
 PASSWORD = "SuperNaturalReporting!"
 COUNT_KEYS = ("open_count", "psk_count", "hidden_count", "rogue_count")
@@ -474,6 +474,11 @@ def derive_files(area, rogue_files=None, crack=None, capture=None):
     ):
         if stored is not None:
             artifacts[spec.artifact_key] = stored
+    # Every facility surveyed, its workbook giving the counts typed, so only what a test is about is warned of.
+    artifacts["wireless_survey"] = {
+        facility_key(row["name"]): {"facility": row["name"], **{key: row.get(f"{key}_typed") for key in COUNT_KEYS}}
+        for row in area.get("facilities", [])
+    }
     ctx = context(flags=flags())
     return wireless_extra.derive_wireless_extra(dict(area), artifacts, ctx)
 
@@ -688,3 +693,143 @@ class FacilityFileViewTests(TestCase):
         self.assertIsNone(self.stored())
         record = (self.project.data_artifacts.get("option_upload_files") or {}).get("wireless.walkthru") or {}
         self.assertNotIn("rogue_validation", record)
+
+
+# ---------------------------------------------------------------------------
+# D.4 and D.5: segmentation per facility, and what the evidence still lacks
+# ---------------------------------------------------------------------------
+
+
+class SegmentationByFacilityTests(SimpleTestCase):
+    def derive(self, area):
+        return rule_inputs.derive_segmentation(dict(area), {}, context())
+
+    def test_the_project_reach_is_the_most_severe_any_facility_records(self):
+        area = {
+            "segmentation_reach": "isolated",
+            "facilities": [{"name": "HQ"}, {"name": "Annex"}],
+            "segmentation_facilities": [
+                {"facility": "HQ", "reach": "management", "reached": "Switch web page"},
+                {"facility": "annex", "reach": "internal", "reached": "File server"},
+                {"facility": "HQ", "reach": "not a reach"},
+            ],
+        }
+        values = self.derive(area)
+        self.assertEqual(values["segmentation_reach"], "internal")
+        self.assertEqual(values["segmentation_reach_typed"], "isolated")
+        self.assertEqual(values["segmentation_source"], "facilities")
+        self.assertEqual(values["segmentation_warnings"], [])
+        self.assertEqual(rule_inputs.wireless_segmentation_inputs(values, {}, context()), {"reach": "internal"})
+
+    def test_what_was_typed_comes_back_when_the_list_is_emptied(self):
+        area = {
+            "segmentation_source": "facilities",
+            "segmentation_reach": "internal",
+            "segmentation_reach_typed": "isolated",
+        }
+        values = self.derive(area)
+        self.assertEqual((values["segmentation_reach"], values["segmentation_source"]), ("isolated", "typed"))
+
+    def test_a_result_for_an_unlisted_facility_is_warned_about_and_counted(self):
+        area = {
+            "facilities": [{"name": "HQ"}],
+            "segmentation_facilities": [{"facility": "South", "reach": "dc_or_database"}],
+        }
+        values = self.derive(area)
+        self.assertEqual(values["segmentation_reach"], "dc_or_database")
+        self.assertIn("South", values["segmentation_warnings"][0])
+
+    def test_the_card_lists_a_result_per_facility(self):
+        listed = next(section for section in rule_inputs.SEGMENTATION_CARD["sections"] if section["type"] == "list")
+        self.assertEqual([field["path"] for field in listed["fields"]], ["facility", "reach", "reached"])
+        shown = [section for section in rule_inputs.SEGMENTATION_CARD["sections"] if section["type"] == "fields"]
+        self.assertEqual(
+            [(section["show_if"], section["fields"][0].get("readonly", False)) for section in shown],
+            [
+                ({"path": "segmentation_source", "equals": "facilities"}, True),
+                ({"path": "segmentation_source", "not_equals": "facilities"}, False),
+            ],
+        )
+
+
+class CompletenessWarningTests(SimpleTestCase):
+    def derive(self, area, artifacts=None, depth="comprehensive", segmentation=False, **flag_values):
+        ctx = context(flags=dict({"psk_crack": True}, **flag_values))
+        ctx["is_express"] = depth == "express"
+        ctx["scoping"] = {"wireless": {"selected": True, "walkthru": True, "segmentation": segmentation}}
+        return wireless_extra.derive_wireless_extra(dict(area), artifacts or {}, ctx)["warnings"]
+
+    def test_fewer_facilities_than_the_scope_names(self):
+        warnings = self.derive({"facilities": [{"name": "HQ"}]}, wifi_sites=3)
+        self.assertTrue(any("names 3 facilities" in warning and "holds 1" in warning for warning in warnings))
+        enough = self.derive({"facilities": [{"name": "HQ"}, {"name": "Annex"}]}, wifi_sites=2)
+        self.assertFalse(any("facilities with wireless" in warning for warning in enough))
+
+    def test_a_facility_without_a_survey_is_named(self):
+        artifacts = {"wireless_survey": {"hq": {"facility": "HQ", "open_count": 0, "psk_count": 0}}}
+        warnings = self.derive({"facilities": [{"name": "HQ"}, {"name": "Annex"}]}, artifacts)
+        self.assertIn("No survey workbook is held for: Annex.", warnings)
+
+    def test_pre_shared_key_networks_without_cracking_results(self):
+        artifacts = {
+            "wireless_survey": {
+                "hq": {"facility": "HQ", "psk_count": 2, "open_count": 0},
+                "annex": {"facility": "Annex", "psk_count": 1, "open_count": 0},
+            },
+            wireless_extra.PSK_CRACK.artifact_key: {"HQ": [psk("Clinic")]},
+        }
+        area = {"facilities": [{"name": "HQ"}, {"name": "Annex"}]}
+        warnings = self.derive(area, artifacts)
+        self.assertTrue(any(warning.endswith("no cracking results are held for: Annex.") for warning in warnings))
+        self.assertFalse(
+            any("cracking results are held" in warning for warning in self.derive(area, artifacts, depth="express"))
+        )
+
+    def test_open_networks_without_a_segmentation_result(self):
+        artifacts = {"wireless_survey": {"hq": {"facility": "HQ", "open_count": 2, "psk_count": 0}}}
+        area = {"facilities": [{"name": "HQ"}]}
+        self.assertTrue(
+            any("segmentation result" in warning for warning in self.derive(area, artifacts, segmentation=True))
+        )
+        self.assertFalse(any("segmentation result" in warning for warning in self.derive(area, artifacts)))
+        area["segmentation_facilities"] = [{"facility": "hq", "reach": "isolated"}]
+        self.assertFalse(
+            any("segmentation result" in warning for warning in self.derive(area, artifacts, segmentation=True))
+        )
+
+
+class SegmentationViewTests(TestCase):
+    """Segmentation results typed per facility on a real project, and the typed value kept for later."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = MgrFactory(password=PASSWORD)
+
+    def setUp(self):
+        self.client_auth = Client()
+        self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
+        self.project = ca_project(facilities=2, wifi_sites=2)
+        self.url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+
+    def post_json(self, payload):
+        response = self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()["workbook_data"]["wireless"]
+
+    def test_the_worst_facility_decides_and_the_typed_value_comes_back(self):
+        scoping = build_scoring_context(self.project, {}, {})["scoping"]
+        if not scoping_option_selected(scoping, "wireless", "segmentation"):
+            self.skipTest("guest network segmentation is not in this scope")
+        facilities = [{"name": "HQ"}, {"name": "Annex"}]
+        area = self.post_json({"areas": {"wireless": {"facilities": facilities, "segmentation_reach": "isolated"}}})
+        self.assertEqual((area["segmentation_reach"], area["segmentation_source"]), ("isolated", "typed"))
+        results = [
+            {"facility": "HQ", "reach": "management", "reached": "Switch web page"},
+            {"facility": "Annex", "reach": "dc_or_database", "reached": "A domain controller"},
+        ]
+        area = self.post_json({"areas": {"wireless": {"facilities": facilities, "segmentation_facilities": results}}})
+        self.assertEqual((area["segmentation_reach"], area["segmentation_source"]), ("dc_or_database", "facilities"))
+        self.assertEqual(area["segmentation_reach_typed"], "isolated")
+        self.assertEqual([row["facility"] for row in area["segmentation_facilities"]], ["HQ", "Annex"])
+        area = self.post_json({"areas": {"wireless": {"facilities": facilities, "segmentation_facilities": []}}})
+        self.assertEqual((area["segmentation_reach"], area["segmentation_source"]), ("isolated", "typed"))

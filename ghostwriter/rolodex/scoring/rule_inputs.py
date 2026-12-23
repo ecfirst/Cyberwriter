@@ -42,6 +42,7 @@ from ghostwriter.rolodex.scoring import (
     typed_fields,
     wireless_extra,
 )
+from ghostwriter.rolodex.scoring.common import prefer_file
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.rules import KIND_NUMBER, KIND_TEXT, KIND_YES_NO, NOT_IN_SCOPE, NOTES_KEY
 from ghostwriter.rolodex.scoring.types import OptionDefinition
@@ -1358,11 +1359,57 @@ IOT_CARD: Dict[str, Any] = {
     ],
 }
 
+# Segmentation is tested from each facility's guest network (CA collection additions spec D.4).
+# While any facility records a reach, the project's is the most severe of them, and what was
+# typed for the project is kept apart, to come back when the list is emptied.
+SEGMENTATION_FACILITIES_KEY = "segmentation_facilities"
+SEGMENTATION_SOURCE_KEY = "segmentation_source"
+SEGMENTATION_SOURCE_WORD = "facilities"
+SEGMENTATION_WARNINGS_KEY = "segmentation_warnings"
+# Most severe first.
+SEGMENTATION_REACH_ORDER: Tuple[str, ...] = tuple(value for value, _label in SEGMENTATION_REACH_CHOICES)
+
 SEGMENTATION_CARD: Dict[str, Any] = {
     "sections": [
+        {"type": "warnings", "title": "To check", "path": SEGMENTATION_WARNINGS_KEY},
+        {
+            "type": "list",
+            "title": "Segmentation by facility",
+            "path": SEGMENTATION_FACILITIES_KEY,
+            "add_label": "Add a facility's result",
+            "help": (
+                "One row per facility whose guest network was tested, named as on the Wireless card. "
+                "The project's result is the most sensitive thing any facility's guest network reached."
+            ),
+            "fields": [
+                {"path": "facility", "label": "Facility", "type": "text", "max_length": 120},
+                {
+                    "path": "reach",
+                    "label": "Most sensitive thing reached",
+                    "type": "select",
+                    "choices": [list(choice) for choice in SEGMENTATION_REACH_CHOICES],
+                },
+                {"path": "reached", "label": "What was reached", "type": "text", "max_length": 200},
+            ],
+        },
+        {
+            "type": "fields",
+            "title": "Across the facilities",
+            "show_if": {"path": SEGMENTATION_SOURCE_KEY, "equals": SEGMENTATION_SOURCE_WORD},
+            "fields": [
+                {
+                    "path": "segmentation_reach",
+                    "label": "The most sensitive thing any facility's guest network reached",
+                    "type": "select",
+                    "readonly": True,
+                    "choices": [list(choice) for choice in SEGMENTATION_REACH_CHOICES],
+                },
+            ],
+        },
         {
             "type": "fields",
             "title": "Guest network segmentation",
+            "show_if": {"path": SEGMENTATION_SOURCE_KEY, "not_equals": SEGMENTATION_SOURCE_WORD},
             "fields": [
                 {
                     "path": "segmentation_reach",
@@ -1374,6 +1421,44 @@ SEGMENTATION_CARD: Dict[str, Any] = {
         },
     ],
 }
+
+
+def derive_segmentation(
+    area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """The project's segmentation reach: the most severe any facility records, else what was typed."""
+
+    from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key
+
+    area = _mapping(area)
+    listed = facility_index(area)
+    rows: List[Dict[str, Any]] = []
+    unlisted: List[str] = []
+    for entry in area.get(SEGMENTATION_FACILITIES_KEY) or []:
+        if not isinstance(entry, Mapping):
+            continue
+        row = dict(entry)
+        name = str(row.get("facility") or "").strip()
+        if name and facility_key(name) not in listed and name not in unlisted:
+            unlisted.append(name)
+        rows.append(row)
+    reaches = [str(row.get("reach") or "") for row in rows]
+    reaches = [reach for reach in reaches if reach in SEGMENTATION_REACH_ORDER]
+    worst = min(reaches, key=SEGMENTATION_REACH_ORDER.index) if reaches else None
+    values = prefer_file(
+        area,
+        ("segmentation_reach",),
+        {"segmentation_reach": worst} if worst else None,
+        SEGMENTATION_SOURCE_KEY,
+        file_word=SEGMENTATION_SOURCE_WORD,
+    )
+    values[SEGMENTATION_FACILITIES_KEY] = rows
+    values[SEGMENTATION_WARNINGS_KEY] = [
+        f"A segmentation result names {name}, which the Wireless card's facility list does not. "
+        "It is still counted."
+        for name in unlisted
+    ]
+    return values
 
 FIREWALL_OS_CARD: Dict[str, Any] = {
     "sections": [
@@ -1502,7 +1587,7 @@ DEFINITIONS: Tuple[OptionDefinition, ...] = (
     ),
     _new(
         "wireless", "segmentation", "wireless", "Guest network segmentation", wireless_segmentation_inputs,
-        card=SEGMENTATION_CARD, derive=_typed_keys(("segmentation_reach",)),
+        card=SEGMENTATION_CARD, derive=_typed_keys(("segmentation_reach",), derive_segmentation),
     ),
     _new(
         "firewall", "os", "firewall", "Firewall operating system", firewall_os_inputs,

@@ -204,6 +204,12 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
     "wireless": {
         "open_captive_guest_count": 1,
         "segmentation_reach": "management",
+        "segmentation_reach_typed": None,
+        "segmentation_source": "facilities",
+        "segmentation_facilities": [
+            {"facility": "Main Campus", "reach": "management", "reached": "Switch management page"}
+        ],
+        "segmentation_warnings": [],
         "rogue_validation": "performed",
         "rogue_confirmed": 1,
         "rogue_probable": 1,

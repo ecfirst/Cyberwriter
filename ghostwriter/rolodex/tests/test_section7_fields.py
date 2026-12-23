@@ -1192,7 +1192,8 @@ class CardAndRebuildTests(TestCase):
         self.assertTrue(wireless_area["rogue_raised"][0]["at"])
         self.assertEqual(wireless_area["psk_recovered_count"], 1)
         self.assertEqual(wireless_area["psk_networks"][0]["psk_cracked"], "Recovered")
-        self.assertEqual(wireless_area["warnings"], [])
+        # Only what the evidence still lacks: the facility's counts were typed, with no survey workbook.
+        self.assertEqual(wireless_area["warnings"], ["No survey workbook is held for: Main Clinic."])
         # The keys the Wireless card held before are still there, untouched.
         self.assertIn("open_count", wireless_area)
 
