@@ -12,6 +12,7 @@ Every value here is made up.
 import base64
 import io
 import zipfile
+from unittest import mock
 
 # Django Imports
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -264,7 +265,7 @@ def legacy_workbook():
     return buffer.getvalue()
 
 
-class EndpointCacheDeliveryTests(TestCase):
+class EndpointDeliveryCase(TestCase):
     """A cached endpoint workbook from the earlier writer is never delivered as it is (review CW-EP-01)."""
 
     LOGIN = "Synthetic-Test-Login-1"
@@ -317,6 +318,21 @@ class EndpointCacheDeliveryTests(TestCase):
         written = {value for row in values(content, "corp.test")[1:] for value in row}
         self.assertIn("=1+1", written)
 
+    def missing(self):
+        # Ghostwriter Libraries
+        from ghostwriter.reporting.views2.report import ReportDetailView
+        from ghostwriter.rolodex.models import Project
+
+        project = Project.objects.get(pk=self.project.pk)
+        scoping = dict(project.scoping or {})
+        scoping["internal"] = dict(scoping.get("internal") or {}, selected=True, endpoint=True)
+        Project.objects.filter(pk=project.pk).update(scoping=scoping)
+        return ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=project.pk))
+
+
+class EndpointCacheDeliveryTests(EndpointDeliveryCase):
+    """A cached endpoint workbook from the earlier writer is never delivered as it is (review CW-EP-01)."""
+
     def test_the_legacy_workbook_itself_holds_a_formula_and_a_link(self):
         parts = xl_parts(self.legacy)
         self.assertTrue(any("<f>" in xml for xml in parts.values()))
@@ -348,17 +364,6 @@ class EndpointCacheDeliveryTests(TestCase):
         response = self.download()
         self.assertEqual(response.content, base64.b64decode(payload["xlsx_base64"]))
         self.assertEqual(list(self.client_files().values()), [response.content])
-
-    def missing(self):
-        # Ghostwriter Libraries
-        from ghostwriter.reporting.views2.report import ReportDetailView
-        from ghostwriter.rolodex.models import Project
-
-        project = Project.objects.get(pk=self.project.pk)
-        scoping = dict(project.scoping or {})
-        scoping["internal"] = dict(scoping.get("internal") or {}, selected=True, endpoint=True)
-        Project.objects.filter(pk=project.pk).update(scoping=scoping)
-        return ReportDetailView._build_missing_supplemental_files(Project.objects.get(pk=project.pk))
 
     def test_without_the_computers_the_older_workbook_is_served_to_nobody(self):
         self.store(self.legacy_payload(), computers=False)
@@ -420,3 +425,105 @@ class EndpointCacheDeliveryTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(raised.exception.documents, ["Endpoint workbook (corp.test)"])
         self.assertNotIn("cell text", str(log.error.call_args))
+
+
+class EndpointOwedDomainTests(EndpointDeliveryCase):
+    """Every domain owed a workbook reaches the same checks, cached or not (review CW-EP-01, round 3)."""
+
+    def store_records(self, records, metrics=None):
+        endpoint = {"domains": records}
+        if metrics is not None:
+            endpoint["metrics"] = metrics
+        self.project.data_artifacts = {"endpoint": endpoint}
+        self.project.save(update_fields=["data_artifacts"])
+
+    def record(self, domain="corp.test", computers=True):
+        record = {"domain": domain, "file_name": "endpoint.csv"}
+        if computers is True:
+            record["computers"] = self.computers
+        elif computers is not None:
+            record["computers"] = computers
+        return record
+
+    def assert_no_formula_or_link(self, content):
+        for part, xml in xl_parts(content).items():
+            self.assertNotIn("<f>", xml, part)
+            self.assertNotIn("hyperlink", xml.lower(), part)
+
+    def test_kept_computers_without_a_cached_workbook_are_built_for_both_and_nothing_is_saved(self):
+        for metrics in (None, {}):
+            with self.subTest(metrics=metrics):
+                self.store_records([self.record()], metrics)
+                before = dict(self.project.data_artifacts)
+                response = self.download()
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("endpoint_data_", response["Content-Disposition"])
+                self.assert_literal(response.content)
+                (content,) = self.client_files().values()
+                self.assert_literal(content)
+                self.assertFalse([line for line in self.missing() if "corp.test" in line])
+                self.project.refresh_from_db()
+                self.assertEqual(self.project.data_artifacts, before)
+
+    def test_mixed_cached_and_uncached_domains_whatever_the_case_of_their_keys(self):
+        current = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload("corp.test", self.computers)
+        self.store_records(
+            [self.record("Corp.Test"), self.record("lab.test")],
+            {"CORP.TEST": current},
+        )
+        files = self.client_files()
+        self.assertEqual(len(files), 2, sorted(files))
+        by_domain = {name.rsplit(" - ", 1)[1][:-5]: content for name, content in files.items()}
+        self.assertEqual(set(by_domain), {"corp.test", "lab.test"})
+        self.assertEqual(by_domain["corp.test"], base64.b64decode(current["xlsx_base64"]))
+        for content in by_domain.values():
+            self.assert_no_formula_or_link(content)
+        url = reverse("rolodex:project_endpoint_data_download", kwargs={"pk": self.project.pk})
+        response = self.http.get(url, {"domain": "lab.test"})
+        self.assertEqual(response.status_code, 200)
+        self.assert_no_formula_or_link(response.content)
+
+    def test_a_record_without_a_list_of_computers_gets_no_made_up_workbook(self):
+        for computers in (None, "not a list", {"Computer": "x"}):
+            with self.subTest(computers=computers):
+                self.store_records([self.record(computers=computers)])
+                response = self.download()
+                self.assertEqual(response.status_code, 302)
+                messages = [str(message) for message in response.wsgi_request._messages]
+                self.assertTrue(any("No endpoint workbook can be made" in message for message in messages))
+                self.assertEqual(self.client_files(), {})
+                self.assertIn(
+                    "Endpoint CSV for corp.test (upload it again: no workbook can be made from what is stored)",
+                    self.missing(),
+                )
+
+    def test_a_file_with_no_computers_is_still_a_workbook(self):
+        self.store_records([self.record(computers=[])])
+        response = self.download()
+        self.assertEqual(response.status_code, 200)
+        self.assert_no_formula_or_link(response.content)
+        self.assertEqual(len(self.client_files()), 1)
+
+    def test_a_first_build_that_fails_is_reported_and_stops_the_bundle(self):
+        # Ghostwriter Libraries
+        from ghostwriter.reporting.supplemental_export import SupplementalBuildError
+
+        self.store_records([self.record()])
+        with mock.patch.object(
+            ProjectWorkbookDataUpdate, "_build_endpoint_metrics_payload", side_effect=ValueError("cell text")
+        ):
+            response = self.download()
+            with self.assertRaises(SupplementalBuildError) as raised:
+                self.client_files()
+        self.assertEqual(response.status_code, 302)
+        messages = [str(message) for message in response.wsgi_request._messages]
+        self.assertTrue(any("Unable to build the endpoint data file" in message for message in messages))
+        self.assertEqual(raised.exception.documents, ["Endpoint workbook (corp.test)"])
+
+    def test_the_project_page_survives_a_summary_that_cannot_be_built(self):
+        self.store_records([self.record()])
+        with mock.patch.object(
+            ProjectWorkbookDataUpdate, "_build_endpoint_metrics_payload", side_effect=ValueError("cell text")
+        ):
+            response = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": self.project.pk}))
+        self.assertEqual(response.status_code, 200)

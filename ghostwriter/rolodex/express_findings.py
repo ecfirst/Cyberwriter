@@ -768,7 +768,7 @@ def _public(finding: Dict[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in finding.items() if not key.startswith("_")}
 
 
-def build_express_findings(project) -> Dict[str, Any]:
+def build_express_findings(project, *, workbook: Any = None, cap: Any = None) -> Dict[str, Any]:
     """Return ``{"top": [...], "by_area": {area: [...]}, "unclassified": n, ...}`` for an Express project.
 
     ``unclassified`` counts the CAP rows left out because nothing stored says
@@ -777,6 +777,11 @@ def build_express_findings(project) -> Dict[str, Any]:
     scan keeps one by one for a title: their systems are reported under the
     title, as a floor, rather than each under its own identifier. Empty on a
     Comprehensive or a legacy project, which get the CAP instead.
+
+    ``workbook`` and ``cap`` default to the project's own. A reader that
+    withholds part of them (stored attack-path values of earlier rules) gives
+    its copies, so the findings rest on the same values as the rest of the
+    report.
     """
 
     if not getattr(project, "ca_is_express", False):
@@ -784,7 +789,10 @@ def build_express_findings(project) -> Dict[str, Any]:
 
     scoping = _project_scoping(project)
     areas = _in_scope_areas(project)
-    cap = getattr(project, "cap", None)
+    if cap is None:
+        cap = getattr(project, "cap", None)
+    if workbook is None:
+        workbook = getattr(project, "workbook_data", None)
     cap_rows = collect_cap_rows(cap, include_unscored_text=True)
     nexpose_section = cap.get("nexpose") if isinstance(cap, dict) else None
     distilled = bool(nexpose_section.get("distilled")) if isinstance(nexpose_section, dict) else False
@@ -818,7 +826,7 @@ def build_express_findings(project) -> Dict[str, Any]:
 
     ranked = rank_express_rows(
         rows,
-        area_totals=_area_totals(getattr(project, "workbook_data", None)),
+        area_totals=_area_totals(workbook),
         short_actions=_short_action_lookup() if rows else {},
     )
     ranked = [

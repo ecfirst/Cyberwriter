@@ -4813,7 +4813,12 @@
                 weight: typeof weight === 'number' ? weight : 0,
               });
             });
-            const roundedTotal = weightedPowerMean(entries, areaScoreExponent, anyWeighted);
+            // An option whose computed score is withheld (worked out by an earlier version) and
+            // that holds no score of the analyst's: the area's total would be a total of part
+            // of the evidence, so none is shown.
+            const withheldBox = group.querySelector('.workbook-score-input[data-withheld]');
+            const partOnly = Boolean(withheldBox) && Number.isNaN(parseFloat(withheldBox.value));
+            const roundedTotal = partOnly ? null : weightedPowerMean(entries, areaScoreExponent, anyWeighted);
             if (roundedTotal === null) {
               if (totalDisplay) { totalDisplay.textContent = '—'; }
               if (gradeDisplay) { gradeDisplay.textContent = '—'; }
@@ -9144,6 +9149,14 @@
           totalInput.setAttribute('data-category', categoryKey);
           totalInput.setAttribute('data-option', optionKey);
           totalInput.value = typeof attackPathsGrades.score === 'number' ? attackPathsGrades.score : '';
+          // Values worked out by an earlier version that could not be worked out again: the
+          // computed score is not shown, and no area total is worked out without it.
+          const attackPathsWithheld = attackPathsGrades.projection_withheld === true;
+          if (attackPathsWithheld) {
+            totalInput.setAttribute('data-withheld', '1');
+            totalInput.placeholder = 'n/a';
+            totalInput.title = 'Not available: worked out by an earlier version. Load the page again.';
+          }
           totalWrapper.appendChild(totalInput);
           totalRow.appendChild(totalLabel);
           totalRow.appendChild(totalWrapper);
@@ -9151,7 +9164,9 @@
 
           const riskRow = document.createElement('div');
           riskRow.className = 'small text-muted text-right pr-1';
-          riskRow.textContent = attackPathsGrades.risk ? ('Risk: ' + attackPathsGrades.risk) : '';
+          riskRow.textContent = attackPathsGrades.risk
+            ? ('Risk: ' + attackPathsGrades.risk)
+            : (attackPathsWithheld ? 'Risk: not available' : '');
           wrapper.appendChild(riskRow);
 
           if (attackPathsScoring) {

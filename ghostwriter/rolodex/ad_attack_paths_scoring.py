@@ -33,7 +33,7 @@ the files that are stored for context and never scored.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from ghostwriter.rolodex.numbers import safe_int
 from ghostwriter.rolodex.scoring.types import CellRule
@@ -1542,16 +1542,55 @@ def attack_paths_projection_current(project: Any) -> bool:
     return not holds or artifacts.get(AAP_PROJECTION_KEY) == AAP_PROJECTION_VERSION
 
 
-def withhold_deferred_values(workbook: Any, responses: Any, cap: Any) -> tuple:
-    """Return copies of the workbook data, report responses and CAP without the deferred checks' values.
+# The metrics whose scores the current rules work out differently from earlier ones: the
+# deferred checks, and the tier-0 ACL score, which reads the operator groups (D-3).
+STALE_PROJECTION_METRICS = (*DEFERRED_REPORT_METRICS, "tier0_acl_exposure")
+# The values on a domain entry worked out from the deferred checks' files and the audit log.
+_STALE_DOMAIN_VALUE_KEYS = tuple(
+    f"{key}{suffix}"
+    for key in (*DEFERRED_REPORT_METRICS, "acl_principal_members")
+    for suffix in ("_unknown", "_run_status")
+) + ("acl_principal_members_truncated",)
+# Set on the option's grade entry in a withheld copy: its computed values are not shown.
+PROJECTION_WITHHELD_KEY = "projection_withheld"
+_ANALYST_SCORE_SOURCES = ("typed", "override")
 
-    For a request on which values worked out by earlier rules could not be
-    worked out again. Each deferred count, state and score is shown as
-    ``not available``, and their CAP entries are left out. Nothing stored is
-    changed, and nothing else is touched.
+
+def withhold_stale_attack_paths(
+    workbook: Any, responses: Any, cap: Any, manual_grades: Optional[Iterable[str]] = None
+) -> tuple:
+    """Return copies of the workbook data, report responses and CAP with nothing the earlier rules worked out.
+
+    For a request on which attack-path values worked out by earlier rules
+    could not be worked out again (review CW-AD-02). One representation for
+    every reader (the report, the AI review and the project page), never
+    stored:
+
+    * On each domain: the deferred checks' counts and states (``not
+      available``), what their files left unread, the audit run's statuses
+      and the ACL principal members' counts.
+    * On the option's grade: the scores of the deferred checks and of the
+      tier-0 ACL exposure (which reads the operator groups), in total and
+      per domain, their explanations, and the computed score. The option's
+      score and risk go with it unless an analyst gave the score (typed, or
+      an override with its reason): that score is kept with where it came
+      from. The entry is marked ``projection_withheld``.
+    * When the option's score is withheld, the IAM area's total and grade,
+      and the report card grades that follow the scores (the IAM grade and
+      the overall one, with every older name they are kept under). A grade
+      set by hand (``manual_grades``; by default the workbook's own list) is
+      kept. Nothing is worked out again from what is left: a total without
+      this option would be a total of part of the evidence.
+    * In the report responses: those counts, states and risk words.
+    * In the CAP: the deferred checks' entries.
+
+    Everything else is left as it is: the other metrics, the other options
+    and areas, the stored rows. Nothing stored is changed.
     """
 
     import copy
+
+    from ghostwriter.rolodex.report_card_grades import OVERALL_KEY, REPORT_CARD_MANUAL_KEY, withhold_grade
 
     workbook = copy.deepcopy(workbook) if isinstance(workbook, Mapping) else workbook
     responses = copy.deepcopy(responses) if isinstance(responses, Mapping) else responses
@@ -1564,11 +1603,49 @@ def withhold_deferred_values(workbook: Any, responses: Any, cap: Any) -> tuple:
         for key, state_key in DEFERRED_REPORT_STATE_KEYS.items():
             entry[key] = None
             entry[state_key] = STATE_UNAVAILABLE
+        for key in _STALE_DOMAIN_VALUE_KEYS:
+            if key in entry:
+                entry[key] = None
+
     grades = workbook.get("external_internal_grades") if isinstance(workbook, dict) else None
-    grade = (grades.get("iam") or {}).get("ad_attack_paths") if isinstance(grades, dict) else None
-    if isinstance(grade, dict) and isinstance(grade.get("metric_scores"), dict):
-        for metric in DEFERRED_REPORT_METRICS:
-            grade["metric_scores"][metric] = None
+    iam = grades.get("iam") if isinstance(grades, dict) else None
+    grade = iam.get("ad_attack_paths") if isinstance(iam, dict) else None
+    if isinstance(grade, dict):
+        if isinstance(grade.get("metric_scores"), dict):
+            for metric in STALE_PROJECTION_METRICS:
+                grade["metric_scores"][metric] = None
+        if isinstance(grade.get("explanations"), dict):
+            for metric in STALE_PROJECTION_METRICS:
+                if metric in grade["explanations"]:
+                    grade["explanations"][metric] = STATE_UNAVAILABLE
+        details = grade.get("details")
+        domain_details = details.get("domains") if isinstance(details, dict) else None
+        for domain_result in domain_details.values() if isinstance(domain_details, dict) else []:
+            if not isinstance(domain_result, dict):
+                continue
+            if isinstance(domain_result.get("metric_scores"), dict):
+                for metric in STALE_PROJECTION_METRICS:
+                    domain_result["metric_scores"][metric] = None
+            if "aggregate" in domain_result:
+                domain_result["aggregate"] = None
+        if "computed_score" in grade:
+            grade["computed_score"] = None
+        grade[PROJECTION_WITHHELD_KEY] = True
+        held_score = grade.get("score")
+        if grade.get("score_source") not in _ANALYST_SCORE_SOURCES:
+            grade["score"] = None
+            grade["risk"] = None
+        if held_score not in (None, "") and grade.get("score") is None:
+            # The area's total and grade were worked out with the score taken out above.
+            iam["total"] = None
+            iam["grade"] = None
+            manual = set(manual_grades) if manual_grades is not None else None
+            if manual is None:
+                recorded = workbook.get(REPORT_CARD_MANUAL_KEY)
+                manual = set(recorded) if isinstance(recorded, list) else set()
+            for key in ("iam", OVERALL_KEY):
+                if key not in manual:
+                    withhold_grade(workbook, key)
 
     section = responses.get("ad_attack_paths") if isinstance(responses, dict) else None
     if isinstance(section, dict):
@@ -1580,7 +1657,7 @@ def withhold_deferred_values(workbook: Any, responses: Any, cap: Any) -> tuple:
             section[f"{key}_total_complete"] = False
             section[f"total_{key}_count"] = None
             section[f"total_{key}_count_str"] = STATE_UNAVAILABLE
-        for metric in DEFERRED_REPORT_METRICS:
+        for metric in STALE_PROJECTION_METRICS:
             section[f"{metric}_risk_string"] = ""
             section.pop(f"{metric}_risk_string_rt", None)
 

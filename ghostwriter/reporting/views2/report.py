@@ -234,17 +234,17 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
         # Where that fails, copies without those counts are read here: each
         # platform that holds result files is then said to be unavailable,
         # and no stored count or missing file is said of it.
-        if benchmark_results.refresh_projection(project):
+        projections = benchmark_results.refresh_projections(project)
+        if projections.benchmark:
             stored_workbook, stored_artifacts = getattr(project, "workbook_data", {}), project.data_artifacts
         else:
             stored_workbook, stored_artifacts = benchmark_results.withheld_projection(project)
         # Attack-path values from earlier rules that the refresh could not work out again.
-        from ghostwriter.rolodex.ad_attack_paths_scoring import attack_paths_projection_current
-
-        if not attack_paths_projection_current(project):
+        if not projections.attack_paths:
             missing.append(
-                "AD attack path results: the deferred checks could not be worked out again just now, so their counts "
-                "are left out of the report. Load the page again."
+                "AD attack path results: they were worked out by an earlier version and could not be worked out "
+                "again just now, so the deferred checks, the Attack Paths score and the grades that follow from it "
+                "are left out of the report. Load the page again; if this stays, save the Workbook tab."
             )
 
         scoping = normalize_project_scoping(getattr(project, "scoping", {}))
@@ -325,42 +325,49 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
             domain_entries = endpoint_artifacts.get("domains") if isinstance(endpoint_artifacts, dict) else []
             if not domain_entries:
                 missing.append("Endpoint CSV")
-            elif isinstance(domain_entries, list):
+            asked_again = set()
+            if isinstance(domain_entries, list):
                 for entry in domain_entries:
                     if not isinstance(entry, dict):
                         continue
                     domain = (entry.get("domain") or "").strip() or "Endpoint domain"
                     if not entry.get("file_name"):
                         missing.append(f"Endpoint CSV for {domain}")
-            # A stored workbook written by an older renderer, with no computers kept to build it
-            # again, is left out of the client's copy: the file has to be uploaded again.
-            # Read from what is stored, without building any workbook (review CW-EP-01).
-            metrics_map = endpoint_artifacts.get("metrics") if isinstance(endpoint_artifacts, dict) else None
-            if isinstance(metrics_map, dict):
-                from ghostwriter.rolodex.views import endpoint_workbook_status
+                        asked_again.add(domain.lower())
+            # Every domain owed a workbook, with a cached one or not, and whether it can be
+            # delivered: a stored workbook written by an older renderer with no computers kept,
+            # or nothing to make one from, is left out of the client's copy, and the file has
+            # to be uploaded again. Read from what is stored, without building any workbook
+            # (review CW-EP-01).
+            from ghostwriter.rolodex.views import endpoint_workbook_domains, endpoint_workbook_status
 
-                for domain_key, payload in metrics_map.items():
-                    status = endpoint_workbook_status(endpoint_artifacts, domain_key, payload)[0]
-                    label = (payload.get("domain") if isinstance(payload, dict) else None) or domain_key
-                    if status == "stored":
-                        missing.append(
-                            f"Endpoint CSV for {label} (upload it again: its stored workbook predates the current "
-                            "format and is not delivered)"
-                        )
-                    elif status == "unavailable":
-                        missing.append(
-                            f"Endpoint CSV for {label} (upload it again: no workbook can be made from what is stored)"
-                        )
+            for domain_key, label, payload in endpoint_workbook_domains(endpoint_artifacts):
+                if domain_key in asked_again:
+                    continue
+                status = endpoint_workbook_status(endpoint_artifacts, domain_key, payload)[0]
+                if status == "stored":
+                    missing.append(
+                        f"Endpoint CSV for {label} (upload it again: its stored workbook predates the current "
+                        "format and is not delivered)"
+                    )
+                elif status == "unavailable":
+                    missing.append(
+                        f"Endpoint CSV for {label} (upload it again: no workbook can be made from what is stored)"
+                    )
 
         # The web application and firewall workbooks go to the client as generated. One written
-        # before every cell was written literally is left out until the next rebuild makes it again.
-        from ghostwriter.rolodex.data_parsers import scanner_workbook_stale
+        # before every cell was written literally, one that could not be made or stored, and one
+        # whose stored file is gone are left out until the next rebuild makes them again: each
+        # is named here, so none is left out unnoticed (review CW-SC-01).
+        from ghostwriter.rolodex.data_parsers import SCANNER_WORKBOOK_CHECKLIST_REASONS, scanner_workbook_problem
 
         for metrics_key, label in (("web_metrics", "Web application"), ("firewall_metrics", "Firewall")):
-            if scanner_workbook_stale(artifacts.get(metrics_key) if isinstance(artifacts, dict) else None):
+            stored_metrics = artifacts.get(metrics_key) if isinstance(artifacts, dict) else None
+            problem = scanner_workbook_problem(project, stored_metrics)
+            if problem:
                 missing.append(
-                    f"{label} findings workbook (save the Workbook tab to make it again: the stored one predates "
-                    "the current format and is not delivered)"
+                    f"{label} findings workbook (save the Workbook tab to make it again: "
+                    f"{SCANNER_WORKBOOK_CHECKLIST_REASONS[problem]})"
                 )
 
         if internal_scope.get("snmp") and not artifacts.get("snmp_file_name"):

@@ -132,10 +132,8 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import (
     DEFERRED_CHECK_LOG_KEYS,
     DEFERRED_REPORT_STATE_KEYS,
     STATE_NOT_ASSESSED,
-    attack_paths_projection_current,
     deferred_count_text,
     deferred_report_state,
-    withhold_deferred_values,
     ATTACK_PATHS_NEW_FREE_TEXT_HEADERS,
     ATTACK_PATHS_NEW_FILE_HINTS,
     ATTACK_PATHS_NEW_METRIC_LABELS,
@@ -152,6 +150,7 @@ from ghostwriter.rolodex.ai_review_prompts import (  # noqa: F401 - re-exported 
     render_prompt_text,
 )
 from ghostwriter.rolodex.data_parsers import (
+    MISSING_SCANNER_WORKBOOK_MESSAGE,
     PENDING_SCANNER_WORKBOOK_MESSAGE,
     STALE_SCANNER_WORKBOOK_MESSAGE,
     scanner_workbook_stale,
@@ -1556,14 +1555,20 @@ def _build_processed_cards(
                 continue
             domain_key = domain_value.lower()
             metrics_payload = endpoint_metrics.get(domain_key)
-            if not metrics_payload and record.get("computers"):
-                metrics_payload = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
-                    domain_value,
-                    record.get("computers") or [],
-                    systems_ood=record.get("systems_ood"),
-                    wifi_count=record.get("open_wifi"),
-                    file_name=record.get("file_name"),
-                )
+            if not metrics_payload and isinstance(record.get("computers"), list) and record["computers"]:
+                try:
+                    metrics_payload = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
+                        domain_value,
+                        record["computers"],
+                        systems_ood=record.get("systems_ood"),
+                        wifi_count=record.get("open_wifi"),
+                        file_name=record.get("file_name"),
+                    )
+                except Exception as exc:  # pylint: disable=broad-except
+                    # The type only: the message could quote a cell of the file. The card is left
+                    # out, and the report checklist and the download say what is missing.
+                    logger.error("Unable to build the endpoint summary: %s", type(exc).__name__)
+                    continue
                 endpoint_metrics = dict(endpoint_metrics)
                 endpoint_metrics[domain_key] = metrics_payload
                 endpoint_artifacts["metrics"] = endpoint_metrics
@@ -2213,13 +2218,15 @@ class ProjectAiReviewGenerate(RoleBasedAccessControlMixin, SingleObjectMixin, Vi
 
             # The benchmark counts are brought up to date with the result
             # rows first. Where that fails they are left out of the prompt.
-            project.benchmark_counts_stale = not benchmark_results.refresh_projection(project)
+            projections = benchmark_results.refresh_projections(project)
+            project.benchmark_counts_stale = not projections.benchmark
             if project.benchmark_counts_stale:
                 project.benchmark_platforms_held = benchmark_results.held_platforms(project)
             workbook = normalize_workbook_payload(getattr(project, "workbook_data", {}))
-            if not attack_paths_projection_current(project):
-                # Attack-path values from earlier rules that could not be worked out again.
-                workbook = withhold_deferred_values(workbook, None, None)[0]
+            if not projections.attack_paths:
+                # Attack-path values from earlier rules that could not be worked out again, and
+                # what follows from them: the prompts and their risks read the same copy.
+                workbook = benchmark_results.withheld_attack_paths(project, workbook, {}, {})[0]
             artifacts = normalize_nexpose_artifacts_map(
                 getattr(project, "data_artifacts", {}) or {}
             )
@@ -3682,7 +3689,8 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         _log_memory_checkpoint("start")
         # The counts of the cloud benchmark results, worked out again where
         # the result rows have moved on since they were stored.
-        benchmark_counts_stale = not benchmark_results.refresh_projection(object)
+        projections = benchmark_results.refresh_projections(object)
+        benchmark_counts_stale = not projections.benchmark
         # What this page reads of the project. Where the counts could not be
         # brought up to date, copies without them: of the workbook data, of
         # the artifacts, and so of everything below that is built from
@@ -3691,6 +3699,13 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         shown_workbook, shown_artifacts = object.workbook_data, object.data_artifacts
         if benchmark_counts_stale:
             shown_workbook, shown_artifacts = benchmark_results.withheld_projection(object)
+        # The same for attack-path values worked out by earlier rules: the page shows the
+        # copy the report reads, and its risks come from that copy (review CW-AD-02).
+        shown_risks = None
+        if not projections.attack_paths:
+            shown_workbook = benchmark_results.withheld_attack_paths(object, shown_workbook, {}, {})[0]
+            shown_risks = object.build_risk_summary(shown_workbook)
+            messages.warning(self.request, STALE_ATTACK_PATHS_WARNING)
 
         def shown(artifacts):
             if not benchmark_counts_stale:
@@ -3708,7 +3723,7 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
             shown_workbook,
             project_type_name,
             data_artifacts=shown_artifacts,
-            project_risks=object.current_risks(),
+            project_risks=object.current_risks() if shown_risks is None else shown_risks,
             scoping=scoping_state,
         )
         _log_memory_checkpoint("after build_data_configuration")
@@ -7995,7 +8010,8 @@ class ProjectNexposeDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin,
         # (base64-embedded in data_artifacts rather than a ProjectArtifactFile).
         workbook_b64 = payload.get("xlsx_base64")
         if not workbook_b64:
-            messages.error(request, "The Nexpose data file is not available for download yet.")
+            # Its stored file is gone, or none was ever stored: the next rebuild makes it (CW-SC-01).
+            messages.error(request, MISSING_SCANNER_WORKBOOK_MESSAGE.format(label="Nexpose"))
             return HttpResponseRedirect(self.get_success_url(project))
 
         try:
@@ -8074,6 +8090,49 @@ def _is_workbook_bytes(content: Any) -> bool:
     return "[Content_Types].xml" in names and "xl/workbook.xml" in names
 
 
+def _endpoint_record_domain(record: Any) -> str:
+    if not isinstance(record, Mapping):
+        return ""
+    return str(record.get("domain") or record.get("name") or "").strip()
+
+
+def endpoint_workbook_domains(endpoint_artifacts: Any) -> List[Tuple[str, str, Optional[Mapping]]]:
+    """Return every domain an endpoint workbook is owed for: ``(key, label, cached payload or None)``.
+
+    The domains uploaded (``domains``) and any cached workbook kept with no
+    domain record (``metrics``, from older uploads), once each, keyed by the
+    domain name in lower case whatever case either was stored in. A domain
+    with no cached workbook is listed too, with ``None``: the checklist, the
+    client's bundle and the analyst's download all ask
+    :func:`endpoint_workbook_status` about it, so none of them leaves it out
+    without a word (review CW-EP-01).
+    """
+
+    if not isinstance(endpoint_artifacts, Mapping):
+        return []
+    metrics_map = endpoint_artifacts.get("metrics")
+    cached: Dict[str, Mapping] = {}
+    for key, payload in (metrics_map.items() if isinstance(metrics_map, Mapping) else []):
+        normalized = str(key or "").strip().lower()
+        if normalized and isinstance(payload, Mapping) and payload and normalized not in cached:
+            cached[normalized] = payload
+    owed: List[Tuple[str, str, Optional[Mapping]]] = []
+    seen = set()
+    records = endpoint_artifacts.get("domains")
+    for record in records if isinstance(records, list) else []:
+        label = _endpoint_record_domain(record)
+        key = label.lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        owed.append((key, label, cached.get(key)))
+    for key, payload in cached.items():
+        if key not in seen:
+            seen.add(key)
+            owed.append((key, str(payload.get("domain") or key).strip() or key, payload))
+    return owed
+
+
 def endpoint_workbook_status(
     endpoint_artifacts: Any, domain_key: str, payload: Any
 ) -> Tuple[str, Optional[bytes], Optional[Mapping]]:
@@ -8086,6 +8145,10 @@ def endpoint_workbook_status(
     workbook is kept, with no computers to build it from: it is never
     delivered, and the CSV has to be uploaded again. ``unavailable``: there
     is nothing to build it from at all.
+
+    The computers must be a list as the upload keeps it, an empty one
+    included (a file with no computer in it). A record without one is not
+    taken for a file with no computers: no empty workbook is made up for it.
     """
 
     payload = payload if isinstance(payload, Mapping) else {}
@@ -8104,7 +8167,7 @@ def endpoint_workbook_status(
     for record in records if isinstance(records, list) else []:
         if not isinstance(record, Mapping) or not isinstance(record.get("computers"), list):
             continue
-        if str(record.get("domain") or record.get("name") or "").strip().lower() == key:
+        if _endpoint_record_domain(record).lower() == key:
             return "rebuildable", None, record
     if stored_bytes:
         return "stored", None, None
@@ -8131,8 +8194,8 @@ def endpoint_workbook_for_delivery(
         return None, status
     try:
         rebuilt = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
-            str(record.get("domain") or record.get("name") or "").strip(),
-            record.get("computers") or [],
+            _endpoint_record_domain(record),
+            record["computers"],
             systems_ood=record.get("systems_ood"),
             wifi_count=record.get("open_wifi"),
             file_name=record.get("file_name"),
@@ -8147,9 +8210,20 @@ def endpoint_workbook_for_delivery(
     return content, "rebuilt"
 
 
+STALE_ATTACK_PATHS_WARNING = (
+    "The AD attack path results were worked out by an earlier version and could not be worked out again just now, "
+    "so the deferred checks, the Attack Paths score and what follows from it are shown as not available. Load the "
+    "page again; if this stays, save the Workbook tab."
+)
+
+
 ENDPOINT_STORED_ONLY_MESSAGE = (
     "This endpoint workbook was made before every cell was written as plain text, and the computers it was made "
     "from are not kept, so it is not served. Upload the endpoint CSV for this domain again."
+)
+ENDPOINT_UNAVAILABLE_MESSAGE = (
+    "No endpoint workbook can be made for this domain from what is stored. Upload the endpoint CSV for this domain "
+    "again."
 )
 
 
@@ -8179,63 +8253,19 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             messages.error(request, "No endpoint data file is available for download.")
             return HttpResponseRedirect(self.get_success_url(project))
 
-        metrics_map = (
-            endpoint_artifacts.get("metrics")
-            if isinstance(endpoint_artifacts.get("metrics"), dict)
-            else {}
-        )
-        payload = metrics_map.get(domain_key)
-
-        if not payload:
-            # The missing metrics are worked out and stored below. Do that
-            # from what is stored now, under the project's data lock, so the
-            # save cannot undo an upload made since this request began.
-            locked = _lock_project_for_user(project, request.user)
-            if locked == LOCK_BUSY:
-                messages.error(request, PROJECT_BUSY_MESSAGE)
-                return HttpResponseRedirect(self.get_success_url(project))
-            if locked == LOCK_DENIED:
-                return self.handle_no_permission()
-            artifacts = project.data_artifacts or {}
-            endpoint_artifacts = artifacts.get("endpoint") if isinstance(artifacts, dict) else None
-            if not isinstance(endpoint_artifacts, dict):
-                messages.error(request, "No endpoint data file is available for download.")
-                return HttpResponseRedirect(self.get_success_url(project))
-            metrics_map = (
-                endpoint_artifacts.get("metrics")
-                if isinstance(endpoint_artifacts.get("metrics"), dict)
-                else {}
-            )
-            payload = metrics_map.get(domain_key)
-
-        if not payload:
-            domains = endpoint_artifacts.get("domains") if isinstance(endpoint_artifacts.get("domains"), list) else []
-            for record in domains:
-                if not isinstance(record, dict):
-                    continue
-                domain_value = (record.get("domain") or record.get("name") or "").strip()
-                if not domain_value:
-                    continue
-                if domain_key and domain_value.lower() != domain_key:
-                    continue
-                payload = ProjectWorkbookDataUpdate._build_endpoint_metrics_payload(
-                    domain_value,
-                    record.get("computers") or [],
-                    systems_ood=record.get("systems_ood"),
-                    wifi_count=record.get("open_wifi"),
-                    file_name=record.get("file_name"),
-                )
-                metrics_map = dict(metrics_map)
-                metrics_map[domain_value.lower()] = payload
-                endpoint_artifacts["metrics"] = metrics_map
-                artifacts["endpoint"] = endpoint_artifacts
-                project.data_artifacts = artifacts
-                project.save(update_fields=["data_artifacts"])
-                break
-
-        if not payload:
+        # Every domain owed a workbook, cached or not, goes through the same checks as the
+        # client's bundle: a domain with no cached workbook is built from its stored computers
+        # when they are kept, and nothing is made up when they are not (review CW-EP-01).
+        # Nothing is saved: a download never writes the project.
+        owed = endpoint_workbook_domains(endpoint_artifacts)
+        if domain_key:
+            match = next((entry for entry in owed if entry[0] == domain_key), None)
+        else:
+            match = owed[0] if owed else None
+        if match is None:
             messages.error(request, "No endpoint data file is available for download.")
             return HttpResponseRedirect(self.get_success_url(project))
+        domain_key, domain_label, payload = match
 
         workbook_bytes, source = endpoint_workbook_for_delivery(endpoint_artifacts, domain_key, payload)
         if source == "failed":
@@ -8247,14 +8277,17 @@ class ProjectEndpointDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
             messages.error(request, ENDPOINT_STORED_ONLY_MESSAGE)
             return HttpResponseRedirect(self.get_success_url(project))
         if not workbook_bytes:
-            messages.error(request, "The endpoint data file is not available for download yet.")
+            messages.error(request, ENDPOINT_UNAVAILABLE_MESSAGE)
             return HttpResponseRedirect(self.get_success_url(project))
 
         response = HttpResponse(
             workbook_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        add_content_disposition_header(response, payload.get("xlsx_filename") or "endpoint_data.xlsx")
+        filename = (payload or {}).get("xlsx_filename") or (
+            f"endpoint_data_{_slugify_identifier('endpoint', domain_label)}.xlsx"
+        )
+        add_content_disposition_header(response, filename)
         return response
 
 
@@ -8313,7 +8346,8 @@ class ProjectFirewallDataDownload(RoleBasedAccessControlMixin, SingleObjectMixin
         # (base64-embedded in data_artifacts rather than a ProjectArtifactFile).
         workbook_b64 = payload.get("xlsx_base64")
         if not workbook_b64:
-            messages.error(request, "The firewall data file is not available for download yet.")
+            # Its stored file is gone, or none was ever stored: the next rebuild makes it (CW-SC-01).
+            messages.error(request, MISSING_SCANNER_WORKBOOK_MESSAGE.format(label="firewall"))
             return HttpResponseRedirect(self.get_success_url(project))
 
         try:

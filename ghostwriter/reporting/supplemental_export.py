@@ -929,20 +929,17 @@ class SupplementalDocumentBuilder:
         # mode is not delivered. It stays stored for a return to that mode.
         endpoint_artifacts = self.artifacts.get("endpoint")
         if isinstance(endpoint_artifacts, dict) and project_wifi_assessed(self.project):
-            metrics_map = (
-                endpoint_artifacts.get("metrics")
-                if isinstance(endpoint_artifacts.get("metrics"), dict)
-                else {}
-            )
-            if metrics_map:
-                # Through the current renderer only: a cached workbook written
-                # before every cell was written literally is built again from
-                # the stored computers, and left out when they are not kept
-                # (review finding CW-EP-01).
-                from ghostwriter.rolodex.views import endpoint_workbook_for_delivery
+            # Every domain owed a workbook, whether a workbook is cached for it or not, and
+            # through the current renderer only: one with no cached workbook, or one written
+            # before every cell was written literally, is built from the stored computers. One
+            # with nothing to build it from is left out, and the report checklist names it
+            # (review finding CW-EP-01).
+            from ghostwriter.rolodex.views import endpoint_workbook_domains, endpoint_workbook_for_delivery
 
+            owed = endpoint_workbook_domains(endpoint_artifacts)
+            if owed:
                 base_filename = f"{self.client_name} Detailed Endpoint Findings.xlsx"
-                for idx, (domain, payload) in enumerate(metrics_map.items()):
+                for idx, (domain, _label, payload) in enumerate(owed):
                     workbook_bytes, source = endpoint_workbook_for_delivery(endpoint_artifacts, domain, payload)
                     if source == "failed":
                         # Its computers are kept and it could not be built: the bundle is not handed
@@ -952,7 +949,7 @@ class SupplementalDocumentBuilder:
                     if source not in ("current", "rebuilt") or not workbook_bytes:
                         # Nothing it may be made from: the report checklist asks for the CSV again.
                         continue
-                    if len(metrics_map) == 1:
+                    if len(owed) == 1:
                         filename = base_filename
                     else:
                         suffix = f" - {domain}" if domain else f" - {idx + 1}"
@@ -964,10 +961,10 @@ class SupplementalDocumentBuilder:
     def _append_processed_payload(self, files: List[Tuple[str, bytes]], payload: Any, filename: str) -> None:
         if not isinstance(payload, dict):
             return
-        # A workbook written before every cell was written literally is not delivered: the next
-        # rebuild of the project's data makes it again (review finding CW-12). The report
-        # checklist says so.
-        if scanner_workbook_stale(payload):
+        # A workbook written before every cell was written literally, or one that could not be
+        # made or stored, is not delivered: the next rebuild of the project's data makes it
+        # again (review findings CW-12, CW-SC-01). The report checklist names it.
+        if scanner_workbook_stale(payload) or payload.get("xlsx_pending"):
             return
 
         # Generated workbooks that went through the on-disk storage modernization

@@ -183,8 +183,12 @@ def _full_scan_hosts(project) -> Optional[int]:
     return typed if typed else None
 
 
-def build_ca_report_context(project) -> Dict[str, Any]:
-    """Return every 5.8 project-level key for ``project``."""
+def build_ca_report_context(project, *, workbook: Any = None, cap: Any = None) -> Dict[str, Any]:
+    """Return every 5.8 project-level key for ``project``.
+
+    ``workbook`` and ``cap``: the copies the caller reads instead of the
+    project's own, for the Express findings (``build_express_findings``).
+    """
 
     context = empty_ca_report_context()
     context[KEY_PRIOR_WAS_TIER] = prior_project_was_tier(project)
@@ -238,5 +242,5 @@ def build_ca_report_context(project) -> Dict[str, Any]:
     # From the items in scope, not the depth: an adjustment can add the
     # evidence review to an Express or take it out of a Comprehensive.
     context[KEY_BACKUP_EVIDENCE] = ca_scope_rules.backup_evidence(_text_list(resolved.get("item_ids")))
-    context[KEY_EXPRESS_FINDINGS] = build_express_findings(project)
+    context[KEY_EXPRESS_FINDINGS] = build_express_findings(project, workbook=workbook, cap=cap)
     return context

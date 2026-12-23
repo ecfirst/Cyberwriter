@@ -128,6 +128,27 @@ class RendererMarkTests(SimpleTestCase):
             stored, {"xlsx": {"artifact_file_id": 7}, "xlsx_renderer": data_parsers.SCANNER_WORKBOOK_RENDERER}
         )
         self.assertEqual(failed, {"xlsx_pending": True})
+        # A failure leaves nothing on the payload that says otherwise.
+        conflicting = {"xlsx": {"artifact_file_id": 7}, "xlsx_base64": "UEs=", "xlsx_renderer": 2, "summary": {}}
+        data_parsers._record_stored_workbook(conflicting, None)
+        self.assertEqual(conflicting, {"summary": {}, "xlsx_pending": True})
+
+    def test_what_has_to_be_made_again(self):
+        problem = data_parsers.scanner_workbook_problem
+        current = data_parsers.SCANNER_WORKBOOK_RENDERER
+        # Nothing to report needs no workbook.
+        self.assertIsNone(problem(None, None))
+        self.assertIsNone(problem(None, {}))
+        # Healthy: an embedded workbook of the current renderer.
+        self.assertIsNone(problem(None, {"summary": {"total": 1}, "xlsx_base64": "UEs=", "xlsx_renderer": current}))
+        self.assertEqual(problem(None, {"summary": {"total": 1}, "xlsx_base64": "UEs="}), "stale")
+        self.assertEqual(problem(None, {"summary": {"total": 1}, "xlsx_pending": True}), "pending")
+        # As an earlier version left a workbook that failed: marked current, nothing stored.
+        legacy_failure = {"summary": {"total": 1}, "xlsx_filename": "nexpose_data.xlsx", "xlsx_renderer": current}
+        self.assertEqual(problem(None, legacy_failure), "missing")
+        # And a renderer failure from before failures were marked: no mark, nothing stored.
+        self.assertEqual(problem(None, {"summary": {"total": 1}, "xlsx_filename": "nexpose_data.xlsx"}), "missing")
+        self.assertTrue(data_parsers.scanner_workbook_needs_rebuild(None, legacy_failure))
 
     def test_what_counts_as_stale(self):
         stale = data_parsers.scanner_workbook_stale
@@ -228,7 +249,7 @@ class PendingDownloadTests(TestCase):
         response = http.get(reverse("rolodex:project_firewall_data_download", kwargs={"pk": project.pk}))
         self.assertEqual(response.status_code, 302)
         messages = [str(message) for message in response.wsgi_request._messages]
-        self.assertTrue(any("could not be stored" in message for message in messages), messages)
+        self.assertTrue(any("could not be made or stored" in message for message in messages), messages)
 
 
 class StaleNexposeRebuildTests(TestCase):
@@ -322,3 +343,132 @@ class StaleNexposeRebuildTests(TestCase):
         ProjectArtifactFile.objects.filter(pk=self.metrics()["xlsx"]["artifact_file_id"]).delete()
         self.assertEqual(self.rebuild_counting_parses(), 1)
         assert_literal(self, self.workbook())
+
+    def test_the_earlier_marked_but_never_stored_state_is_made_again(self):
+        artifacts = dict(self.project.data_artifacts)
+        metrics = dict(artifacts["internal_nexpose_metrics"])
+        metrics.pop("xlsx")
+        self.assertEqual(metrics["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+        artifacts["internal_nexpose_metrics"] = metrics
+        Project.objects.filter(pk=self.project.pk).update(data_artifacts=artifacts)
+        self.project.refresh_from_db()
+        self.assertEqual(self.rebuild_counting_parses(), 1)
+        self.assertEqual(self.metrics()["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+        assert_literal(self, self.workbook())
+        self.assertEqual(self.rebuild_counting_parses(), 0)
+
+    def test_a_renderer_that_fails_is_retried(self):
+        artifacts = dict(self.project.data_artifacts)
+        metrics = dict(artifacts["internal_nexpose_metrics"])
+        metrics.pop("xlsx_renderer")
+        artifacts["internal_nexpose_metrics"] = metrics
+        Project.objects.filter(pk=self.project.pk).update(data_artifacts=artifacts)
+        self.project.refresh_from_db()
+        with mock.patch.object(data_parsers, "_render_nexpose_metrics_workbook_to_tempfile", return_value=None):
+            self.assertEqual(self.rebuild_counting_parses(), 1)
+        failed = self.metrics()
+        self.assertTrue(failed["xlsx_pending"])
+        self.assertNotIn("xlsx", failed)
+        self.assertNotIn("xlsx_renderer", failed)
+        self.assertEqual(self.rebuild_counting_parses(), 1)
+        self.assertNotIn("xlsx_pending", self.metrics())
+        assert_literal(self, self.workbook())
+        self.assertEqual(self.rebuild_counting_parses(), 0)
+
+    def test_a_file_gone_from_storage_with_its_row_kept_is_made_again(self):
+        artifact_file = ProjectArtifactFile.objects.get(pk=self.metrics()["xlsx"]["artifact_file_id"])
+        artifact_file.file.storage.delete(artifact_file.file.name)
+        self.assertTrue(ProjectArtifactFile.objects.filter(pk=artifact_file.pk).exists())
+        self.assertEqual(self.rebuild_counting_parses(), 1)
+        assert_literal(self, self.workbook())
+        self.assertEqual(self.rebuild_counting_parses(), 0)
+
+
+class FirewallRebuildTests(TestCase):
+    """The firewall workbook through the real rebuild, save and reload (review CW-SC-01, round 3)."""
+
+    def setUp(self):
+        from ghostwriter.rolodex.tests.test_ca_followup import attach_firewall
+
+        self.manager = UserFactory(password=LOGIN, role="manager")
+        self.project = ProjectFactory()
+        upload = attach_firewall(self.project)
+        self.addCleanup(lambda: ProjectDataFile.objects.filter(pk=upload.pk).delete())
+        self.http = Client()
+        self.assertTrue(self.http.login(username=self.manager.username, password=LOGIN))
+
+    def rebuild(self):
+        project = Project.objects.get(pk=self.project.pk)
+        project.rebuild_data_artifacts()
+        return Project.objects.get(pk=self.project.pk)
+
+    def download(self):
+        return self.http.get(reverse("rolodex:project_firewall_data_download", kwargs={"pk": self.project.pk}))
+
+    def delivered(self, project):
+        files = dict(SupplementalDocumentBuilder(project).build())
+        return [content for name, content in files.items() if "Firewall" in name]
+
+    def firewall_lines(self, project):
+        return [line for line in ReportDetailView._build_missing_supplemental_files(project) if "Firewall" in line]
+
+    def messages(self, response):
+        return [str(message) for message in response.wsgi_request._messages]
+
+    def test_a_stored_workbook_keeps_its_mark_and_is_delivered_to_both(self):
+        project = self.rebuild()
+        metrics = project.data_artifacts["firewall_metrics"]
+        self.assertEqual(metrics["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+        self.assertFalse(data_parsers.scanner_workbook_stale(metrics))
+        response = self.download()
+        self.assertEqual(response.status_code, 200)
+        assert_literal(self, b"".join(response.streaming_content))
+        (content,) = self.delivered(project)
+        assert_literal(self, content)
+        self.assertEqual(self.firewall_lines(project), [])
+        # Still so after another rebuild.
+        project = self.rebuild()
+        self.assertEqual(
+            project.data_artifacts["firewall_metrics"]["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER
+        )
+
+    def test_a_workbook_that_cannot_be_made_or_stored_is_named_everywhere_and_made_next_time(self):
+        for target in ("_persist_generated_workbook", "_render_firewall_metrics_workbook_to_tempfile"):
+            with self.subTest(failure=target):
+                with mock.patch.object(data_parsers, target, return_value=None):
+                    project = self.rebuild()
+                metrics = project.data_artifacts["firewall_metrics"]
+                self.assertTrue(metrics["xlsx_pending"])
+                self.assertNotIn("xlsx_renderer", metrics)
+                self.assertFalse(metrics.get("xlsx"))
+                response = self.download()
+                self.assertEqual(response.status_code, 302)
+                self.assertTrue(any("could not be made or stored" in text for text in self.messages(response)))
+                self.assertEqual(self.delivered(project), [])
+                self.assertEqual(
+                    self.firewall_lines(project),
+                    [
+                        "Firewall findings workbook (save the Workbook tab to make it again: it could not be made "
+                        "or stored the last time)"
+                    ],
+                )
+                project = self.rebuild()
+                metrics = project.data_artifacts["firewall_metrics"]
+                self.assertNotIn("xlsx_pending", metrics)
+                self.assertEqual(metrics["xlsx_renderer"], data_parsers.SCANNER_WORKBOOK_RENDERER)
+                self.assertEqual(self.download().status_code, 200)
+
+    def test_a_stored_file_that_is_gone_is_named_and_not_served(self):
+        project = self.rebuild()
+        artifact_file = ProjectArtifactFile.objects.get(
+            pk=project.data_artifacts["firewall_metrics"]["xlsx"]["artifact_file_id"]
+        )
+        artifact_file.file.storage.delete(artifact_file.file.name)
+        self.assertEqual(
+            self.firewall_lines(project),
+            ["Firewall findings workbook (save the Workbook tab to make it again: the stored one cannot be found)"],
+        )
+        self.assertEqual(self.delivered(project), [])
+        response = self.download()
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(any("cannot be found in storage" in text for text in self.messages(response)))

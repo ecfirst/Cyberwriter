@@ -810,6 +810,75 @@ class ProjectionFreshnessTests(DeferredUploadCase):
         ProjectSerializer(project).data
         self.assertTrue(aap.attack_paths_projection_current(Project.objects.get(pk=self.project.pk)))
 
+    def with_an_old_d1_finding(self):
+        """Before the upgrade: an incoherent D-1 row counted, scored 6 and High, and the grades that followed."""
+
+        project = self.as_before_the_upgrade()
+        artifacts = dict(project.data_artifacts)
+        artifacts["ad_attack_paths"][DOMAIN]["pre_win2000_access"] = dict_rows(
+            D1_HEADER, [[DOMAIN_DN, "Everyone", "S-1-1-0", "Yes", "-"]]
+        )
+        workbook = json.loads(json.dumps(project.workbook_data))
+        iam = workbook.setdefault("external_internal_grades", {}).setdefault("iam", {})
+        grade = iam.setdefault("ad_attack_paths", {})
+        grade.update(score=6.0, risk="High")
+        grade.setdefault("metric_scores", {})["pre_win2000_access"] = 6
+        iam.update(total=6.0, grade="F")
+        workbook["report_card"] = {"iam": "F", "overall": "F"}
+        workbook["report_card_manual"] = []
+        Project.objects.filter(pk=project.pk).update(data_artifacts=artifacts, workbook_data=workbook)
+        return Project.objects.get(pk=project.pk)
+
+    def busy(self):
+        return mock.patch.object(Project, "lock_for_data_update", side_effect=ProjectBusyError("x"))
+
+    def test_a_failed_refresh_leaves_no_stale_aggregate_in_the_report_the_page_or_the_prompt(self):
+        from ghostwriter.rolodex import benchmark_results
+        from ghostwriter.rolodex import views as rolodex_views
+
+        project = self.with_an_old_d1_finding()
+        with self.busy():
+            data = ProjectSerializer(project).data
+            page = self.http.get(reverse("rolodex:project_detail", kwargs={"pk": project.pk}))
+            projections = benchmark_results.refresh_projections(Project.objects.get(pk=project.pk))
+        self.assertFalse(projections.attack_paths)
+        iam = data["workbook_data"]["external_internal_grades"]["iam"]
+        self.assertEqual((iam["ad_attack_paths"]["score"], iam["ad_attack_paths"]["risk"]), (None, None))
+        self.assertEqual((iam["total"], iam["grade"]), (None, None))
+        self.assertEqual(data["workbook_data"]["report_card"], {"iam": None, "overall": None})
+        self.assertNotIn("ad_attack_paths", data["risks"])
+        self.assertNotIn("ad_attack_paths_rt", data["risks"])
+        self.assertEqual(page.status_code, 200)
+        shown = page.context["workbook_data_json"]["external_internal_grades"]["iam"]["ad_attack_paths"]
+        self.assertEqual((shown["score"], shown["risk"]), (None, None))
+        page_messages = [str(message) for message in page.wsgi_request._messages]
+        self.assertTrue(any("worked out by an earlier version" in message for message in page_messages))
+        withheld = benchmark_results.withheld_attack_paths(project, project.workbook_data, {}, {})[0]
+        prompts = {"ad_attack_paths_rt": {"instruction": "Write about attack paths.", "footer": ""}}
+        prompt = rolodex_views._build_ai_review_prompt("ad_attack_paths", project, withheld, {}, prompt_texts=prompts)
+        self.assertNotIn("High", prompt)
+        # The next read works the values out again under the rules of now: the row says nothing.
+        data = ProjectSerializer(Project.objects.get(pk=project.pk)).data
+        grade = data["workbook_data"]["external_internal_grades"]["iam"]["ad_attack_paths"]
+        self.assertIsNone(grade["metric_scores"]["pre_win2000_access"])
+        self.assertTrue(aap.attack_paths_projection_current(Project.objects.get(pk=project.pk)))
+
+    def test_a_rebuild_whose_save_fails_is_not_taken_for_current_and_is_tried_again(self):
+        from django.db import DatabaseError
+
+        from ghostwriter.rolodex import benchmark_results
+
+        project = self.as_before_the_upgrade()
+        with mock.patch.object(Project, "save", side_effect=DatabaseError("x")):
+            projections = benchmark_results.refresh_projections(project)
+        self.assertFalse(projections.attack_paths)
+        # What the failed rebuild worked out was never stored, and is not on the project either.
+        self.assertNotIn(aap.AAP_PROJECTION_KEY, project.data_artifacts)
+        self.assertFalse(aap.attack_paths_projection_current(Project.objects.get(pk=project.pk)))
+        projections = benchmark_results.refresh_projections(Project.objects.get(pk=project.pk))
+        self.assertTrue(projections.current)
+        self.assertTrue(aap.attack_paths_projection_current(Project.objects.get(pk=project.pk)))
+
     def test_removing_the_last_domain_leaves_nothing_of_it(self):
         self.upload_all()
         self.project.refresh_from_db()
@@ -831,6 +900,202 @@ class ProjectionFreshnessTests(DeferredUploadCase):
         self.assertNotIn(DOMAIN, json.dumps(project.data_responses))
         self.assertFalse((project.cap.get("ad_attack_paths") or {}).get("ad_attack_paths_cap_map"))
         self.assertNotIn(DOMAIN, json.dumps(ProjectSerializer(project).data["data_responses"]))
+
+
+def stale_view_workbook(source=None, manual=None):
+    """A workbook as an earlier version left it: an old D-1 finding scored 6, High, and the grades that followed."""
+
+    grade = {
+        "score": 6.0,
+        "risk": "High",
+        "metric_scores": {"pre_win2000_access": 6, "tier0_acl_exposure": 6, "kerberoastable": 2},
+    }
+    if source:
+        grade.update(
+            score_source=source,
+            computed_score=6.0,
+            explanations={"pre_win2000_access": "1 found, score 6", "kerberoastable": "3 found, score 2"},
+            details={
+                "domains": {
+                    DOMAIN: {
+                        "metric_scores": {"pre_win2000_access": 6, "tier0_acl_exposure": 6, "kerberoastable": 2},
+                        "aggregate": 6.0,
+                    }
+                },
+                "rule_version": "code-2",
+            },
+        )
+    workbook = {
+        "ad_attack_paths": {
+            "domains": [
+                {
+                    "domain": DOMAIN,
+                    "kerberoastable": 3,
+                    "pre_win2000_access": 1,
+                    "pre_win2000_access_state": "complete",
+                    "pre_win2000_access_unknown": 0,
+                    "pre_win2000_access_run_status": "1",
+                    "acl_principal_members": 2,
+                    "acl_principal_members_unknown": 1,
+                    "acl_principal_members_truncated": True,
+                    "tier0_acl_exposure_unknown": 0,
+                }
+            ]
+        },
+        "external_internal_grades": {"iam": {"ad_attack_paths": grade, "total": 6.0, "grade": "F", "iam_grade": "F"}},
+        "report_card": {"iam": "F", "overall": "F", "iam_grade": "F", "overall_grade": "F"},
+        "grades": {"iam": "F", "overall_grade": "F"},
+    }
+    if manual is not None:
+        workbook["report_card_manual"] = manual
+    return workbook
+
+
+class StaleProjectionViewTests(TestCase):
+    """What a reader is given when values of earlier rules could not be worked out again (review CW-AD-02, round 3)."""
+
+    RESPONSES = {
+        "ad_attack_paths": {
+            "pre_win2000_access_risk_string": "High",
+            "tier0_acl_exposure_risk_string": "High",
+            "tier0_acl_exposure_risk_string_rt": "<p>High</p>",
+            "kerberoastable_risk_string": "Low",
+        }
+    }
+
+    def withhold(self, workbook, manual_grades=None):
+        return aap.withhold_stale_attack_paths(workbook, self.RESPONSES, {}, manual_grades=manual_grades)
+
+    def test_the_computed_aggregate_risk_and_the_grades_that_follow_it_are_withheld(self):
+        from ghostwriter.rolodex.risk import build_project_risk_summary
+
+        stored = stale_view_workbook(manual=[])
+        kept = json.loads(json.dumps(stored))
+        workbook, responses, _cap = self.withhold(stored)
+        entry = workbook["ad_attack_paths"]["domains"][0]
+        self.assertEqual((entry["pre_win2000_access"], entry["pre_win2000_access_state"]), (None, "not available"))
+        for key in ("pre_win2000_access_unknown", "pre_win2000_access_run_status", "acl_principal_members_unknown"):
+            self.assertIsNone(entry[key], key)
+        self.assertIsNone(entry["acl_principal_members_truncated"])
+        # Unrelated evidence is kept.
+        self.assertEqual((entry["kerberoastable"], entry["tier0_acl_exposure_unknown"]), (3, 0))
+        iam = workbook["external_internal_grades"]["iam"]
+        grade = iam["ad_attack_paths"]
+        self.assertEqual((grade["score"], grade["risk"]), (None, None))
+        self.assertTrue(grade[aap.PROJECTION_WITHHELD_KEY])
+        self.assertEqual(grade["metric_scores"]["kerberoastable"], 2)
+        self.assertEqual({grade["metric_scores"][metric] for metric in aap.STALE_PROJECTION_METRICS}, {None})
+        self.assertEqual((iam["total"], iam["grade"], iam["iam_grade"]), (None, None, None))
+        self.assertEqual(
+            workbook["report_card"], {"iam": None, "overall": None, "iam_grade": None, "overall_grade": None}
+        )
+        self.assertEqual(workbook["grades"], {"iam": None, "overall_grade": None})
+        section = responses["ad_attack_paths"]
+        self.assertEqual(section["tier0_acl_exposure_risk_string"], "")
+        self.assertNotIn("tier0_acl_exposure_risk_string_rt", section)
+        self.assertEqual(section["kerberoastable_risk_string"], "Low")
+        self.assertEqual(build_project_risk_summary(stored).get("ad_attack_paths"), "High")
+        self.assertNotIn("ad_attack_paths", build_project_risk_summary(workbook))
+        self.assertEqual(stored, kept)
+
+    def test_a_computed_ca_score_its_details_and_explanations_are_withheld(self):
+        workbook, _responses, _cap = self.withhold(stale_view_workbook(source="computed", manual=[]))
+        grade = workbook["external_internal_grades"]["iam"]["ad_attack_paths"]
+        self.assertEqual((grade["score"], grade["computed_score"], grade["risk"]), (None, None, None))
+        self.assertEqual(grade["score_source"], "computed")
+        domain = grade["details"]["domains"][DOMAIN]
+        self.assertIsNone(domain["aggregate"])
+        self.assertEqual(domain["metric_scores"]["kerberoastable"], 2)
+        self.assertEqual({domain["metric_scores"][metric] for metric in aap.STALE_PROJECTION_METRICS}, {None})
+        self.assertEqual(grade["explanations"]["pre_win2000_access"], "not available")
+        self.assertEqual(grade["explanations"]["kerberoastable"], "3 found, score 2")
+        self.assertIsNone(workbook["external_internal_grades"]["iam"]["total"])
+
+    def test_an_analysts_score_is_kept_with_where_it_came_from(self):
+        for source in ("override", "typed"):
+            with self.subTest(source=source):
+                stored = stale_view_workbook(source=source, manual=[])
+                stored["external_internal_grades"]["iam"]["ad_attack_paths"]["override_reason"] = "Checked by hand"
+                workbook, _responses, _cap = self.withhold(stored)
+                iam = workbook["external_internal_grades"]["iam"]
+                grade = iam["ad_attack_paths"]
+                self.assertEqual((grade["score"], grade["risk"], grade["score_source"]), (6.0, "High", source))
+                self.assertEqual(grade["override_reason"], "Checked by hand")
+                self.assertIsNone(grade["computed_score"])
+                self.assertIsNone(grade["metric_scores"]["pre_win2000_access"])
+                # The area's total rests on the analyst's score, not on the withheld values.
+                self.assertEqual((iam["total"], iam["grade"]), (6.0, "F"))
+                self.assertEqual(workbook["report_card"]["iam"], "F")
+
+    def test_a_grade_set_by_hand_is_kept(self):
+        workbook, _responses, _cap = self.withhold(stale_view_workbook(manual=["iam"]))
+        self.assertEqual(workbook["report_card"]["iam"], "F")
+        self.assertEqual(workbook["report_card"]["iam_grade"], "F")
+        self.assertIsNone(workbook["report_card"]["overall"])
+        self.assertIsNone(workbook["report_card"]["overall_grade"])
+
+    def test_a_workbook_that_records_no_hand_set_grades_is_judged_from_its_scores(self):
+        from ghostwriter.rolodex import benchmark_results
+
+        project = ProjectFactory()
+        stored = stale_view_workbook()
+        # Differs from the grade stored with the area's total: set by hand.
+        stored["report_card"]["iam"] = "B"
+        workbook = benchmark_results.withheld_attack_paths(project, stored, {}, {})[0]
+        self.assertEqual(workbook["report_card"]["iam"], "B")
+        self.assertIsNone(workbook["external_internal_grades"]["iam"]["total"])
+
+
+class CaProjectionWithholdingTests(DeferredUploadCase):
+    """A CA project's computed Attack Paths score, its details and the IAM grade, when a refresh fails."""
+
+    def setUp(self):
+        super().setUp()
+        from ghostwriter.rolodex.tests.test_ca_followup import ca_project
+
+        self.project = ca_project()
+        self.url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+
+    def make_stale(self, **grade_changes):
+        project = Project.objects.get(pk=self.project.pk)
+        artifacts = dict(project.data_artifacts)
+        artifacts.pop(aap.AAP_PROJECTION_KEY, None)
+        workbook = json.loads(json.dumps(project.workbook_data))
+        workbook["external_internal_grades"]["iam"]["ad_attack_paths"].update(grade_changes)
+        Project.objects.filter(pk=project.pk).update(data_artifacts=artifacts, workbook_data=workbook)
+        return Project.objects.get(pk=project.pk)
+
+    def serialized_while_busy(self, project):
+        with mock.patch.object(Project, "lock_for_data_update", side_effect=ProjectBusyError("x")):
+            return ProjectSerializer(project).data
+
+    def test_the_computed_score_and_its_details_are_withheld_and_an_override_is_kept(self):
+        self.assertTrue(Project.objects.get(pk=self.project.pk).is_ca_model)
+        self.upload_all()
+        grade = self.grade()
+        self.assertEqual(grade["score_source"], "computed")
+        self.assertIsNotNone(grade["computed_score"])
+        self.assertIn(DOMAIN, grade["details"]["domains"])
+
+        data = self.serialized_while_busy(self.make_stale())
+        iam = data["workbook_data"]["external_internal_grades"]["iam"]
+        withheld = iam["ad_attack_paths"]
+        self.assertEqual((withheld["score"], withheld["computed_score"], withheld["risk"]), (None, None, None))
+        domain = withheld["details"]["domains"][DOMAIN]
+        self.assertEqual({domain["metric_scores"][metric] for metric in aap.STALE_PROJECTION_METRICS}, {None})
+        self.assertEqual(withheld["explanations"]["tier0_acl_exposure"], "not available")
+        self.assertIsNone(iam["total"])
+        self.assertNotIn("ad_attack_paths", data["risks"])
+
+        data = self.serialized_while_busy(
+            self.make_stale(score=3.0, risk="Medium", score_source="override", override_reason="Checked by hand")
+        )
+        kept = data["workbook_data"]["external_internal_grades"]["iam"]["ad_attack_paths"]
+        self.assertEqual(
+            (kept["score"], kept["score_source"], kept["override_reason"]), (3.0, "override", "Checked by hand")
+        )
+        self.assertIsNone(kept["computed_score"])
+        self.assertTrue(kept[aap.PROJECTION_WITHHELD_KEY])
 
 
 class AiReviewInputTests(TestCase):

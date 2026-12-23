@@ -165,6 +165,30 @@ def current_grade(workbook: Mapping[str, Any], key: str) -> Optional[str]:
     return legacy_grade(workbook, key)
 
 
+def withhold_grade(workbook: MutableMapping[str, Any], key: str) -> None:
+    """Empty ``key``'s grade in ``workbook``: its report card entry and every older name it is kept under.
+
+    For a copy made to be read, never stored, when what the grade follows
+    could not be worked out (``ad_attack_paths_scoring``'s withheld
+    projection). The other grades and their names are left as they are.
+    Nested dictionaries are changed in place: give a deep copy.
+    """
+
+    report_card = workbook.get("report_card")
+    if isinstance(report_card, MutableMapping):
+        report_card[key] = None
+    else:
+        workbook["report_card"] = {key: None}
+    alias = alias_of(key)
+    for holder, holds_own_name in _alias_holders(workbook):
+        if not isinstance(holder, MutableMapping):
+            continue
+        names = (alias, key) if holds_own_name else (alias,)
+        for name in names:
+            if name in holder and not isinstance(holder[name], (Mapping, list)):
+                holder[name] = None
+
+
 def adopt_legacy_grades(workbook: MutableMapping[str, Any]) -> bool:
     """Write into the report card each grade a workbook with no list holds only under an older name.
 

@@ -2559,12 +2559,19 @@ class Project(models.Model):
             # _persist_generated_workbook instead of embedded as base64 (see
             # _render_firewall_metrics_workbook_to_tempfile, data_parsers.py),
             # the same storage modernization Nexpose already went through.
-            artifacts["firewall_metrics"] = {
+            compact_firewall_metrics = {
                 "summary": firewall_metrics_payload.get("summary"),
                 "devices": firewall_metrics_payload.get("devices"),
                 "xlsx": firewall_metrics_payload.get("xlsx"),
                 "xlsx_filename": firewall_metrics_payload.get("xlsx_filename"),
             }
+            # Whether the workbook is the current renderer's, or could not be made or stored,
+            # goes with it: without these a workbook stored a moment ago reads as an older one
+            # and is refused, and one that failed reads as nothing (review CW-SC-01).
+            for marker in ("xlsx_renderer", "xlsx_pending"):
+                if marker in firewall_metrics_payload:
+                    compact_firewall_metrics[marker] = firewall_metrics_payload[marker]
+            artifacts["firewall_metrics"] = compact_firewall_metrics
 
         def _is_explicit_no(value: Any) -> bool:
             if isinstance(value, bool):

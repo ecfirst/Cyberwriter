@@ -40,12 +40,7 @@ from ghostwriter.reporting.models import (
     RiskScoreRangeMapping,
     Severity,
 )
-from ghostwriter.rolodex.ad_attack_paths_scoring import (
-    AAP_PROJECTION_KEY,
-    ATTACK_PATHS_METRIC_KEYS,
-    attack_paths_projection_current,
-    withhold_deferred_values,
-)
+from ghostwriter.rolodex.ad_attack_paths_scoring import AAP_PROJECTION_KEY, ATTACK_PATHS_METRIC_KEYS
 from ghostwriter.rolodex.ca_report_context import build_ca_report_context
 from ghostwriter.rolodex.data_parsers import (
     build_ad_risk_contrib,
@@ -794,7 +789,8 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         # project and worked out from rows kept elsewhere. Where the rows
         # have moved on since (an upgrade, most of all), they are worked
         # out again before anything here reads them.
-        benchmark_counts_stale = not benchmark_results.refresh_projection(instance)
+        projections = benchmark_results.refresh_projections(instance)
+        benchmark_counts_stale = not projections.benchmark
         data = super().to_representation(instance)
         if isinstance(data.get("data_artifacts"), dict):
             data["data_artifacts"] = normalize_nexpose_artifacts_map(data["data_artifacts"])
@@ -859,22 +855,33 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             if isinstance(password_section, dict):
                 data["data_responses"]["password"] = scope_password_summary(password_section, False)
         # Attack-path values worked out by earlier rules, which the refresh above could not
-        # work out again: the deferred checks' values are withheld, never shown as current.
-        if not attack_paths_projection_current(instance):
-            data["workbook_data"], data["data_responses"], data["cap"] = withhold_deferred_values(
-                data.get("workbook_data"), data.get("data_responses"), data.get("cap")
+        # work out again: withheld, with everything worked out from them (the option's
+        # score and risk, the IAM total, the grades that follow it), never shown as current.
+        # The risks and the Express findings below read the same copies (review CW-AD-02).
+        attack_paths_withheld = not projections.attack_paths
+        if attack_paths_withheld:
+            data["workbook_data"], data["data_responses"], data["cap"] = benchmark_results.withheld_attack_paths(
+                instance, data.get("workbook_data"), data.get("data_responses"), data.get("cap")
             )
+            # The project's own values, withheld the same way, for what reads them whole.
+            withheld_workbook, _responses, withheld_cap = benchmark_results.withheld_attack_paths(instance)
         self._apply_share_path_masking(data)
         self._apply_dns_report_values(data)
         self._apply_sample_buckets(data)
         # Profile, Depth and Size values (spec 5.8). Present on every project.
-        data.update(build_ca_report_context(instance))
+        if attack_paths_withheld:
+            data.update(build_ca_report_context(instance, workbook=withheld_workbook, cap=withheld_cap))
+        else:
+            data.update(build_ca_report_context(instance))
         # The risks the project's workbook and scope give now. The stored
         # ``risks`` is what the last save worked out, and that save may have
         # been made by an older version: a report never reads it.
-        current_risks = getattr(instance, "current_risks", None)
-        if callable(current_risks):
-            data["risks"] = dict(current_risks())
+        if attack_paths_withheld:
+            data["risks"] = dict(instance.build_risk_summary(withheld_workbook))
+        else:
+            current_risks = getattr(instance, "current_risks", None)
+            if callable(current_risks):
+                data["risks"] = dict(current_risks())
         # The same for a grade kept under an older name: once the workbook
         # records which grades were set by hand, the report card's entry is
         # the grade, and an older name never says anything else. A workbook

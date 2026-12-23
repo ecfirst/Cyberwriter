@@ -101,7 +101,7 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 # Django Imports
 from django.conf import settings
@@ -3508,43 +3508,122 @@ def withheld_projection(project: Any, workbook: Any = None, artifacts: Any = Non
     return workbook, artifacts
 
 
-def refresh_projection(project: Any) -> bool:
-    """Work the project's stored counts out again where the rows have moved on. Returns whether they are current.
+class ProjectionStatus(NamedTuple):
+    """Whether each of a project's stored projections is current, as :func:`refresh_projections` left it."""
 
-    Called before the stored counts are read for a person or a report: by
-    the project page, the report's data, the AI review and the list of
-    missing evidence. Where the counts are current this is three small
-    queries. Where they are not, the project's data lock is taken, the
-    counts are worked out from the rows as every change to the rows does
-    it, and ``project`` holds them afterwards. Nothing an analyst typed or
-    decided is changed by that: it is the same rebuild.
+    benchmark: bool
+    attack_paths: bool
+
+    @property
+    def current(self) -> bool:
+        return self.benchmark and self.attack_paths
+
+
+# The fields the rebuild writes: what a failed refresh may have left on the project unsaved.
+_REBUILT_FIELDS = ("data_artifacts", "data_responses", "cap", "workbook_data")
+
+
+def _projection_status(project: Any) -> ProjectionStatus:
+    from ghostwriter.rolodex.ad_attack_paths_scoring import attack_paths_projection_current
+
+    return ProjectionStatus(projection_current(project), attack_paths_projection_current(project))
+
+
+def refresh_projections(project: Any) -> ProjectionStatus:
+    """Work the project's stored projections out again where they are not current, and say whether each now is.
+
+    Two projections are kept with a project and read by the project page,
+    the report's data, the AI review and the list of missing evidence: the
+    counts of the cloud benchmark results (current while the rows have not
+    moved on) and the attack-path values (current while they were worked out
+    by the rules of now, ``ad_attack_paths_scoring.AAP_PROJECTION_VERSION``).
+    Where both are current this is three small queries. Where either is not,
+    the project's data lock is taken and the same rebuild every change to the
+    evidence runs works both out again; ``project`` holds them afterwards.
+    Nothing an analyst typed or decided is changed by that.
+
+    Each status says whether that projection is current *as stored*. When
+    the lock is not free in time or the rebuild fails, nothing it worked out
+    was stored: the project's data is read back as it is stored, so values
+    the failed rebuild left on it are not taken for current ones, and the
+    next read tries again. The caller then leaves what is not current out
+    and says so (``withheld_projection``, ``withheld_attack_paths``).
+    """
+
+    before = _projection_status(project)
+    if before.current:
+        return before
+    try:
+        with transaction.atomic():
+            project.lock_for_data_update()
+            if not _projection_status(project).current:
+                project.rebuild_data_artifacts(changed_file_ids=set())
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: an error's text can hold a row's text.
+        logger.error("Stored projections of project %s could not be refreshed: %s", project.pk, type(exc).__name__)
+        try:
+            project.refresh_from_db(fields=list(_REBUILT_FIELDS))
+        except Exception as reload_exc:  # pylint: disable=broad-except
+            logger.error("Project %s could not be read back: %s", project.pk, type(reload_exc).__name__)
+            return ProjectionStatus(False, False)
+        return _projection_status(project)
+    return _projection_status(project)
+
+
+def refresh_projection(project: Any) -> bool:
+    """Bring the project's stored projections up to date; return whether its benchmark counts are current.
+
+    See :func:`refresh_projections`.
 
     ``False`` means the counts could not be brought up to date (the lock
     was not free in time, or the rebuild failed). The caller then leaves
     them out and says so (``scope_cloud_config(..., stale=True)``): a count
-    worked out before the rows changed is not shown as the count.
+    worked out before the rows changed is not shown as the count. A reader
+    of the attack-path values calls :func:`refresh_projections` for its
+    status as well.
     """
 
-    # The attack-path values are worked out by the same rebuild: a project whose stored
-    # values come from earlier rules is brought up to date here too, whatever its kind
-    # (review CW-AD-02). Readers check them with ``attack_paths_projection_current``.
-    from ghostwriter.rolodex.ad_attack_paths_scoring import attack_paths_projection_current
+    return refresh_projections(project).benchmark
 
-    def current() -> bool:
-        return projection_current(project) and attack_paths_projection_current(project)
 
-    if current():
-        return True
-    try:
-        with transaction.atomic():
-            project.lock_for_data_update()
-            if not current():
-                project.rebuild_data_artifacts(changed_file_ids=set())
-    except Exception as exc:  # pylint: disable=broad-except
-        # Named by its kind only: an error's text can hold a row's text.
-        logger.error("Benchmark counts of project %s could not be refreshed: %s", project.pk, type(exc).__name__)
-        return False
-    return projection_current(project)
+def withheld_attack_paths(project: Any, workbook: Any = None, responses: Any = None, cap: Any = None) -> Tuple:
+    """Return copies of the workbook data, report responses and CAP without the attack-path values of earlier rules.
+
+    For a request on which :func:`refresh_projections` says the attack-path
+    projection is not current. ``ad_attack_paths_scoring.withhold_stale_attack_paths``
+    says what is left out; here the report card grades the analyst set by
+    hand are found, for a workbook saved before it recorded them, so those
+    are kept. Each argument defaults to the project's own. Nothing stored is
+    changed.
+    """
+
+    from ghostwriter.reporting.models import RiskScoreRangeMapping
+    from ghostwriter.rolodex.ad_attack_paths_scoring import withhold_stale_attack_paths
+    from ghostwriter.rolodex.models import normalize_project_scoping
+    from ghostwriter.rolodex.report_card_grades import REPORT_CARD_MANUAL_KEY, has_provenance
+    from ghostwriter.rolodex.workbook_entry import _normalize_score_map, manual_report_card_grades
+
+    workbook = getattr(project, "workbook_data", None) if workbook is None else workbook
+    responses = getattr(project, "data_responses", None) if responses is None else responses
+    cap = getattr(project, "cap", None) if cap is None else cap
+    manual = None
+    if isinstance(workbook, Mapping):
+        if has_provenance(workbook):
+            manual = set(workbook[REPORT_CARD_MANUAL_KEY])
+        else:
+            try:
+                risk_score_map = _normalize_score_map(RiskScoreRangeMapping.get_risk_score_map())
+                scoping = normalize_project_scoping(getattr(project, "scoping", {}))
+                manual = manual_report_card_grades(workbook, risk_score_map, [scoping])[0]
+            except Exception as exc:  # pylint: disable=broad-except
+                # Whether a grade was set by hand cannot be told. In a copy that is only read,
+                # a grade shown as not available is the lesser harm than a stale one shown as
+                # current: nothing stored is changed either way.
+                logger.error(
+                    "Report card grades of project %s could not be judged: %s", project.pk, type(exc).__name__
+                )
+                manual = set()
+    return withhold_stale_attack_paths(workbook, responses, cap, manual_grades=manual)
 
 
 def runs_of(project: Any, platform: str) -> List[str]:

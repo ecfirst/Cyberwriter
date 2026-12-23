@@ -5165,8 +5165,10 @@ def _record_stored_workbook(payload: Dict[str, Any], xlsx_info: Optional[Dict[st
     """Note on a metrics payload whether its workbook was stored (review finding CW-SC-01).
 
     Only a stored workbook is marked as written by the current renderer. One
-    that was made and could not be stored is marked pending: the next
-    rebuild makes it again, even one that changes no file.
+    that could not be made (the renderer failed: ``xlsx_info`` is ``None``
+    with no file) or could not be stored is marked pending, with nothing
+    that says otherwise left on it: the next rebuild makes it again, even
+    one that changes no file, and nothing older is served meanwhile.
     """
 
     if xlsx_info:
@@ -5174,40 +5176,78 @@ def _record_stored_workbook(payload: Dict[str, Any], xlsx_info: Optional[Dict[st
         payload["xlsx_renderer"] = SCANNER_WORKBOOK_RENDERER
         payload.pop("xlsx_pending", None)
     else:
+        for key in ("xlsx", "xlsx_base64", "xlsx_renderer"):
+            payload.pop(key, None)
         payload["xlsx_pending"] = True
+
+
+SCANNER_WORKBOOK_STALE = "stale"
+SCANNER_WORKBOOK_PENDING = "pending"
+SCANNER_WORKBOOK_MISSING = "missing"
+
+
+def scanner_workbook_problem(project: Any, payload: Any) -> Optional[str]:
+    """Say why a scanner metrics payload's generated workbook cannot be delivered, or ``None`` when it can.
+
+    ``stale``: written by an older renderer. ``pending``: it could not be
+    made or stored. ``missing``: the payload names a stored file that is
+    gone (its row or its bytes), or holds no workbook at all although every
+    payload with findings is made with one: that is how an earlier version
+    left a workbook that failed, marked current with nothing stored (review
+    CW-SC-01). An empty payload (no findings) needs no workbook. Nothing is
+    parsed: one query and a storage check at most.
+    """
+
+    if not isinstance(payload, Mapping) or not payload:
+        return None
+    if scanner_workbook_stale(payload):
+        return SCANNER_WORKBOOK_STALE
+    if payload.get("xlsx_pending"):
+        return SCANNER_WORKBOOK_PENDING
+    xlsx_ref = payload.get("xlsx")
+    if isinstance(xlsx_ref, Mapping) and xlsx_ref.get("artifact_file_id"):
+        artifact_file = (
+            apps.get_model("rolodex", "ProjectArtifactFile")
+            .objects.filter(project=project, pk=xlsx_ref["artifact_file_id"])
+            .first()
+        )
+        if artifact_file is None or not artifact_file.file:
+            return SCANNER_WORKBOOK_MISSING
+        try:
+            exists = artifact_file.file.storage.exists(artifact_file.file.name)
+        except Exception:  # pylint: disable=broad-except
+            exists = False
+        return None if exists else SCANNER_WORKBOOK_MISSING
+    if payload.get("xlsx_base64"):
+        return None
+    return SCANNER_WORKBOOK_MISSING
 
 
 def scanner_workbook_needs_rebuild(project: Any, payload: Any) -> bool:
     """Say whether a Nexpose metrics payload's workbook has to be made again on the next rebuild.
 
-    It does when it was written by an older renderer, when it was made and
-    could not be stored, or when the stored file it names is gone. A payload
-    with no workbook for any other reason (none could be made) is left as it
-    is, so a costly file is not parsed again on every save.
+    Whenever it cannot be delivered (:func:`scanner_workbook_problem`). A
+    healthy workbook, or a payload with nothing to report, is left as it is,
+    so a costly file is not parsed again on every save.
     """
 
-    if not isinstance(payload, Mapping):
-        return False
-    if scanner_workbook_stale(payload) or payload.get("xlsx_pending"):
-        return True
-    xlsx_ref = payload.get("xlsx")
-    if not isinstance(xlsx_ref, Mapping) or not xlsx_ref.get("artifact_file_id"):
-        return False
-    artifact_file = (
-        apps.get_model("rolodex", "ProjectArtifactFile")
-        .objects.filter(project=project, pk=xlsx_ref["artifact_file_id"])
-        .first()
-    )
-    if artifact_file is None or not artifact_file.file:
-        return True
-    try:
-        return not artifact_file.file.storage.exists(artifact_file.file.name)
-    except Exception:  # pylint: disable=broad-except
-        return True
+    return scanner_workbook_problem(project, payload) is not None
+
+
+SCANNER_WORKBOOK_CHECKLIST_REASONS = {
+    SCANNER_WORKBOOK_STALE: "the stored one predates the current format and is not delivered",
+    SCANNER_WORKBOOK_PENDING: "it could not be made or stored the last time",
+    SCANNER_WORKBOOK_MISSING: "the stored one cannot be found",
+}
+
+
+MISSING_SCANNER_WORKBOOK_MESSAGE = (
+    "The {label} workbook cannot be found in storage. Save the Workbook tab to make it again, then download it."
+)
 
 
 PENDING_SCANNER_WORKBOOK_MESSAGE = (
-    "The {label} workbook was made but could not be stored. Save the Workbook tab to make it again, then download it."
+    "The {label} workbook could not be made or stored. Save the Workbook tab to make it again, then download it."
 )
 
 
@@ -5572,8 +5612,9 @@ def _render_nexpose_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Opt
         except OSError:  # pragma: no cover - best-effort cleanup
             pass
         raise
-    except Exception:
-        logger.exception("Failed to render Nexpose metrics workbook")
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: a traceback or message can quote a scanner cell.
+        logger.error("Failed to render Nexpose metrics workbook: %s", type(exc).__name__)
         try:
             workbook.close()
         except Exception:  # pragma: no cover - best-effort cleanup
@@ -6034,8 +6075,9 @@ def _render_firewall_metrics_workbook_to_tempfile(metrics: Dict[str, Any]) -> Op
         except OSError:  # pragma: no cover - best-effort cleanup
             pass
         raise
-    except Exception:
-        logger.exception("Failed to render firewall metrics workbook")
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: a traceback or message can quote a scanner cell.
+        logger.error("Failed to render firewall metrics workbook: %s", type(exc).__name__)
         try:
             workbook.close()
         except Exception:  # pragma: no cover - best-effort cleanup
@@ -7310,6 +7352,7 @@ def build_project_artifacts(
             if metrics_key:
                 metrics_payload = _build_nexpose_metrics_payload(combined_findings)
                 xlsx_temp_path = metrics_payload.pop("_xlsx_temp_path", None)
+                xlsx_info = None
                 if xlsx_temp_path:
                     xlsx_info = _persist_generated_workbook(
                         project,
@@ -7317,7 +7360,8 @@ def build_project_artifacts(
                         xlsx_temp_path,
                         metrics_payload.get("xlsx_filename") or "nexpose_data.xlsx",
                     )
-                    _record_stored_workbook(metrics_payload, xlsx_info)
+                # A workbook the renderer could not make is retried like one that could not be stored.
+                _record_stored_workbook(metrics_payload, xlsx_info)
                 artifacts[metrics_key] = metrics_payload
         else:
             requirement_slug = (data_file.requirement_slug or "").strip()
@@ -7392,6 +7436,7 @@ def build_project_artifacts(
     if firewall_entries:
         firewall_metrics_payload = _build_firewall_metrics_payload(firewall_entries)
         firewall_xlsx_temp_path = firewall_metrics_payload.pop("_xlsx_temp_path", None)
+        firewall_xlsx_info = None
         if firewall_xlsx_temp_path:
             firewall_xlsx_info = _persist_generated_workbook(
                 project,
@@ -7399,7 +7444,7 @@ def build_project_artifacts(
                 firewall_xlsx_temp_path,
                 firewall_metrics_payload.get("xlsx_filename") or "firewall_data.xlsx",
             )
-            _record_stored_workbook(firewall_metrics_payload, firewall_xlsx_info)
+        _record_stored_workbook(firewall_metrics_payload, firewall_xlsx_info)
         artifacts["firewall_metrics"] = firewall_metrics_payload
         artifacts["firewall_vulnerabilities"] = _summarize_firewall_vulnerabilities(
             firewall_entries
