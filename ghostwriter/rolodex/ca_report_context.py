@@ -60,9 +60,21 @@ BACKUP_NOT_ASSESSED = ca_scope_rules.BACKUP_EVIDENCE_NOT_ASSESSED
 
 
 def empty_internal_coverage() -> Dict[str, Any]:
-    """The shape of ``internal_coverage``. Its counts arrive with sample selection (7.2)."""
+    """The shape of ``internal_coverage``. Its counts arrive with sample selection (7.2).
 
-    return {"hosts_discovered": None, "hosts_scanned": None, "selection": "", "exclusions": []}
+    ``ad_comparison`` holds the counts of the Nexpose and Active Directory
+    comparison files, and ``ad_comparison_text`` the sentence for the
+    coverage statement (CA collection additions spec C.4); empty with no file.
+    """
+
+    return {
+        "hosts_discovered": None,
+        "hosts_scanned": None,
+        "selection": "",
+        "exclusions": [],
+        "ad_comparison": None,
+        "ad_comparison_text": "",
+    }
 
 
 def empty_ca_report_context() -> Dict[str, Any]:
@@ -164,6 +176,56 @@ def _sample_coverage(project, selection: str) -> Dict[str, Any]:
     return coverage
 
 
+def _plural(count: int, word: str, plural: str = "") -> str:
+    return f"{count} {word if count == 1 else (plural or word + 's')}"
+
+
+def ad_comparison_sentence(counts: Dict[str, Any]) -> str:
+    """The coverage statement's sentence on discovery against Active Directory."""
+
+    matched, missed, windows = counts["matched"], counts["ad_only_active"], counts["nexpose_only_windows"]
+    active = matched + missed
+    if active:
+        first = (
+            f"Discovery found {matched} of the {_plural(active, 'active computer')} in Active Directory, "
+            f"and did not find {missed}."
+        )
+    else:
+        first = "Active Directory listed no active computers to compare with discovery."
+    if windows == 0:
+        second = "Every Windows host discovery found is in Active Directory."
+    elif windows == 1:
+        second = "Of the Windows hosts discovery found, one is not in Active Directory."
+    else:
+        second = f"Of the Windows hosts discovery found, {windows} are not in Active Directory."
+    return f"{first} {second}"
+
+
+def _ad_comparison_coverage(project) -> Dict[str, Any]:
+    """Return the comparison counts and sentence, while Active Directory is in scope and a file is held.
+
+    Only the counts: the files' rows are the analyst's, and are not listed in the report.
+    """
+
+    from ghostwriter.rolodex.models import normalize_project_scoping
+    from ghostwriter.rolodex.workbook import scoping_option_selected
+
+    if not scoping_option_selected(normalize_project_scoping(getattr(project, "scoping", {})), "iam", "ad"):
+        return {}
+    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
+    area = workbook.get("internal_nexpose")
+    stored = area.get("ad_comparison") if isinstance(area, dict) else None
+    if not isinstance(stored, dict):
+        return {}
+    keys = ("matched", "ad_only_active", "nexpose_only_windows", "no_name")
+    counts: Dict[str, Any] = {key: whole_number(stored.get(key)) for key in keys}
+    if any(value is None for value in counts.values()):
+        return {}
+    share = stored.get("ad_only_active_pct")
+    counts["ad_only_active_pct"] = share if isinstance(share, (int, float)) and not isinstance(share, bool) else None
+    return {"ad_comparison": counts, "ad_comparison_text": ad_comparison_sentence(counts)}
+
+
 def _full_scan_hosts(project) -> Optional[int]:
     """Return the hosts a full scan covered: the access report's three counts, else the typed number.
 
@@ -237,6 +299,7 @@ def build_ca_report_context(project, *, workbook: Any = None, cap: Any = None) -
         coverage.update(_sample_coverage(project, coverage["selection"]))
         if coverage["selection"] == "full" and coverage.get("hosts_scanned") is None:
             coverage["hosts_scanned"] = _full_scan_hosts(project)
+    coverage.update(_ad_comparison_coverage(project))
     context[KEY_INTERNAL_COVERAGE] = coverage
 
     # From the items in scope, not the depth: an adjustment can add the

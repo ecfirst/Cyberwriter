@@ -38,6 +38,9 @@ _VALIDATION_COUNTS = frozenset(
     }
 )
 
+# Worked out from the Nexpose and Active Directory comparison files.
+_AD_COMPARISON_COUNTS = frozenset({"matched", "ad_only_active", "nexpose_only_windows", "no_name"})
+
 COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
     (
         ("osint",),
@@ -70,6 +73,8 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
         ),
     ),
     (("internal_nexpose", "sample"), frozenset({"hosts_selected"})),
+    (("internal_nexpose", "ad_comparison"), _AD_COMPARISON_COUNTS),
+    (("internal_nexpose", "ad_comparison", "sites", "[]"), _AD_COMPARISON_COUNTS),
     (("iot_iomt_nexpose",), frozenset({"devices_scanned"})),
     (
         ("firewall",),

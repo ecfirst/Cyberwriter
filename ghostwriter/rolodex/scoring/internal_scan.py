@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
 from ghostwriter.rolodex.scoring import validation_results
@@ -97,6 +97,44 @@ SAMPLE_EXCLUSIONS = UploadSpec(
 )
 # The assessor's ``<site>_Validation.csv``, one per Nexpose site (CA collection additions spec, Part A).
 VALIDATION = validation_results.validation_spec("validation_results", "internal_validation", scope="site")
+
+# Discovery's hosts against the computers in Active Directory, one ``<site>_Nexpose-AD-Diff.csv`` per
+# Nexpose site (CA collection additions spec, Part C). It is the analyst's working evidence, so its rows
+# are not sent to the client. Its control shows only while Active Directory is in scope.
+AD_GROUPS: Tuple[str, ...] = (
+    "Matched",
+    "AD only, active",
+    "AD only, stale",
+    "Nexpose only, Windows",
+    "Nexpose only, other",
+    "No name",
+)
+AD_COMPARISON = UploadSpec(
+    key="ad_comparison",
+    label="Nexpose hosts against Active Directory",
+    artifact_key="internal_ad_comparison",
+    required_headers=("Name", "Group"),
+    optional_headers=("IP", "OS", "ADEnabled", "ADLastLogon", "HostClass", "Note"),
+    file_hint="<site>_Nexpose-AD-Diff.csv",
+    scope="site",
+    flag="ad_in_scope",
+    client_export=False,
+    help_text="Discovery's hosts compared with the computers in Active Directory (runbook 6.5).",
+    cell_rules={"Group": CellRule("choice", AD_GROUPS, required=True)},
+    free_text_headers=("Note",),
+)
+AD_COMPARISON_KEY = "ad_comparison"
+# The groups counted, by the key each count is kept under. "AD only, stale" is reported by the AD
+# audit, and "Nexpose only, other" is no question about the domain: both are stored and not counted.
+AD_COUNTED_GROUPS: Tuple[Tuple[str, str], ...] = (
+    ("matched", "Matched"),
+    ("ad_only_active", "AD only, active"),
+    ("nexpose_only_windows", "Nexpose only, Windows"),
+    ("no_name", "No name"),
+)
+# Above this share of the active computers in Active Directory not found by discovery, the card warns
+# that part of the network may not have been reached (spec section 9, accepted 2026-12-23).
+AD_MISSED_PERCENT = 10
 
 ACCESS_REPORT = UploadSpec(
     key="access_report",
@@ -412,6 +450,59 @@ def _bucket_warnings(artifacts: Any) -> List[str]:
     ]
 
 
+def _ad_share(missed: int, matched: int) -> Optional[float]:
+    """The share of the active computers in Active Directory that discovery did not find, in per cent."""
+
+    active = matched + missed
+    return round(missed * 100 / active, 1) if active else None
+
+
+def _ad_counts(rows: Any) -> Dict[str, Any]:
+    keys = {norm(label): key for key, label in AD_COUNTED_GROUPS}
+    counts: Dict[str, Any] = {key: 0 for key, _label in AD_COUNTED_GROUPS}
+    for row in rows if isinstance(rows, list) else []:
+        key = keys.get(norm(row.get("Group"))) if isinstance(row, Mapping) else None
+        if key:
+            counts[key] += 1
+    counts["ad_only_active_pct"] = _ad_share(counts["ad_only_active"], counts["matched"])
+    return counts
+
+
+def ad_comparison(artifacts: Any, context: Mapping[str, Any]) -> Dict[str, Any]:
+    """Count each site's comparison file, and the sites together.
+
+    Every count is empty while Active Directory is out of scope or no file
+    is held, so a report never takes a figure from a test that was not run.
+    """
+
+    comparison: Dict[str, Any] = {key: None for key, _label in AD_COUNTED_GROUPS}
+    comparison.update({"ad_only_active_pct": None, "sites": []})
+    if not option_flag(context, OPTION_ID, "ad_in_scope"):
+        return comparison
+    sites = [{"site": site, **_ad_counts(rows)} for site, rows in sorted(_scoped(artifacts, AD_COMPARISON).items())]
+    if not sites:
+        return comparison
+    for key, _label in AD_COUNTED_GROUPS:
+        comparison[key] = sum(site[key] for site in sites)
+    comparison["ad_only_active_pct"] = _ad_share(comparison["ad_only_active"], comparison["matched"])
+    comparison["sites"] = sites
+    return comparison
+
+
+def ad_comparison_warning(comparison: Mapping[str, Any]) -> Optional[str]:
+    missed, matched = comparison.get("ad_only_active"), comparison.get("matched")
+    if not isinstance(missed, int) or not isinstance(matched, int):
+        return None
+    active = missed + matched
+    # Compared in whole numbers, so a share of exactly the limit does not warn.
+    if missed * 100 <= AD_MISSED_PERCENT * active:
+        return None
+    return (
+        f"Discovery did not find {missed} of the {active} active computers in Active Directory. "
+        "Part of the network may not have been reached."
+    )
+
+
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
     """Work the sampler, access and validation files into ``sample``, the counts and ``warnings``.
 
@@ -428,7 +519,11 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
             warnings.append(warning)
     validation, validation_warnings = validation_results.derive(area, artifacts, context, VALIDATION, OPTION_ID)
     warnings.extend(validation_warnings)
-    values: Dict[str, Any] = {"sample": sample, "warnings": warnings}
+    comparison = ad_comparison(artifacts, context)
+    ad_warning = ad_comparison_warning(comparison)
+    if ad_warning:
+        warnings.append(ad_warning)
+    values: Dict[str, Any] = {"sample": sample, "warnings": warnings, AD_COMPARISON_KEY: comparison}
     values.update(counts)
     values.update(validation)
     return values
@@ -541,6 +636,39 @@ CARD: Dict[str, Any] = {
             ],
         },
         *validation_results.card_sections("Confirmed exploitable vulnerabilities", site_column=True),
+        {
+            "type": "uploads",
+            "title": "Nexpose hosts against Active Directory",
+            "keys": ["ad_comparison"],
+            "flag": "ad_in_scope",
+        },
+        {
+            "type": "metrics",
+            "title": "Hosts against Active Directory, all sites",
+            "flag": "ad_in_scope",
+            "items": [
+                {"path": "ad_comparison.matched", "label": "Active computers in Active Directory that were found"},
+                {"path": "ad_comparison.ad_only_active", "label": "Active computers in Active Directory not found"},
+                {"path": "ad_comparison.ad_only_active_pct", "label": "Share not found (%)"},
+                {"path": "ad_comparison.nexpose_only_windows", "label": "Windows hosts not in the domain"},
+                {"path": "ad_comparison.no_name", "label": "Hosts with no name"},
+            ],
+        },
+        {
+            "type": "table",
+            "title": "Hosts against Active Directory by site",
+            "path": "ad_comparison.sites",
+            "flag": "ad_in_scope",
+            "empty": "No comparison files uploaded yet.",
+            "columns": [
+                {"key": "site", "label": "Site"},
+                {"key": "matched", "label": "Found"},
+                {"key": "ad_only_active", "label": "Not found"},
+                {"key": "ad_only_active_pct", "label": "Share not found (%)"},
+                {"key": "nexpose_only_windows", "label": "Windows, not in the domain"},
+                {"key": "no_name", "label": "No name"},
+            ],
+        },
     ],
 }
 
@@ -550,7 +678,7 @@ DEFINITIONS = (
         option="nexpose",
         workbook_key=WORKBOOK_KEY,
         label="Internal Nexpose",
-        uploads=(SAMPLE_SELECTION, SAMPLE_SUMMARY, SAMPLE_EXCLUSIONS, ACCESS_REPORT, VALIDATION),
+        uploads=(SAMPLE_SELECTION, SAMPLE_SUMMARY, SAMPLE_EXCLUSIONS, ACCESS_REPORT, VALIDATION, AD_COMPARISON),
         card=CARD,
         derive=derive,
         late_derive=late_derive,

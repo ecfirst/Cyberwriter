@@ -50,6 +50,13 @@ def build_scoring_context(project: Any, workbook: Any, artifacts: Any) -> Dict[s
     entra_flags = dict(_mapping(context["option_flags"].get("iam.entra_identity")))
     entra_flags["account_hygiene"] = bool(is_ca_model and iam.get("entra_identity") and not iam.get("ad"))
     context["option_flags"]["iam.entra_identity"] = entra_flags
+    # Whether the client has Active Directory, for the Internal Nexpose card's comparison of discovery
+    # with the domain (CA collection additions spec C.2). Worked out as the Entra flag above is.
+    from ghostwriter.rolodex.workbook import scoping_option_selected
+
+    nexpose_flags = dict(_mapping(context["option_flags"].get("internal.nexpose")))
+    nexpose_flags["ad_in_scope"] = bool(is_ca_model and scoping_option_selected(context["scoping"], "iam", "ad"))
+    context["option_flags"]["internal.nexpose"] = nexpose_flags
     # How many facilities the scope says have wireless to survey, read from the scope's counts so it
     # holds for a project scoped before it was read (CA collection additions spec D.5).
     if is_ca_model:

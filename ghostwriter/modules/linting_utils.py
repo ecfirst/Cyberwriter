@@ -61,6 +61,17 @@ LINTER_CONTEXT = {
             "hosts_scanned": 60,
             "selection": "sample",
             "exclusions": [{"host": "10.20.4.15", "reason": "Fragile medical device"}],
+            "ad_comparison": {
+                "matched": 180,
+                "ad_only_active": 12,
+                "nexpose_only_windows": 3,
+                "no_name": 2,
+                "ad_only_active_pct": 6.2,
+            },
+            "ad_comparison_text": (
+                "Discovery found 180 of the 192 active computers in Active Directory, and did not find 12. "
+                "Of the Windows hosts discovery found, 3 are not in Active Directory."
+            ),
         },
         "backup_evidence": "self_reported",
         "express_findings": {
