@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from ghostwriter.rolodex.scoring import validation_results
-from ghostwriter.rolodex.scoring.common import as_int, norm
+from ghostwriter.rolodex.scoring import firewall_rule_review, validation_results
+from ghostwriter.rolodex.scoring.common import SOURCE_FILE, as_int, norm
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import OptionDefinition
 
@@ -20,7 +20,7 @@ VALIDATED_ROWS_KEY = validation_results.VALIDATED_ROWS_KEY
 # card (``internal_scan``) keeps the same three fields.
 VALIDATED_ROW_FIELDS: Tuple[str, ...] = ("host", "vulnerability", "how_confirmed")
 SNMP_WRITE_RESULTS: Tuple[str, ...] = ("Confirmed", "Refused", "Not restored")
-FIREWALL_RULE_KEYS: Tuple[str, ...] = ("rules_total", "rules_no_reason", "rules_any_any")
+FIREWALL_RULE_KEYS = firewall_rule_review.TYPED_KEYS
 
 
 def _typed(area: Mapping[str, Any], keys: Tuple[str, ...]) -> Dict[str, Any]:
@@ -66,7 +66,9 @@ def derive_snmp_write(
 def derive_firewall_rules(
     area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Dict[str, Any]:
-    return _typed(area, FIREWALL_RULE_KEYS)
+    """The rule counts: from the rule review file while there is one, else as typed (``firewall_rule_review``)."""
+
+    return firewall_rule_review.derive(area, artifacts, context)
 
 
 def _is_yes(value: Any) -> bool:
@@ -205,10 +207,12 @@ PASSWORD_CARD: Dict[str, Any] = {
 
 FIREWALL_RULES_CARD: Dict[str, Any] = {
     "sections": [
+        *firewall_rule_review.CARD_SECTIONS,
         {
             "type": "fields",
             "title": "Rule review",
             "comprehensive_only": True,
+            "show_if": {"path": firewall_rule_review.SOURCE_KEY, "not_equals": SOURCE_FILE},
             "fields": [
                 {"path": "rules_total", "label": "Rules reviewed", "type": "number"},
                 {"path": "rules_no_reason", "label": "Rules with no stated business reason", "type": "number"},
@@ -260,6 +264,7 @@ FIREWALL_RULES = OptionDefinition(
     option="rules",
     workbook_key="firewall",
     label="Firewall rule review",
+    uploads=(firewall_rule_review.RULE_REVIEW,),
     card=FIREWALL_RULES_CARD,
     derive=derive_firewall_rules,
 )

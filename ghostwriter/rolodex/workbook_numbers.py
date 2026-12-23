@@ -77,10 +77,13 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
         | frozenset(
             {
                 "majority_count", "minority_count", "complexity_count", "rules_total", "rules_no_reason",
-                "rules_any_any", "os_known_exploited",
+                "rules_any_any", "os_known_exploited", "rules_total_typed", "rules_no_reason_typed",
+                "rules_any_any_typed", "rules_any_any_untrusted", "rules_reason_mismatch", "rules_too_broad",
+                "rules_disabled",
             }
         ),
     ),
+    (("firewall", "rule_review_firewalls", "[]"), frozenset({"rules_total", "rules_no_reason", "rules_any_any"})),
     (("snmp",), frozenset({"total_strings", "total_systems"})),
     (
         ("sql",),

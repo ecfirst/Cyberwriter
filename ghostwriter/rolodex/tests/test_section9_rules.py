@@ -258,7 +258,11 @@ CASES = {
     ),
     ("firewall", "configuration"): (dict(SEVERITY_CLEAN), SEVERITY_CASES_FIVE),
     ("firewall", "rules"): (
-        {"rules_total": 100, "any_any": 0, "no_reason": 0, "no_reason_pct": 0.0, "complexity_count": 0},
+        {
+            "rules_total": 100, "any_any": 0, "no_reason": 0, "no_reason_pct": 0.0, "complexity_count": 0,
+            # Counted from the rule review file only (CA collection additions B.3); no default rule reads them.
+            "rules_any_any_untrusted": 0, "rules_reason_mismatch": 0, "rules_too_broad": 0, "rules_disabled": 0,
+        },
         [
             ({"any_any": 1}, 5, 1),
             ({"no_reason_pct": 25.1, "no_reason": 26}, 4, 2),
@@ -792,7 +796,8 @@ class InputTests(TestCase):
         # A tier project may hold the complexity count typed, with no report behind it.
         self.assertEqual(rule_inputs.firewall_rules_inputs(area, {}, TIER),
                          {"rules_total": 420, "any_any": 2, "no_reason": 37, "no_reason_pct": 8.8,
-                          "complexity_count": 5})
+                          "complexity_count": 5, "rules_any_any_untrusted": None, "rules_reason_mismatch": None,
+                          "rules_too_broad": None, "rules_disabled": None})
         # Under the CA model the count comes from the report: a stored figure with no report is not used.
         self.assertIsNone(rule_inputs.firewall_rules_inputs(area, {}, CONTEXT)["complexity_count"])
         # A scope that does not read the rule review has no complexity findings to wait for.

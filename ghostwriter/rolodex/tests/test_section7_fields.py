@@ -215,9 +215,11 @@ class DefinitionShapeTests(SimpleTestCase):
         keys = self.card_keys(typed_fields.FIREWALL_RULES)
         self.assertEqual(keys, {"rules_total", "rules_no_reason", "rules_any_any"})
         self.assertNotIn("complexity_count", keys)
+        derived = typed_fields.derive_firewall_rules({"complexity_count": 4, "rules_total": 120}, {}, {})
+        self.assertNotIn("complexity_count", derived)
         self.assertEqual(
-            typed_fields.derive_firewall_rules({"complexity_count": 4, "rules_total": 120}, {}, {}),
-            {"rules_total": 120, "rules_no_reason": None, "rules_any_any": None},
+            {key: derived[key] for key in ("rules_total", "rules_no_reason", "rules_any_any", "rule_review_source")},
+            {"rules_total": 120, "rules_no_reason": None, "rules_any_any": None, "rule_review_source": "typed"},
         )
 
     def test_flags_on_the_typed_cards(self):

@@ -186,7 +186,21 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
     },
     "snmp": {"write_tested": True, "write_result": "Confirmed"},
     "password": {"admin_cracked_count": 1, "lanman_count": 0, "hashes_tested": 245},
-    "firewall": {"rules_total": 420, "rules_no_reason": 37, "rules_any_any": 2, "os_known_exploited": 1},
+    "firewall": {
+        "rules_total": 420,
+        "rules_no_reason": 37,
+        "rules_any_any": 2,
+        "os_known_exploited": 1,
+        "rules_any_any_untrusted": 1,
+        "rules_reason_mismatch": 6,
+        "rules_too_broad": 11,
+        "rules_disabled": 14,
+        "rule_review_source": "file",
+        "rule_review_firewalls": [
+            {"name": "FW-EDGE-01", "rules_total": 300, "rules_no_reason": 25, "rules_any_any": 2},
+            {"name": "FW-CORE-01", "rules_total": 120, "rules_no_reason": 12, "rules_any_any": 0},
+        ],
+    },
     "wireless": {
         "open_captive_guest_count": 1,
         "segmentation_reach": "management",

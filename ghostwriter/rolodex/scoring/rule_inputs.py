@@ -37,6 +37,7 @@ from ghostwriter.rolodex.scoring import (
     benchmarks,
     database,
     endpoint_cloud,
+    firewall_rule_review,
     internal_scan,
     typed_fields,
     wireless_extra,
@@ -1137,7 +1138,7 @@ def firewall_rules_inputs(
     area = _mapping(area)
     total, any_any = count(area.get("rules_total")), count(area.get("rules_any_any"))
     no_reason = count(area.get("rules_no_reason"))
-    # The rule review is typed. Without it there is nothing to score here.
+    # The rule review, typed or from its file. Without it there is nothing to score here.
     if _all_missing(total, any_any, no_reason):
         return None
     complexity, reason = _complexity_count(area, artifacts, context)
@@ -1148,6 +1149,8 @@ def firewall_rules_inputs(
         "no_reason_pct": _share_of(no_reason, total),
         "complexity_count": complexity,
     }
+    for name in firewall_rule_review.FILE_ONLY_KEYS:
+        values[name] = count(area.get(name))
     if reason:
         _note(values, reason)
     if no_reason is not None and total is not None and no_reason > total:
@@ -1269,6 +1272,11 @@ INPUT_NAMES: Dict[Tuple[str, str], Dict[str, str]] = {
         "no_reason": "Rules with no stated business reason",
         "no_reason_pct": "Those, as a percentage of the rules reviewed",
         "complexity_count": "Complexity findings",
+        # Counted from the rule review file only; no default rule reads them.
+        "rules_any_any_untrusted": "Any-to-any rules from an untrusted zone",
+        "rules_reason_mismatch": "Rules whose reason does not match the rule",
+        "rules_too_broad": "Rules broader than their reason needs",
+        "rules_disabled": "Rules disabled or unused",
     },
 }
 for _platform in benchmarks.PLATFORMS:

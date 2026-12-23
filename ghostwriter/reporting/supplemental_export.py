@@ -209,6 +209,8 @@ class SupplementalDocumentBuilder:
         self._append_sql_upload(files)
         self._append_uploaded_nexpose(files)
         self._append_option_uploads(files)
+        if is_ca_model:
+            self._append_firewall_rule_review(files)
         # Every name is settled here, before the benchmark workbooks are
         # written: their cells quote the names of the files beside them, so
         # no name may change after that.
@@ -370,6 +372,35 @@ class SupplementalDocumentBuilder:
                 filename = f"{self.client_name} {definition.export_label}.xlsx"
                 files[:] = [entry for entry in files if entry[0].lower() != filename.lower()]
                 files.append((filename, self._create_workbook(sheets)))
+
+    def _append_firewall_rule_review(self, files: List[Tuple[str, bytes]]) -> None:
+        """Add "Firewall Rule Review": the rules of the assessor's review that are not Justified.
+
+        CA collection additions spec B.6. It gives the client the rules to act
+        on, which the report's counts cannot: firewall, rule, source,
+        destination, service, action, the assessment and whether the rule is
+        any-to-any. The stated reason and the notes are prose and are never
+        written. Delivered only while the rule review is in scope (Firewall
+        Rules, at Comprehensive) and some rule is not Justified.
+        """
+
+        from ghostwriter.rolodex.scoring import firewall_rule_review
+        from ghostwriter.rolodex.scoring.context import build_scoring_context
+
+        if firewall_rule_review.OPTION_ID not in self._options_in_scope():
+            return
+        if not firewall_rule_review.review_allowed(
+            build_scoring_context(self.project, self.project.workbook_data, self.artifacts)
+        ):
+            return
+        rows = firewall_rule_review.client_rows(self.artifacts)
+        if not rows:
+            return
+        headers = [header for header, _column in firewall_rule_review.CLIENT_COLUMNS]
+        filename = f"{self.client_name} Firewall Rule Review.xlsx"
+        files[:] = [entry for entry in files if entry[0].lower() != filename.lower()]
+        sheet = {"name": "Rules to review", "headers": headers, "rows": rows}
+        files.append((filename, self._create_workbook([sheet])))
 
     @staticmethod
     def _client_headers(spec) -> List[str]:
