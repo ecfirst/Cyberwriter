@@ -65,6 +65,8 @@ def empty_internal_coverage() -> Dict[str, Any]:
     ``ad_comparison`` holds the counts of the Nexpose and Active Directory
     comparison files, and ``ad_comparison_text`` the sentence for the
     coverage statement (CA collection additions spec C.4); empty with no file.
+    ``full_scan`` and ``full_scan_text`` do the same for a Comprehensive's
+    build selection (Part E).
     """
 
     return {
@@ -74,6 +76,8 @@ def empty_internal_coverage() -> Dict[str, Any]:
         "exclusions": [],
         "ad_comparison": None,
         "ad_comparison_text": "",
+        "full_scan": None,
+        "full_scan_text": "",
     }
 
 
@@ -226,6 +230,69 @@ def _ad_comparison_coverage(project) -> Dict[str, Any]:
     return {"ad_comparison": counts, "ad_comparison_text": ad_comparison_sentence(counts)}
 
 
+FULL_SCAN_REPORT_KEYS = (
+    "hosts_discovered",
+    "servers_and_devices",
+    "builds",
+    "workstations_selected",
+    "unassigned_selected",
+    "reference_missing",
+)
+
+
+def full_scan_sentence(counts: Dict[str, Any]) -> str:
+    """The coverage statement's sentence for a Comprehensive's selection, as the sampler words it."""
+
+    discovered, servers = counts["hosts_discovered"], counts["servers_and_devices"]
+    builds, chosen, unassigned = counts["builds"], counts["workstations_selected"], counts["unassigned_selected"]
+    if servers == 1:
+        servers_text = "1 server or infrastructure device was"
+    else:
+        servers_text = f"{servers} servers and infrastructure devices were"
+    sentence = (
+        f"Of the {_plural(discovered, 'host')} discovery identified, {servers_text} selected for credentialed "
+        "scanning"
+    )
+    if builds:
+        sentence += (
+            f", and {_plural(chosen - unassigned, 'workstation')} across the "
+            f"{_plural(builds, 'workstation build')} the client described"
+        )
+        if unassigned:
+            sentence += f", with {unassigned} more from workstations that matched none of those builds"
+        sentence += "."
+    elif chosen:
+        sentence += f", and {_plural(chosen, 'workstation')} that matched no build the client described."
+    else:
+        sentence += ". No workstations were selected."
+    missing = counts["reference_missing"]
+    if missing:
+        sentence += f" Discovery did not find the reference machine of {_plural(missing, 'build')}."
+    return sentence
+
+
+def _stored_full_scan(project) -> Dict[str, Any]:
+    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
+    area = workbook.get("internal_nexpose")
+    stored = area.get("full_scan") if isinstance(area, dict) else None
+    return stored if isinstance(stored, dict) else {}
+
+
+def _full_selection_coverage(project) -> Dict[str, Any]:
+    """Return a Comprehensive's selection counts and sentence, once every figure is known.
+
+    The caller takes the hosts discovered from the summary files on their
+    own, for a full scan the sample gives no figure for.
+    """
+
+    stored = _stored_full_scan(project)
+    counts = {key: whole_number(stored.get(key)) for key in FULL_SCAN_REPORT_KEYS}
+    coverage: Dict[str, Any] = {}
+    if all(value is not None for value in counts.values()):
+        coverage.update({"full_scan": counts, "full_scan_text": full_scan_sentence(counts)})
+    return coverage
+
+
 def _full_scan_hosts(project) -> Optional[int]:
     """Return the hosts a full scan covered: the access report's three counts, else the typed number.
 
@@ -299,6 +366,10 @@ def build_ca_report_context(project, *, workbook: Any = None, cap: Any = None) -
         coverage.update(_sample_coverage(project, coverage["selection"]))
         if coverage["selection"] == "full" and coverage.get("hosts_scanned") is None:
             coverage["hosts_scanned"] = _full_scan_hosts(project)
+        if not is_express:
+            coverage.update(_full_selection_coverage(project))
+            if coverage["selection"] == "full" and coverage.get("hosts_discovered") is None:
+                coverage["hosts_discovered"] = whole_number(_stored_full_scan(project).get("hosts_discovered"))
     coverage.update(_ad_comparison_coverage(project))
     context[KEY_INTERNAL_COVERAGE] = coverage
 

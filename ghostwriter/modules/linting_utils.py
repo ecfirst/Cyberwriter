@@ -68,6 +68,19 @@ LINTER_CONTEXT = {
                 "no_name": 2,
                 "ad_only_active_pct": 6.2,
             },
+            "full_scan": {
+                "hosts_discovered": 412,
+                "servers_and_devices": 38,
+                "builds": 3,
+                "workstations_selected": 10,
+                "unassigned_selected": 1,
+                "reference_missing": 0,
+            },
+            "full_scan_text": (
+                "Of the 412 hosts discovery identified, 38 servers and infrastructure devices were selected for "
+                "credentialed scanning, and 9 workstations across the 3 workstation builds the client described, "
+                "with 1 more from workstations that matched none of those builds."
+            ),
             "ad_comparison_text": (
                 "Discovery found 180 of the 192 active computers in Active Directory, and did not find 12. "
                 "Of the Windows hosts discovery found, 3 are not in Active Directory."

@@ -151,10 +151,54 @@ ACCESS_REPORT = UploadSpec(
     },
 )
 
+# The Comprehensive scan's selection, one pair of files per Nexpose site (CA collection additions spec,
+# Part E; nexpose_sampler builds spec, section 7). The selection goes to the client as the Express
+# sample selection does; the summary, a text file, does not.
+UNASSIGNED_BUILD = "(unassigned)"
+BUILD_SELECTION = UploadSpec(
+    key="build_selection",
+    label="Build selection",
+    artifact_key="internal_full_selection",
+    artifact_subkey="selection",
+    required_headers=("Build", "IP", "Basis"),
+    optional_headers=("Hostname", "OS", "OSVersion", "InPool"),
+    file_hint="<site>_Build-Selection.csv",
+    scope="site",
+    comprehensive_only=True,
+    help_text="From nexpose_sampler.py at Comprehensive depth: the workstations chosen for each build.",
+    # A reference machine discovery did not find has no IP: it is listed, and it is not a target.
+    cell_rules={
+        "Build": CellRule("text", required=True),
+        "Basis": CellRule("choice", ("Reference", "Selected"), required=True),
+        "InPool": CellRule("choice", ("Yes", "No")),
+    },
+)
+FULL_SUMMARY = UploadSpec(
+    key="full_summary",
+    label="Full scan summary",
+    artifact_key="internal_full_selection",
+    artifact_subkey="summary",
+    file_hint="<site>_Full-Summary.txt",
+    fmt="text",
+    scope="site",
+    comprehensive_only=True,
+    help_text="The selection log. Gives the hosts discovered and the servers and devices selected.",
+)
+FULL_SCAN_KEY = "full_scan"
+FULL_SCAN_COUNT_KEYS: Tuple[str, ...] = (
+    "builds",
+    "workstations_selected",
+    "reference_missing",
+    "unassigned_selected",
+    "hosts_discovered",
+    "servers_and_devices",
+)
+
 # The labelled lines of the summary, lower-cased. The sampler writes the first of each.
 _DISCOVERED_LABELS = ("hosts in the pool", "hosts discovered")
 _ELIGIBLE_LABELS = ("eligible hosts", "hosts eligible")
 _SEED_LABELS = ("engagement id", "seed")
+_INFRA_LABELS = ("servers and devices",)
 _LEADING_NUMBER_RE = re.compile(r"^(\d[\d,]*)")
 _SENTENCE_RE = re.compile(
     r"Discovery identified ([\d,]+) hosts?, of which ([\d,]+) (?:was|were) eligible", re.IGNORECASE
@@ -210,6 +254,81 @@ def parse_sample_summary(text: Any) -> Dict[str, Any]:
             if found["hosts_eligible"] is None:
                 found["hosts_eligible"] = _whole_number(sentence.group(2))
     return found
+
+
+def parse_full_summary(text: Any) -> Dict[str, Optional[int]]:
+    """Read the hosts discovered and the servers and devices selected from a full scan summary.
+
+    The first line of each label counts, as ``parse_sample_summary`` reads
+    the sample's; a figure whose line is not found is ``None``.
+    """
+
+    found: Dict[str, Optional[int]] = {"hosts_discovered": None, "servers_and_devices": None}
+    if not isinstance(text, str):
+        return found
+    for line in text.splitlines():
+        label, separator, value = line.partition(":")
+        if not separator:
+            continue
+        label = " ".join(label.split()).lower()
+        if label in _DISCOVERED_LABELS and found["hosts_discovered"] is None:
+            found["hosts_discovered"] = _whole_number(value)
+        elif label in _INFRA_LABELS and found["servers_and_devices"] is None:
+            found["servers_and_devices"] = _whole_number(value)
+    return found
+
+
+def _selection_counts(rows: Any) -> Dict[str, int]:
+    """Count one site's build selection.
+
+    A row whose ``InPool`` is No is a reference machine discovery did not
+    find: it is counted apart and is not a workstation selected.
+    """
+
+    builds = set()
+    counts = {"workstations_selected": 0, "reference_missing": 0, "unassigned_selected": 0}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        build = " ".join(str(row.get("Build") or "").split())
+        unassigned = norm(build) == norm(UNASSIGNED_BUILD)
+        if build and not unassigned:
+            builds.add(build.casefold())
+        if norm(row.get("InPool")) == "no":
+            counts["reference_missing"] += 1
+            continue
+        counts["workstations_selected"] += 1
+        if unassigned:
+            counts["unassigned_selected"] += 1
+    return {"builds": len(builds), **counts}
+
+
+def build_full_scan(artifacts: Any) -> Dict[str, Any]:
+    """Count the Comprehensive selection per site and for the sites together.
+
+    A total is empty while any site lacks the figure, as the sample's are.
+    """
+
+    selections = _scoped(artifacts, BUILD_SELECTION)
+    summaries = _scoped(artifacts, FULL_SUMMARY)
+    sites: List[Dict[str, Any]] = []
+    for site in sorted(set(selections) | set(summaries)):
+        entry: Dict[str, Any] = {"site": site}
+        if site in selections:
+            entry.update(_selection_counts(selections[site]))
+        else:
+            entry.update({key: None for key in FULL_SCAN_COUNT_KEYS[:4]})
+        entry.update(
+            parse_full_summary(summaries.get(site))
+            if site in summaries
+            else {"hosts_discovered": None, "servers_and_devices": None}
+        )
+        sites.append(entry)
+    full_scan: Dict[str, Any] = {
+        key: (_total([site[key] for site in sites]) if sites else None) for key in FULL_SCAN_COUNT_KEYS
+    }
+    full_scan["sites"] = sites
+    return full_scan
 
 
 def _address(value: Any) -> str:
@@ -523,7 +642,12 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     ad_warning = ad_comparison_warning(comparison)
     if ad_warning:
         warnings.append(ad_warning)
-    values: Dict[str, Any] = {"sample": sample, "warnings": warnings, AD_COMPARISON_KEY: comparison}
+    values: Dict[str, Any] = {
+        "sample": sample,
+        "warnings": warnings,
+        AD_COMPARISON_KEY: comparison,
+        FULL_SCAN_KEY: build_full_scan(artifacts),
+    }
     values.update(counts)
     values.update(validation)
     return values
@@ -623,6 +747,41 @@ CARD: Dict[str, Any] = {
                 {"path": "sample.hosts_eligible_typed", "label": "Hosts eligible", "type": "number"},
             ],
         },
+        {
+            "type": "uploads",
+            "title": "Comprehensive selection",
+            "keys": ["build_selection", "full_summary"],
+            "comprehensive_only": True,
+        },
+        {
+            "type": "metrics",
+            "title": "Comprehensive selection, all sites",
+            "comprehensive_only": True,
+            "items": [
+                {"path": "full_scan.hosts_discovered", "label": "Hosts discovered"},
+                {"path": "full_scan.servers_and_devices", "label": "Servers and devices selected"},
+                {"path": "full_scan.builds", "label": "Workstation builds"},
+                {"path": "full_scan.workstations_selected", "label": "Workstations selected"},
+                {"path": "full_scan.unassigned_selected", "label": "Of them, matching no build"},
+                {"path": "full_scan.reference_missing", "label": "Reference machines discovery did not find"},
+            ],
+        },
+        {
+            "type": "table",
+            "title": "Comprehensive selection by site",
+            "path": "full_scan.sites",
+            "comprehensive_only": True,
+            "empty": "No Comprehensive selection files uploaded yet.",
+            "columns": [
+                {"key": "site", "label": "Site"},
+                {"key": "hosts_discovered", "label": "Discovered"},
+                {"key": "servers_and_devices", "label": "Servers and devices"},
+                {"key": "builds", "label": "Builds"},
+                {"key": "workstations_selected", "label": "Workstations"},
+                {"key": "unassigned_selected", "label": "Matching no build"},
+                {"key": "reference_missing", "label": "References not found"},
+            ],
+        },
         {"type": "uploads", "title": "Credentialed access", "keys": ["access_report"]},
         {
             "type": "metrics",
@@ -678,7 +837,16 @@ DEFINITIONS = (
         option="nexpose",
         workbook_key=WORKBOOK_KEY,
         label="Internal Nexpose",
-        uploads=(SAMPLE_SELECTION, SAMPLE_SUMMARY, SAMPLE_EXCLUSIONS, ACCESS_REPORT, VALIDATION, AD_COMPARISON),
+        uploads=(
+            SAMPLE_SELECTION,
+            SAMPLE_SUMMARY,
+            SAMPLE_EXCLUSIONS,
+            BUILD_SELECTION,
+            FULL_SUMMARY,
+            ACCESS_REPORT,
+            VALIDATION,
+            AD_COMPARISON,
+        ),
         card=CARD,
         derive=derive,
         late_derive=late_derive,

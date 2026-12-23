@@ -40,6 +40,13 @@ _VALIDATION_COUNTS = frozenset(
 
 # Worked out from the Nexpose and Active Directory comparison files.
 _AD_COMPARISON_COUNTS = frozenset({"matched", "ad_only_active", "nexpose_only_windows", "no_name"})
+# Worked out from a Comprehensive's build selection and summary files.
+_FULL_SCAN_COUNTS = frozenset(
+    {
+        "builds", "workstations_selected", "reference_missing", "unassigned_selected", "hosts_discovered",
+        "servers_and_devices",
+    }
+)
 
 COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
     (
@@ -74,6 +81,8 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
     ),
     (("internal_nexpose", "sample"), frozenset({"hosts_selected"})),
     (("internal_nexpose", "ad_comparison"), _AD_COMPARISON_COUNTS),
+    (("internal_nexpose", "full_scan"), _FULL_SCAN_COUNTS),
+    (("internal_nexpose", "full_scan", "sites", "[]"), _FULL_SCAN_COUNTS),
     (("internal_nexpose", "ad_comparison", "sites", "[]"), _AD_COMPARISON_COUNTS),
     (("iot_iomt_nexpose",), frozenset({"devices_scanned"})),
     (
