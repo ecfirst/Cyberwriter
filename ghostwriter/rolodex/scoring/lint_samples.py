@@ -107,8 +107,15 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
     "external_nexpose": {
         "validated_tested": 6,
         "validated_exploitable": 2,
+        "validated_not_tested": 1,
+        "validation_source": "file",
         "validated_exploitable_rows": [
-            {"host": "203.0.113.10", "vulnerability": "Outdated VPN appliance", "how_confirmed": "Version check"}
+            {
+                "host": "203.0.113.10",
+                "host_name": "vpn.example.test",
+                "vulnerability": "Outdated VPN appliance",
+                "how_confirmed": "Manual check",
+            }
         ],
     },
     "internal_nexpose": {
@@ -141,8 +148,16 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
         "access_not_assessed": 352,
         "validated_tested": 10,
         "validated_exploitable": 3,
+        "validated_not_tested": 2,
+        "validation_source": "file",
         "validated_exploitable_rows": [
-            {"host": "10.20.1.5", "vulnerability": "SMB signing not required", "how_confirmed": "Relay test"}
+            {
+                "site": "HQ",
+                "host": "10.20.1.5",
+                "host_name": "fs01.example.test",
+                "vulnerability": "SMB signing not required",
+                "how_confirmed": "Exploit module",
+            }
         ],
     },
     "endpoint": {

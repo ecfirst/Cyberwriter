@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from ghostwriter.rolodex.ad_attack_paths_scoring import compute_aggregate
@@ -25,6 +26,45 @@ def norm(value: Any) -> str:
 
 def is_true(value: Any) -> bool:
     return norm(value) in {"true", "yes", "y", "1"}
+
+
+SOURCE_TYPED = "typed"
+SOURCE_FILE = "file"
+TYPED_SUFFIX = "_typed"
+
+
+def prefer_file(
+    area: Any,
+    keys: Iterable[str],
+    file_values: Optional[Mapping[str, Any]],
+    source_key: str,
+    *,
+    file_word: str = SOURCE_FILE,
+) -> Dict[str, Any]:
+    """Return ``keys`` with what a file gives winning over what was typed, and the typing kept.
+
+    A value that can be typed on a card and can also come from an uploaded
+    file is read from the file while there is one. What was typed is not
+    lost: it is kept under ``<key>_typed`` and comes back when the file goes
+    (CA collection additions spec, section 2, rule 2).
+
+    ``file_values`` holds each key's value from the file, or is ``None``
+    when there is no file. ``source_key`` records where the values came
+    from: ``file_word`` or ``"typed"``. The card goes on writing ``<key>``:
+    while the source is typed, ``<key>`` is what was typed and is copied to
+    ``<key>_typed``; once it is the file, ``<key>_typed`` is left as it was
+    when the file came, and anything typed meanwhile is not kept.
+    """
+
+    area = area if isinstance(area, Mapping) else {}
+    from_file = area.get(source_key) == file_word
+    values: Dict[str, Any] = {}
+    for key in keys:
+        typed = area.get(f"{key}{TYPED_SUFFIX}") if from_file else area.get(key)
+        values[f"{key}{TYPED_SUFFIX}"] = deepcopy(typed)
+        values[key] = deepcopy(file_values.get(key) if file_values is not None else typed)
+    values[source_key] = file_word if file_values is not None else SOURCE_TYPED
+    return values
 
 
 def finalize(

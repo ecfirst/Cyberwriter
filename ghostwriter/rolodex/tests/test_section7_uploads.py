@@ -153,6 +153,7 @@ class DefinitionShapeTests(SimpleTestCase):
                 "sample_summary": ("internal_sample_selection", "summary", "site"),
                 "sample_exclusions": ("internal_sample_selection", "exclusions", "site"),
                 "access_report": ("internal_access_report", None, "site"),
+                "validation_results": ("internal_validation", None, "site"),
                 "endpoint_cloud": ("endpoint_cloud", None, None),
                 "db_inventory": ("database", "db_inventory", "site"),
                 "db_open_data_stores": ("database", "db_open_data_stores", "site"),
@@ -519,7 +520,12 @@ class InternalNexposeCardTests(SimpleTestCase):
                 "sample",
                 "validated_exploitable",
                 "validated_exploitable_rows",
+                "validated_exploitable_rows_typed",
+                "validated_exploitable_typed",
+                "validated_not_tested",
                 "validated_tested",
+                "validated_tested_typed",
+                "validation_source",
                 "warnings",
             ],
         )
@@ -1671,5 +1677,5 @@ class Section7ViewTests(TestCase):
             self.assertFalse(cards[option_id]["scored"])
         self.assertEqual(
             [upload["key"] for upload in cards["internal.nexpose"]["uploads"]],
-            ["sample_selection", "sample_summary", "sample_exclusions", "access_report"],
+            ["sample_selection", "sample_summary", "sample_exclusions", "access_report", "validation_results"],
         )

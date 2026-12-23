@@ -317,7 +317,9 @@ class SupplementalDocumentBuilder:
         uploaded. A File Shares file is written from its client-facing rows
         only (the inventory and the sampling summary); its findings, errors
         and cleanup rows are left out, since their full paths leave only
-        through the full-path export. Every cell is written as text.
+        through the full-path export. Every cell is written as text. A file
+        whose upload sets ``client_export`` to ``False`` is the analyst's
+        working evidence and is left out.
 
         The workbook is named by the option's ``export_label``. Where an
         older upload has already put a file of that name in ``files``, the
@@ -336,7 +338,7 @@ class SupplementalDocumentBuilder:
         for definition in definitions_in_scope(self.project):
             sheets = []
             for spec in definition.uploads:
-                if spec.fmt == "text":
+                if spec.fmt == "text" or not spec.client_export:
                     continue
                 is_share_file = spec.artifact_key in SHARE_ARTIFACT_KEYS and spec.artifact_subkey is None
                 if is_share_file and spec.artifact_key not in SHARE_BUNDLE_ARTIFACT_KEYS:

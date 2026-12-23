@@ -204,3 +204,12 @@ test('once the counts are worked out again the card is the usual one, with no wa
   assert.ok(after.labels.includes('Review checks (2 to decide)'));
   assert.ok(after.labels.includes('Remove all'));
 });
+
+test('show_if not_equals shows the item unless the value is the one named, a value not there yet included', () => {
+  const rule = {path: 'validation_source', not_equals: 'file'};
+  assert.equal(cards.showIfMatches(rule, {validation_source: 'typed'}), true);
+  assert.equal(cards.showIfMatches(rule, {}), true);
+  assert.equal(cards.showIfMatches(rule, {validation_source: null}), true);
+  assert.equal(cards.showIfMatches(rule, {validation_source: 'file'}), false);
+  assert.equal(cards.showIfMatches({path: 'validation_source', equals: 'file'}, {validation_source: 'file'}), true);
+});

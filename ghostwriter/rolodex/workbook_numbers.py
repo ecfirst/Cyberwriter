@@ -30,6 +30,13 @@ from ghostwriter.rolodex import numbers
 Path = Tuple[str, ...]
 
 _SEVERITY_TOTALS = frozenset({"unique", "unique_high", "unique_med", "unique_low"})
+# Typed on the Nexpose cards or worked out from the validation files, with the typed values kept.
+_VALIDATION_COUNTS = frozenset(
+    {
+        "validated_tested", "validated_exploitable", "validated_tested_typed", "validated_exploitable_typed",
+        "validated_not_tested",
+    }
+)
 
 COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
     (
@@ -50,14 +57,15 @@ COUNT_FIELDS: Tuple[Tuple[Path, FrozenSet[str]], ...] = (
     ),
     (
         ("external_nexpose",),
-        frozenset({"validated_tested", "validated_exploitable", "total", "total_high", "total_med", "total_low"}),
+        _VALIDATION_COUNTS | frozenset({"total", "total_high", "total_med", "total_low"}),
     ),
     (
         ("internal_nexpose",),
-        frozenset(
+        _VALIDATION_COUNTS
+        | frozenset(
             {
-                "validated_tested", "validated_exploitable", "hosts_scanned", "access_full",
-                "access_limited", "access_failed", "total", "total_high", "total_med", "total_low",
+                "hosts_scanned", "access_full", "access_limited", "access_failed", "total", "total_high",
+                "total_med", "total_low",
             }
         ),
     ),

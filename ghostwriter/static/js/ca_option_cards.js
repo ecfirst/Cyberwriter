@@ -142,6 +142,10 @@
     if ('equals' in rule) {
       return rule.equals === true || rule.equals === false ? actual === rule.equals : String(actual) === String(rule.equals);
     }
+    if ('not_equals' in rule) {
+      // A value not there yet is not the one named: the item shows.
+      return actual === undefined || actual === null || String(actual) !== String(rule.not_equals);
+    }
     return !!actual;
   }
 
@@ -865,6 +869,7 @@
     serialize: serialize,
     merge: merge,
     getPath: getPath,
+    showIfMatches: showIfMatches,
     benchmarkUploadLines: benchmarkUploadLines,
     benchmarkFilesState: benchmarkFilesState,
     BENCHMARK_FILES_UNAVAILABLE: BENCHMARK_FILES_UNAVAILABLE,

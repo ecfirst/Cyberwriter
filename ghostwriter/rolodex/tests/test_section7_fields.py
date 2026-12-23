@@ -227,7 +227,7 @@ class DefinitionShapeTests(SimpleTestCase):
             ["breach_accounts", "breach_with_password", "usernames_enumerated"],
         )
         self.assertTrue(all(section["flag"] == "validation" for section in typed_fields.VALIDATED_CARD["sections"]))
-        rows = typed_fields.VALIDATED_CARD["sections"][1]
+        rows = next(section for section in typed_fields.VALIDATED_CARD["sections"] if section["type"] == "list")
         self.assertEqual((rows["type"], rows["path"]), ("list", "validated_exploitable_rows"))
         self.assertEqual(tuple(field["path"] for field in rows["fields"]), typed_fields.VALIDATED_ROW_FIELDS)
         snmp = typed_fields.SNMP_CARD["sections"][0]
@@ -244,7 +244,17 @@ class TypedFieldTests(SimpleTestCase):
         rows = [{"host": "web-01.example.test", "vulnerability": "Default login", "how_confirmed": "Logged in"}]
         self.assertEqual(
             typed_fields.derive_validated({"validated_tested": 5, "validated_exploitable_rows": rows}, {}, {}),
-            {"validated_tested": 5, "validated_exploitable": None, "validated_exploitable_rows": rows},
+            {
+                "validated_tested": 5,
+                "validated_exploitable": None,
+                "validated_exploitable_rows": rows,
+                "validated_tested_typed": 5,
+                "validated_exploitable_typed": None,
+                "validated_exploitable_rows_typed": rows,
+                "validated_not_tested": None,
+                "validation_source": "typed",
+                "warnings": [],
+            },
         )
         self.assertEqual(typed_fields.derive_validated({}, {}, {})["validated_exploitable_rows"], [])
 

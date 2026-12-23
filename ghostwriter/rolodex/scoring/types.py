@@ -71,8 +71,12 @@ class UploadSpec:
 
     ``artifact_key`` is the ``Project.data_artifacts`` key the rows are kept
     under; with ``artifact_subkey`` the rows sit one level down. ``scope``
-    names what one file covers when a project has several (``"site"`` or
-    ``"tenant"``); the rows are then kept per scope value.
+    names what one file covers when a project has several (``"site"``,
+    ``"tenant"`` or ``"facility"``); the rows are then kept per scope value.
+
+    ``client_export`` says whether the file's rows go to the client in the
+    option's supplemental workbook (less its free text). A file that is the
+    analyst's working evidence sets it ``False``.
     """
 
     key: str
@@ -95,6 +99,7 @@ class UploadSpec:
     # Columns whose cell is an identity and is kept exactly as written,
     # spaces at either end included. Every other cell is trimmed.
     exact_headers: Tuple[str, ...] = ()
+    client_export: bool = True
 
 
 # (workbook_area, artifacts, context) -> values to merge into the workbook area

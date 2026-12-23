@@ -5,7 +5,8 @@ Nothing here is scored: the option's score stays typed by the analyst.
 
 The files come from ``nexpose_sampler.py`` (``nexpose_sampler_Spec.md``,
 section 9) and ``nexpose_accessreport.py`` (``ScanAccess_Kit_Spec.md``,
-section 8.3). Each is uploaded once per Nexpose site.
+section 8.3). Each is uploaded once per Nexpose site, as is the assessor's
+validation file (``validation_results``, CA collection additions spec Part A).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import re
 from typing import Any, Dict, List, Mapping, Optional
 
 from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
+from ghostwriter.rolodex.scoring import validation_results
 from ghostwriter.rolodex.scoring.common import norm
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
@@ -43,8 +45,8 @@ _ACCESS_KEYS = {
 ACCESS_UNREAD_KEY = "access_unread"
 
 # Typed on the card while validation by hand is in scope (5.8). No tool writes them yet.
-VALIDATED_COUNT_KEYS = ("validated_tested", "validated_exploitable")
-VALIDATED_ROWS_KEY = "validated_exploitable_rows"
+VALIDATED_COUNT_KEYS = validation_results.VALIDATED_COUNT_KEYS
+VALIDATED_ROWS_KEY = validation_results.VALIDATED_ROWS_KEY
 
 HOST_MAX = 120
 REASON_MAX = 300
@@ -93,6 +95,9 @@ SAMPLE_EXCLUSIONS = UploadSpec(
     },
     free_text_headers=("Reason",),
 )
+# The assessor's ``<site>_Validation.csv``, one per Nexpose site (CA collection additions spec, Part A).
+VALIDATION = validation_results.validation_spec("validation_results", "internal_validation", scope="site")
+
 ACCESS_REPORT = UploadSpec(
     key="access_report",
     label="Credentialed access report",
@@ -407,22 +412,12 @@ def _bucket_warnings(artifacts: Any) -> List[str]:
     ]
 
 
-def typed_validation(area: Any) -> Dict[str, Any]:
-    """Return the typed validation fields as they are, so each key exists before anything is typed."""
-
-    area = area if isinstance(area, Mapping) else {}
-    values: Dict[str, Any] = {key: area.get(key) for key in VALIDATED_COUNT_KEYS}
-    rows = area.get(VALIDATED_ROWS_KEY)
-    values[VALIDATED_ROWS_KEY] = (
-        [dict(row) for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
-    )
-    return values
-
-
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
-    """Work the sampler and access files into ``sample``, the access counts and ``warnings``.
+    """Work the sampler, access and validation files into ``sample``, the counts and ``warnings``.
 
-    The typed validation fields are handed back unchanged.
+    The validation counts and confirmed rows come from the validation files,
+    every site's together, while there is one; otherwise they are as typed
+    (``validation_results``).
     """
 
     sample = build_sample(area, artifacts)
@@ -431,9 +426,11 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     for warning in (access_warning(counts), access_unread_warning(counts)):
         if warning:
             warnings.append(warning)
+    validation, validation_warnings = validation_results.derive(area, artifacts, context, VALIDATION, OPTION_ID)
+    warnings.extend(validation_warnings)
     values: Dict[str, Any] = {"sample": sample, "warnings": warnings}
     values.update(counts)
-    values.update(typed_validation(area))
+    values.update(validation)
     return values
 
 
@@ -543,28 +540,7 @@ CARD: Dict[str, Any] = {
                 {"path": ACCESS_UNREAD_KEY, "label": "Rows with no status (not counted)"},
             ],
         },
-        {
-            "type": "fields",
-            "title": "Validation by hand",
-            "flag": "validation",
-            "fields": [
-                {"path": "validated_tested", "label": "Vulnerabilities tested by hand", "type": "number"},
-                {"path": "validated_exploitable", "label": "Confirmed exploitable", "type": "number"},
-            ],
-        },
-        {
-            "type": "list",
-            "title": "Confirmed exploitable vulnerabilities",
-            "flag": "validation",
-            "path": VALIDATED_ROWS_KEY,
-            "add_label": "Add a confirmed vulnerability",
-            "help": "One row for each vulnerability confirmed. Say how it was confirmed; no passwords or keys.",
-            "fields": [
-                {"path": "host", "label": "Host", "type": "text", "max_length": HOST_MAX},
-                {"path": "vulnerability", "label": "Vulnerability", "type": "text"},
-                {"path": "how_confirmed", "label": "How it was confirmed", "type": "text"},
-            ],
-        },
+        *validation_results.card_sections("Confirmed exploitable vulnerabilities", site_column=True),
     ],
 }
 
@@ -574,7 +550,7 @@ DEFINITIONS = (
         option="nexpose",
         workbook_key=WORKBOOK_KEY,
         label="Internal Nexpose",
-        uploads=(SAMPLE_SELECTION, SAMPLE_SUMMARY, SAMPLE_EXCLUSIONS, ACCESS_REPORT),
+        uploads=(SAMPLE_SELECTION, SAMPLE_SUMMARY, SAMPLE_EXCLUSIONS, ACCESS_REPORT, VALIDATION),
         card=CARD,
         derive=derive,
         late_derive=late_derive,

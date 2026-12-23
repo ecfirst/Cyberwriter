@@ -39,8 +39,8 @@ page cannot write them.
 A section, field, row or column may carry ``comprehensive_only``,
 ``express_only`` or ``flag`` (an option flag that must be set); it is then
 left out of the card, and its values are not accepted, when the project's
-scope does not include it. ``show_if`` (``{"path", "equals"}`` or
-``{"path", "in"}``) only hides it on the page.
+scope does not include it. ``show_if`` (``{"path", "equals"}``,
+``{"path", "not_equals"}`` or ``{"path", "in"}``) only hides it on the page.
 
 Paths are dotted and relative to the option's workbook values.
 """

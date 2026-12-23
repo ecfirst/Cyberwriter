@@ -6,15 +6,16 @@ its own card, upload and typed score; none of them is scored here.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
+from ghostwriter.rolodex.scoring import validation_results
 from ghostwriter.rolodex.scoring.common import as_int, norm
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import OptionDefinition
 
 OSINT_DEPTH_KEYS: Tuple[str, ...] = ("breach_accounts", "breach_with_password", "usernames_enumerated")
-VALIDATED_COUNT_KEYS: Tuple[str, ...] = ("validated_tested", "validated_exploitable")
-VALIDATED_ROWS_KEY = "validated_exploitable_rows"
+VALIDATED_COUNT_KEYS = validation_results.VALIDATED_COUNT_KEYS
+VALIDATED_ROWS_KEY = validation_results.VALIDATED_ROWS_KEY
 # One row per confirmed vulnerability, as model spec 5.8 words it. The Internal Nexpose
 # card (``internal_scan``) keeps the same three fields.
 VALIDATED_ROW_FIELDS: Tuple[str, ...] = ("host", "vulnerability", "how_confirmed")
@@ -28,22 +29,25 @@ def _typed(area: Mapping[str, Any], keys: Tuple[str, ...]) -> Dict[str, Any]:
     return {key: area.get(key) for key in keys}
 
 
-def _typed_rows(area: Mapping[str, Any], key: str) -> List[Dict[str, Any]]:
-    value = area.get(key)
-    return [dict(row) for row in value if isinstance(row, Mapping)] if isinstance(value, list) else []
-
-
 def derive_osint_depth(
     area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Dict[str, Any]:
     return _typed(area, OSINT_DEPTH_KEYS)
 
 
+# The assessor's ``<client>_Validation.csv`` (CA collection additions spec, Part A).
+EXTERNAL_VALIDATION = validation_results.validation_spec("validation_results", "external_validation")
+
+
 def derive_validated(
     area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Dict[str, Any]:
-    values = _typed(area, VALIDATED_COUNT_KEYS)
-    values[VALIDATED_ROWS_KEY] = _typed_rows(area, VALIDATED_ROWS_KEY)
+    """The validation counts and confirmed rows: from the validation file while there is one, else as typed."""
+
+    values, warnings = validation_results.derive(
+        area, artifacts, context, EXTERNAL_VALIDATION, "external.nexpose"
+    )
+    values["warnings"] = warnings
     return values
 
 
@@ -161,28 +165,8 @@ OSINT_CARD: Dict[str, Any] = {
 
 VALIDATED_CARD: Dict[str, Any] = {
     "sections": [
-        {
-            "type": "fields",
-            "title": "Validation by hand",
-            "flag": "validation",
-            "fields": [
-                {"path": "validated_tested", "label": "Vulnerabilities tested by hand", "type": "number"},
-                {"path": "validated_exploitable", "label": "Confirmed exploitable", "type": "number"},
-            ],
-        },
-        {
-            "type": "list",
-            "title": "Confirmed exploitable",
-            "path": VALIDATED_ROWS_KEY,
-            "flag": "validation",
-            "add_label": "Add a confirmed vulnerability",
-            "help": "One row for each vulnerability confirmed. Say how it was confirmed; no passwords or keys.",
-            "fields": [
-                {"path": "host", "label": "Host", "type": "text", "max_length": 120},
-                {"path": "vulnerability", "label": "Vulnerability", "type": "text"},
-                {"path": "how_confirmed", "label": "How it was confirmed", "type": "text"},
-            ],
-        },
+        {"type": "warnings", "title": "Warnings", "path": "warnings", "flag": "validation"},
+        *validation_results.card_sections("Confirmed exploitable", site_column=False),
     ],
 }
 
@@ -248,6 +232,7 @@ EXTERNAL_NEXPOSE = OptionDefinition(
     option="nexpose",
     workbook_key="external_nexpose",
     label="External vulnerabilities: validation",
+    uploads=(EXTERNAL_VALIDATION,),
     card=VALIDATED_CARD,
     derive=derive_validated,
 )
