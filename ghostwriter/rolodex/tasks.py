@@ -17,7 +17,7 @@ from channels.layers import get_channel_layer
 
 # Ghostwriter Libraries
 from ghostwriter.modules.notifications_slack import SlackNotification
-from ghostwriter.rolodex import scan_processing
+from ghostwriter.rolodex import artifact_storage, scan_processing
 from ghostwriter.rolodex.constants import FIREWALL_PARSE_ERROR_KEY
 from ghostwriter.rolodex.models import Project, ProjectDataFile
 
@@ -181,6 +181,8 @@ def process_project_data_upload(
             project_id,
             upload_field,
         )
+        # The rebuild rolled back: a workbook it wrote is deleted, the stored one kept.
+        artifact_storage.settle()
         _notify_user(
             username,
             title=f"{label} Upload Failed",

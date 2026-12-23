@@ -4,7 +4,6 @@
 import json
 import os
 import re
-import uuid
 from collections import OrderedDict
 from datetime import time, timedelta
 from decimal import Decimal
@@ -29,6 +28,7 @@ from ghostwriter.reporting.models import (
     ScopingWeightCategory,
 )
 from ghostwriter.commandcenter.models import validate_endpoint
+from ghostwriter.rolodex import artifact_storage
 from ghostwriter.rolodex.validators import validate_ip_range
 from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
@@ -4046,12 +4046,11 @@ def _project_artifact_upload_to(instance: "ProjectArtifactFile", filename: str) 
 
     Namespaced by project and artifact key, with a random suffix so
     re-generating the same artifact (e.g. re-uploading a Nexpose XML) never
-    collides with the file it's replacing while the old one is still being
-    deleted.
+    collides with the file it's replacing: that file is kept until a commit
+    has kept its replacement (see ``rolodex.artifact_storage``).
     """
     extension = os.path.splitext(filename)[1] or ".xlsx"
-    unique_suffix = uuid.uuid4().hex[:12]
-    return f"project_artifacts/{instance.project_id}/{instance.artifact_key}-{unique_suffix}{extension}"
+    return artifact_storage.project_artifact_name(instance.project_id, instance.artifact_key, extension)
 
 
 class ProjectArtifactFile(models.Model):

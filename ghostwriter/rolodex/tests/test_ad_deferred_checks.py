@@ -1194,11 +1194,21 @@ class ProjectionFreshnessTests(DeferredUploadCase):
         before = Project.objects.get(pk=project.pk)
         kept = (before.workbook_data, before.data_artifacts, before.data_responses, before.cap)
         url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": project.pk})
-        response = self.http.post(url, {"domain": "", "endpoint_csv": script_file_text("endpoint.csv", ENDPOINT_CSV)})
+        # Refused by its handler, after the refresh. A file with no domain is refused before it
+        # (test_generated_file_storage holds the files the refresh writes to the same rule).
+        refused = {
+            "domain": "corp.example.test",
+            "endpoint_csv": script_file_text("endpoint.csv", "Not,An,Export\n1,2,3\n"),
+        }
+        response = self.http.post(url, refused)
         self.assertEqual(response.status_code, 400, response.content[:300])
         again = Project.objects.get(pk=project.pk)
         self.assertEqual((again.workbook_data, again.data_artifacts, again.data_responses, again.cap), kept)
         self.assertFalse(aap.attack_paths_projection_current(again))
+        with mock.patch.object(benchmark_results, "refresh_projections_held") as refresh:
+            response = self.http.post(url, {"endpoint_csv": script_file_text("endpoint.csv", ENDPOINT_CSV)})
+        self.assertEqual(response.status_code, 400, response.content[:300])
+        refresh.assert_not_called()
 
     @skipUnless(shutil.which("node"), "Node.js runs the page's own functions")
     def test_the_page_keeps_the_grades_withheld_until_an_answer_is_current(self):

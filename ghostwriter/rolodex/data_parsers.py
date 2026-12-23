@@ -32,6 +32,7 @@ else:  # pragma: no cover - exercised indirectly via parser tests
 
 from django.apps import apps
 from django.core.files.base import File
+from django.db import transaction
 from django.db.utils import OperationalError, ProgrammingError
 
 from xlsxwriter.workbook import Workbook
@@ -41,6 +42,7 @@ if False:  # pragma: no cover - typing only
 
 from ghostwriter.commandcenter.models import OpenAIConfiguration
 from ghostwriter.modules.openai_client import submit_prompt_to_assistant
+from ghostwriter.rolodex import artifact_storage
 from ghostwriter.rolodex.ip_artifacts import IP_ARTIFACT_DEFINITIONS, parse_ip_text
 from ghostwriter.rolodex.constants import (
     BURP_XML_FILE_NAME_KEY,
@@ -5655,6 +5657,12 @@ def _persist_generated_workbook(
     NEXPOSE_AGGREGATE_SCHEMA_VERSION) -- storing it as a real file
     sidesteps that entirely. Always cleans up ``temp_path`` before
     returning, whether or not the move succeeded.
+
+    The replacement never touches the file the stored row refers to: that
+    file is deleted only once a commit has kept the replacement, and the
+    replacement is deleted if the change is rolled back (a refused request
+    rolls back the projections it refreshed, say). A database rollback does
+    not restore storage; see ``rolodex.artifact_storage`` (review CW-AD-02-R1).
     """
 
     try:
@@ -5673,22 +5681,22 @@ def _persist_generated_workbook(
 
     ProjectArtifactFile = apps.get_model("rolodex", "ProjectArtifactFile")
     try:
-        artifact_file, created = ProjectArtifactFile.objects.get_or_create(
-            project=project, artifact_key=artifact_key
-        )
-        if not created and artifact_file.file:
-            artifact_file.file.delete(save=False)
-        with open(temp_path, "rb") as handle:
-            artifact_file.file.save(filename, File(handle), save=False)
-        artifact_file.filename = filename
-        artifact_file.byte_size = byte_size
-        artifact_file.save(update_fields=["file", "filename", "byte_size", "generated_at"])
+        # The row is locked, so the file it names is the one stored now, and a
+        # failure here rolls back this row change alone.
+        with transaction.atomic():
+            artifact_file, _created = ProjectArtifactFile.objects.select_for_update().get_or_create(
+                project=project, artifact_key=artifact_key
+            )
+            with open(temp_path, "rb") as handle:
+                artifact_storage.replace_generated_file(artifact_file, filename, handle, byte_size=byte_size)
     except Exception:
         logger.exception(
             "Failed to persist generated workbook for project ID=%s, artifact_key=%s",
             getattr(project, "id", "?"),
             artifact_key,
         )
+        # The file written before the failure, if any, goes once the transaction is over.
+        artifact_storage.settle_when_done()
         return None
     finally:
         try:

@@ -234,7 +234,7 @@ from ghostwriter.rolodex.scoring.apply import (
     ensure_report_card_provenance,
 )
 from ghostwriter.rolodex.scoring.context import build_scoring_context
-from ghostwriter.rolodex import benchmark_results
+from ghostwriter.rolodex import artifact_storage, benchmark_results
 from ghostwriter.rolodex.scoring.benchmarks import (
     STALE_COUNTS_WARNING,
     platforms_of_project,
@@ -1287,6 +1287,26 @@ _SCORE_OR_GRADE_KEYS = (
     "score_resets",
     "score_confirmations",
 )
+
+
+#: Uploads refused, before their file is read, when no domain is given. Each handler says so first.
+_UPLOADS_NEEDING_A_DOMAIN = frozenset({"ad_csv", "ad_admin_users", "ad_log", "attack_paths_csv", "endpoint_csv"})
+DOMAIN_REQUIRED_MESSAGE = "A domain name is required for this upload."
+
+
+def _upload_refused_before_refresh(request):
+    """The refusal an upload of one file meets before its handler reads anything, or ``None``.
+
+    Decided before the projections are worked out again, so such a request
+    does no work at all. Its handler would answer the same.
+    """
+
+    if len(request.FILES) != 1:
+        return None
+    (field,) = request.FILES.keys()
+    if field in _UPLOADS_NEEDING_A_DOMAIN and not (request.POST.get("domain") or "").strip():
+        return JsonResponse({"error": DOMAIN_REQUIRED_MESSAGE}, status=400)
+    return None
 
 
 def _decides_scores_or_grades(request) -> bool:
@@ -6272,11 +6292,19 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         # (review CW-AD-02, round 5). Where they cannot be, a save that decides a score or a
         # grade is refused, since a box the page left blank keeps the stored score of the
         # earlier rules; anything else goes on, and its answer leaves them out. A request that
-        # is refused keeps nothing, the refresh included: the project is left as it was.
+        # is refused keeps nothing, the refresh included: the project is left as it was. The
+        # rollback restores rows, not storage: a workbook the refresh wrote again is deleted
+        # once the request is over, and the file the stored row names is kept (review
+        # CW-AD-02-R1, rolodex.artifact_storage). An upload refused before it reads anything
+        # is refused before the refresh too.
+        refused = _upload_refused_before_refresh(request)
+        if refused is not None:
+            return refused
         before_refresh = transaction.savepoint()
         projections = benchmark_results.refresh_projections_held(project)
         if not projections.attack_paths and _decides_scores_or_grades(request):
             transaction.savepoint_rollback(before_refresh)
+            artifact_storage.settle_when_done()
             return JsonResponse({"error": STALE_ATTACK_PATHS_SAVE_MESSAGE}, status=409)
         try:
             response = self._post_locked(request, project)
@@ -6287,6 +6315,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             return JsonResponse({"error": str(exc), "field": exc.field}, status=getattr(exc, "status", 400))
         if response.status_code >= 400:
             transaction.savepoint_rollback(before_refresh)
+            artifact_storage.settle_when_done()
             return response
         transaction.savepoint_commit(before_refresh)
         return _answer_by_read_contract(project, response)

@@ -111,6 +111,7 @@ from django.db.models.functions import Length, Substr
 from django.utils import timezone
 
 # Ghostwriter Libraries
+from ghostwriter.rolodex import artifact_storage
 from ghostwriter.rolodex import benchmark_catalog as catalog
 from ghostwriter.rolodex import benchmark_checklists as checklists
 from ghostwriter.rolodex.models_benchmarks import (
@@ -3585,6 +3586,9 @@ def _refresh(project: Any, *, take_lock: bool) -> ProjectionStatus:
     except Exception as exc:  # pylint: disable=broad-except
         # Named by its kind only: an error's text can hold a row's text.
         logger.error("Stored projections of project %s could not be refreshed: %s", project.pk, type(exc).__name__)
+        # A workbook the failed rebuild wrote again is deleted once the transaction is over, and
+        # the file the stored row names is kept: the rollback restored the row, not storage.
+        artifact_storage.settle_when_done()
         try:
             project.refresh_from_db(fields=list(_REBUILT_FIELDS))
         except Exception as reload_exc:  # pylint: disable=broad-except

@@ -5,12 +5,14 @@ import logging
 from datetime import date, timedelta
 
 # Django Imports
+from django.core.signals import request_finished
 from django.db import DatabaseError
 from django.db.models.signals import post_delete, post_migrate, post_save, pre_save
 from django.dispatch import receiver
 
 # Ghostwriter Libraries
 from ghostwriter.modules.notifications_slack import SlackNotification
+from ghostwriter.rolodex import artifact_storage
 from ghostwriter.rolodex.models import Project, ProjectArtifactFile, ProjectDataFile
 from ghostwriter.shepherd.models import History, ServerHistory
 
@@ -68,6 +70,17 @@ def remove_project_artifact_file_on_delete(sender, instance, **kwargs):
     """
     if instance.file:
         instance.file.delete(save=False)
+
+
+@receiver(request_finished)
+def settle_generated_files(sender, **kwargs):
+    """
+    Settle the generated files this request wrote or replaced, once its
+    transaction is over: keep those a stored row names, delete the others.
+    A commit settles them as it happens; this is for a request that rolled
+    back, which leaves no commit to do it. See ``rolodex.artifact_storage``.
+    """
+    artifact_storage.settle()
 
 
 @receiver(pre_save, sender=Project)
