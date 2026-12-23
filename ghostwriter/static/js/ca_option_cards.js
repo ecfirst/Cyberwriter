@@ -167,6 +167,22 @@
     return parts.join(' \u00b7 ');
   }
 
+  // The record of one file, where a map of records by site, tenant or facility is expected.
+  function isLegacyRecord(meta) {
+    return isObject(meta) && typeof meta.file_name === 'string';
+  }
+
+  // The facility names of a Wireless card's list, as typed, in its order.
+  function facilityNames(area) {
+    var rows = isObject(area) && Array.isArray(area.facilities) ? area.facilities : [];
+    var names = [];
+    rows.forEach(function (row) {
+      var name = isObject(row) && typeof row.name === 'string' ? row.name.trim() : '';
+      if (name && names.indexOf(name) < 0) { names.push(name); }
+    });
+    return names;
+  }
+
   function uploadControls(upload, scope, ctx, replaceLabel) {
     var holder = el('span', 'd-inline-flex align-items-center');
     var picker = el('input');
@@ -177,7 +193,8 @@
     button.addEventListener('click', function () {
       var scopeValue = typeof scope === 'function' ? scope() : scope;
       if (upload.scope && !scopeValue) {
-        root.alert('Enter the ' + upload.scope + ' name before choosing a file.');
+        root.alert(upload.scope === 'facility' ? 'Choose the facility before choosing a file.'
+          : 'Enter the ' + upload.scope + ' name before choosing a file.');
         return;
       }
       picker.click();
@@ -234,21 +251,52 @@
       var statusCell = el('div', 'small');
       var meta = files[upload.key];
       if (upload.scope) {
-        var scopes = isObject(meta) ? Object.keys(meta).sort() : [];
+        if (isLegacyRecord(meta)) {
+          // A file kept before this one was kept per facility: one record, not a map of them.
+          var legacy = el('div', 'mb-1 d-flex flex-wrap align-items-center');
+          legacy.appendChild(el('span', 'mr-2', 'Uploaded before files were kept per ' + upload.scope + ': '
+            + fileSummary(meta)));
+          legacy.appendChild(removeButton(upload, null, ctx));
+          statusCell.appendChild(legacy);
+        }
+        var scopes = isObject(meta) && !isLegacyRecord(meta) ? Object.keys(meta).sort() : [];
         scopes.forEach(function (scopeName) {
           var line = el('div', 'mb-1 d-flex flex-wrap align-items-center');
           line.appendChild(el('span', 'mr-2', scopeName + ': ' + fileSummary(meta[scopeName] || {})));
           line.appendChild(removeButton(upload, scopeName, ctx));
           statusCell.appendChild(line);
         });
-        if (!scopes.length) { statusCell.appendChild(el('span', 'text-muted', 'Not uploaded')); }
-        var scopeInput = el('input', 'form-control form-control-sm mr-2 mb-1');
-        scopeInput.type = 'text';
-        scopeInput.style.width = '9rem';
-        scopeInput.placeholder = upload.scope.charAt(0).toUpperCase() + upload.scope.slice(1) + ' name';
-        scopeInput.setAttribute('aria-label', scopeInput.placeholder);
-        actionCell.appendChild(scopeInput);
-        actionCell.appendChild(uploadControls(upload, function () { return scopeInput.value.trim(); }, ctx, 'Upload'));
+        if (!scopes.length && !isLegacyRecord(meta)) {
+          statusCell.appendChild(el('span', 'text-muted', 'Not uploaded'));
+        }
+        var readScope;
+        if (upload.scope === 'facility') {
+          // Chosen from the Wireless card's facility list (CA collection additions spec D.3).
+          var facilitySelect = el('select', 'form-control form-control-sm mr-2 mb-1');
+          facilitySelect.style.width = 'auto';
+          facilitySelect.setAttribute('aria-label', 'Facility');
+          var names = facilityNames(ctx.area);
+          var prompt = el('option', null, names.length ? 'Choose a facility' : 'Add a facility first');
+          prompt.value = '';
+          facilitySelect.appendChild(prompt);
+          names.forEach(function (name) {
+            var option = el('option', null, name);
+            option.value = name;
+            facilitySelect.appendChild(option);
+          });
+          if (names.length === 1) { facilitySelect.value = names[0]; }
+          actionCell.appendChild(facilitySelect);
+          readScope = function () { return facilitySelect.value; };
+        } else {
+          var scopeInput = el('input', 'form-control form-control-sm mr-2 mb-1');
+          scopeInput.type = 'text';
+          scopeInput.style.width = '9rem';
+          scopeInput.placeholder = upload.scope.charAt(0).toUpperCase() + upload.scope.slice(1) + ' name';
+          scopeInput.setAttribute('aria-label', scopeInput.placeholder);
+          actionCell.appendChild(scopeInput);
+          readScope = function () { return scopeInput.value.trim(); };
+        }
+        actionCell.appendChild(uploadControls(upload, readScope, ctx, 'Upload'));
       } else if (isObject(meta) && (meta.file_name || meta.uploaded_at)) {
         statusCell.appendChild(el('span', null, fileSummary(meta)));
         if (meta.unparsed) {
@@ -870,6 +918,8 @@
     merge: merge,
     getPath: getPath,
     showIfMatches: showIfMatches,
+    isLegacyRecord: isLegacyRecord,
+    facilityNames: facilityNames,
     benchmarkUploadLines: benchmarkUploadLines,
     benchmarkFilesState: benchmarkFilesState,
     BENCHMARK_FILES_UNAVAILABLE: BENCHMARK_FILES_UNAVAILABLE,

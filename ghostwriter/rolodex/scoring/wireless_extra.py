@@ -29,7 +29,13 @@ from ghostwriter.rolodex.constants import WIRELESS_DATA_FILE_NAME_KEY
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import TYPED_SUFFIX, norm, prefer_file
 from ghostwriter.rolodex.scoring.context import option_flag
-from ghostwriter.rolodex.scoring.facilities import facility_key, facility_rows
+from ghostwriter.rolodex.scoring.facilities import (
+    NOT_STATED,
+    facility_index,
+    facility_key,
+    facility_rows,
+    files_by_facility,
+)
 from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
 
 OPTION_ID = "wireless.walkthru"
@@ -86,6 +92,7 @@ ROGUE_VALIDATION = UploadSpec(
     optional_headers=("RogueReason", "MatchRule", "LeaseIP", "LeaseHostName", "Scope"),
     file_hint="<client>_Rogue-Validation.csv",
     flag="rogue_validation",
+    scope="facility",
     help_text="Written by rogue_validate.py from the survey's rogue list and the DHCP leases.",
     cell_rules={"Result": CellRule("choice", tuple(_ROGUE_RESULTS.values()), required=True)},
     free_text_headers=("RogueReason",),
@@ -109,6 +116,7 @@ PSK_CRACK = UploadSpec(
     ),
     file_hint="<client>_PSK-Crack.csv",
     flag="psk_crack",
+    scope="facility",
     exact_headers=("SSID",),
     help_text="Written by psk_crack.sh on the survey device. The file never holds a key.",
     cell_rules={
@@ -130,6 +138,7 @@ PSK_CAPTURE = UploadSpec(
     optional_headers=("BSSID", "DisconnectsSent", "CapturedAt", "Note"),
     file_hint="<client>_PSK-Capture.csv",
     flag="psk_crack",
+    scope="facility",
     help_text=(
         "Written by psk_capture.sh on the survey device. Optional: it says which networks the "
         "client excluded from disconnection."
@@ -144,6 +153,8 @@ PSK_CAPTURE = UploadSpec(
 )
 # How the capture tool notes a network the client excluded from disconnection.
 PSK_CLIENT_EXCLUDED_NOTE = "client excluded"
+# The files kept per facility (CA collection additions spec D.3).
+FACILITY_UPLOADS: Tuple[UploadSpec, ...] = (ROGUE_VALIDATION, PSK_CRACK, PSK_CAPTURE)
 
 # Each tier of psk_crack.sh in the words a report uses: "recovered in ... using <tier>".
 PSK_TIER_LABELS: Dict[str, str] = {
@@ -233,13 +244,19 @@ def _rogue_row(row: Mapping[str, Any], **extra: Any) -> Dict[str, Any]:
 
 
 def _undeclared_networks(
-    rows: List[Mapping[str, Any]], facilities: List[Dict[str, Any]]
+    rows: List[Mapping[str, Any]], facilities: List[Dict[str, Any]], facility: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    """Return each undeclared network once, by name. The file does not say which facility."""
+    """Return each undeclared network once, by name, with the facility whose file named it.
 
-    names = [_text(facility.get("name")) for facility in facilities]
-    names = [name for name in names if name]
-    facility = names[0] if len(names) == 1 else None
+    A file kept for a facility names that facility. A file from before files
+    were kept per facility does not say: the facility is named only when the
+    project lists one.
+    """
+
+    if facility is None:
+        names = [_text(entry.get("name")) for entry in facilities]
+        names = [name for name in names if name]
+        facility = names[0] if len(names) == 1 else None
     networks: List[Dict[str, Any]] = []
     seen: List[str] = []
     for row in rows:
@@ -252,9 +269,193 @@ def _undeclared_networks(
     return networks
 
 
+def _stored(artifacts: Any, spec: UploadSpec) -> Any:
+    value = artifacts.get(spec.artifact_key) if isinstance(artifacts, Mapping) else None
+    if spec.artifact_subkey is not None:
+        value = value.get(spec.artifact_subkey) if isinstance(value, Mapping) else None
+    return value
+
+
+def facility_units(
+    area: Mapping[str, Any], artifacts: Mapping[str, Any], spec: UploadSpec
+) -> Tuple[List[Tuple[Optional[str], List[Dict[str, Any]], bool]], List[str]]:
+    """Return ``(facility, rows, present)`` for each place a follow-on file is read for, and the unlisted ones.
+
+    A project that lists no facility and holds the file as it was stored
+    before files were kept per facility reads it as one place with no
+    facility, as before. Otherwise every listed facility is a place, with
+    its file or none, and a file held for a facility the list does not name
+    (renamed or removed, or from before when more than one is listed) is a
+    place of its own, named second in the result.
+    """
+
+    stored = _stored(artifacts, spec)
+    index = facility_index(area)
+    if not index and not isinstance(stored, Mapping):
+        rows = [dict(row) for row in stored if isinstance(row, Mapping)] if isinstance(stored, list) else []
+        return [(None, rows, stored is not None)], []
+    held, unknown = files_by_facility(artifacts, spec, area)
+    by_key = {facility_key(name): rows for name, rows in held}
+    units: List[Tuple[Optional[str], List[Dict[str, Any]], bool]] = []
+    for key, name in index.items():
+        units.append((name, by_key[key], True) if key in by_key else (name, [], False))
+    units.extend((name, rows, True) for name, rows in held if name in unknown)
+    return units, unknown
+
+
+def _shown(facility: Optional[str]) -> Optional[str]:
+    """The facility a row is shown with: none for a file that names none."""
+
+    return None if facility in (None, NOT_STATED) else facility
+
+
+def _unlisted_warnings(unknown: List[str], label: str, warnings: List[str]) -> None:
+    for name in unknown:
+        if name == NOT_STATED:
+            warnings.append(
+                f"A {label.lower()} file was uploaded before files were kept per facility, and the project lists "
+                "more than one facility. It is still counted. Upload it again for its facility."
+            )
+        else:
+            warnings.append(
+                f"A {label.lower()} file is held for {name}, which the facility list does not name. It is still "
+                "counted. Name the facility again, or remove the file."
+            )
+
+
+def _rogue_state(
+    rows: List[Dict[str, Any]], present: bool, not_windows: bool, warn_missing: bool, where: str, warnings: List[str]
+) -> str:
+    """Whether one place's validation was performed, was not possible, or was not performed."""
+
+    rogue_rows = [row for row in rows if not is_client_equipment(row)]
+    validated = [
+        row for row in rogue_rows if rogue_result(row) in (RESULT_CONFIRMED, RESULT_PROBABLE, RESULT_NOT_FOUND)
+    ]
+    if not_windows:
+        if validated:
+            warnings.append(
+                f"{where}The validation file holds validated rows, but the card records that addresses are not "
+                "served from Windows. The results in the file are not counted."
+            )
+        return ROGUE_NOT_POSSIBLE
+    if not present:
+        if warn_missing:
+            warnings.append(
+                f"{where}Rogue access point validation is in scope and no validation file has been uploaded. "
+                "It is recorded as not performed until one is."
+            )
+        return ROGUE_NOT_PERFORMED
+    if rows and all(rogue_result(row) == RESULT_NOT_VALIDATED for row in rows):
+        return ROGUE_NOT_POSSIBLE
+    unread = sum(1 for row in rows if rogue_result(row) is None)
+    compared = validated or any(rogue_result(row) == RESULT_CLIENT_EQUIPMENT for row in rows)
+    if rows and not compared:
+        # No row says a lease was compared. The file cannot be called a validation that found
+        # nothing: with a "Not validated" row it was not possible, and otherwise nothing was read.
+        if unread:
+            warnings.append(
+                f"{where}{unread} row(s) of the validation file carry no result the file uses "
+                f"({', '.join(_ROGUE_RESULTS.values())}). No row holds a validated result, so validation "
+                "is not recorded as performed."
+            )
+        return ROGUE_NOT_POSSIBLE if unread < len(rows) else ROGUE_NOT_PERFORMED
+    return ROGUE_PERFORMED
+
+
+def _raised_rogues(
+    area: Mapping[str, Any], performed: List[Tuple[Optional[str], List[Dict[str, Any]]]], warnings: List[str]
+) -> set:
+    """The ``(facility key, BSSID)`` of each Probable row the assessor raised to confirmed, with a note.
+
+    A raised entry that names no facility raises a Probable row of that
+    BSSID at any facility.
+    """
+
+    probable = {
+        (facility_key(facility) if facility else "", clean_bssid(row.get("BSSID")))
+        for facility, rows in performed
+        for row in rows
+        if not is_client_equipment(row) and rogue_result(row) == RESULT_PROBABLE
+    }
+    raised: set = set()
+    for entry in _typed_list(area, "rogue_raised"):
+        bssid = clean_bssid(entry.get("bssid"))
+        if not bssid and not _text(entry.get("note")):
+            continue
+        shown = _show_bssid(entry.get("bssid"))
+        named = _text(entry.get("facility"), 120)
+        matches = [
+            place for place in probable if place[1] == bssid and (not named or place[0] == facility_key(named))
+        ]
+        if not bssid or not matches:
+            at = f" at {named}" if named else ""
+            warnings.append(
+                f"The raised access point {shown}{at} is not a Probable row of the validation file, "
+                "so it changes nothing."
+            )
+        elif not _text(entry.get("note")):
+            warnings.append(f"The raised access point {shown} has no note, so it still counts as probable.")
+        else:
+            raised.update(matches)
+    return raised
+
+
+def _rogue_counts(
+    facility: Optional[str], rows: List[Dict[str, Any]], raised: set, where: str, warnings: List[str]
+) -> Optional[Dict[str, Any]]:
+    """What one place's validation found, or ``None`` when every apparent rogue went uncounted."""
+
+    key = facility_key(facility) if facility else ""
+    shown = _shown(facility)
+    rogue_rows = [row for row in rows if not is_client_equipment(row)]
+    confirmed_rows: List[Dict[str, Any]] = []
+    probable_rows: List[Dict[str, Any]] = []
+    not_found = 0
+    uncounted = 0
+    validated = 0
+    for row in rogue_rows:
+        result = rogue_result(row)
+        if result == RESULT_CONFIRMED:
+            confirmed_rows.append(_rogue_row(row, raised=False, facility=shown))
+        elif result == RESULT_PROBABLE:
+            if (key, clean_bssid(row.get("BSSID"))) in raised:
+                confirmed_rows.append(_rogue_row(row, raised=True, facility=shown))
+            else:
+                probable_rows.append(_rogue_row(row, match_rule=_text(row.get("MatchRule")), facility=shown))
+        elif result == RESULT_NOT_FOUND:
+            not_found += 1
+        else:
+            uncounted += 1
+            continue
+        validated += 1
+    if uncounted:
+        warnings.append(
+            f"{where}{uncounted} row(s) of the validation file are not validated or carry a result that is not "
+            "recognised. They are not counted."
+        )
+    if rogue_rows and not validated:
+        # Every apparent rogue went uncounted: there is no "0 confirmed" to report.
+        return None
+    return {"confirmed": confirmed_rows, "probable": probable_rows, "not_found": not_found}
+
+
 def _rogue_values(
-    area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any], warnings: List[str]
+    area: Mapping[str, Any],
+    artifacts: Mapping[str, Any],
+    context: Mapping[str, Any],
+    warnings: List[str],
+    facilities: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    """The rogue access point validation, worked out for each facility and summed for the project.
+
+    Each facility's file is read with that facility's answer on where
+    addresses come from, and gives the facility its own result
+    (``rogue_validation`` on its row). The project's validation was
+    performed where any facility's was; else it was not possible where any
+    facility's was not possible; else it was not performed.
+    """
+
     values: Dict[str, Any] = {
         "rogue_validation": ROGUE_NOT_PERFORMED,
         "rogue_confirmed": None,
@@ -268,102 +469,58 @@ def _rogue_values(
     if not _flag_on(context, "rogue_validation"):
         return values
 
-    present = upload_present(artifacts, ROGUE_VALIDATION)
-    rows = upload_rows(artifacts, ROGUE_VALIDATION) if present else []
-    not_windows = area.get("rogue_not_windows_dhcp") is True
-
-    client_rows = [row for row in rows if is_client_equipment(row)]
-    rogue_rows = [row for row in rows if not is_client_equipment(row)]
-    if present:
-        networks = _undeclared_networks(client_rows, _typed_list(area, "facilities"))
+    facilities = facilities if facilities is not None else _typed_list(area, "facilities")
+    rows_by_key = {facility_key(row.get("name")): row for row in facilities}
+    units, unknown = facility_units(area, artifacts, ROGUE_VALIDATION)
+    _unlisted_warnings(unknown, ROGUE_VALIDATION.label, warnings)
+    named_places = len(units) > 1 or bool(unknown)
+    states: List[str] = []
+    performed: List[Tuple[Optional[str], List[Dict[str, Any]]]] = []
+    networks: List[Dict[str, Any]] = []
+    any_present = False
+    for facility, rows, present in units:
+        row = rows_by_key.get(facility_key(facility)) if facility else None
+        where = f"{facility}: " if facility and named_places else ""
+        if row is not None:
+            not_windows = row.get(DHCP_KEY) is True
+            warn_missing = row.get("rogue_count") != 0
+        else:
+            not_windows = area.get(DHCP_KEY) is True if facility is None else False
+            warn_missing = True
+        if present:
+            any_present = True
+            client_rows = [entry for entry in rows if is_client_equipment(entry)]
+            networks.extend(_undeclared_networks(client_rows, facilities, _shown(facility)))
+        state = _rogue_state(rows, present, not_windows, warn_missing, where, warnings)
+        states.append(state)
+        if row is not None:
+            row["rogue_validation"] = state
+        if state == ROGUE_PERFORMED:
+            performed.append((facility, rows))
+    if any_present:
         values["undeclared_networks"] = networks
         values["undeclared_count"] = len(networks)
-
-    validated = [
-        row for row in rogue_rows if rogue_result(row) in (RESULT_CONFIRMED, RESULT_PROBABLE, RESULT_NOT_FOUND)
-    ]
-    if not_windows:
-        values["rogue_validation"] = ROGUE_NOT_POSSIBLE
-        if validated:
-            warnings.append(
-                "The validation file holds validated rows, but the card records that addresses are not "
-                "served from Windows. The results in the file are not counted."
-            )
-        return values
-    if not present:
-        warnings.append(
-            "Rogue access point validation is in scope and no validation file has been uploaded. "
-            "It is recorded as not performed until one is."
-        )
-        return values
-    if rows and all(rogue_result(row) == RESULT_NOT_VALIDATED for row in rows):
-        values["rogue_validation"] = ROGUE_NOT_POSSIBLE
-        return values
-    unread = sum(1 for row in rows if rogue_result(row) is None)
-    compared = validated or any(rogue_result(row) == RESULT_CLIENT_EQUIPMENT for row in rows)
-    if rows and not compared:
-        # No row says a lease was compared. The file cannot be called a validation that found
-        # nothing: with a "Not validated" row it was not possible, and otherwise nothing was read.
-        if unread < len(rows):
-            values["rogue_validation"] = ROGUE_NOT_POSSIBLE
-        if unread:
-            warnings.append(
-                f"{unread} row(s) of the validation file carry no result the file uses "
-                f"({', '.join(_ROGUE_RESULTS.values())}). No row holds a validated result, so validation "
-                "is not recorded as performed."
-            )
+    for state in (ROGUE_PERFORMED, ROGUE_NOT_POSSIBLE):
+        if state in states:
+            values["rogue_validation"] = state
+            break
+    if not performed:
         return values
 
-    values["rogue_validation"] = ROGUE_PERFORMED
-    probable_bssids = {
-        clean_bssid(row.get("BSSID")) for row in rogue_rows if rogue_result(row) == RESULT_PROBABLE
-    }
-    raised: List[str] = []
-    for entry in _typed_list(area, "rogue_raised"):
-        bssid = clean_bssid(entry.get("bssid"))
-        if not bssid and not _text(entry.get("note")):
-            continue
-        shown = _show_bssid(entry.get("bssid"))
-        if not bssid or bssid not in probable_bssids:
-            warnings.append(
-                f"The raised access point {shown} is not a Probable row of the validation file, "
-                "so it changes nothing."
-            )
-        elif not _text(entry.get("note")):
-            warnings.append(f"The raised access point {shown} has no note, so it still counts as probable.")
-        elif bssid not in raised:
-            raised.append(bssid)
-
-    confirmed_rows: List[Dict[str, Any]] = []
-    probable_rows: List[Dict[str, Any]] = []
-    not_found = 0
-    uncounted = 0
-    for row in rogue_rows:
-        result = rogue_result(row)
-        if result == RESULT_CONFIRMED:
-            confirmed_rows.append(_rogue_row(row, raised=False))
-        elif result == RESULT_PROBABLE:
-            if clean_bssid(row.get("BSSID")) in raised:
-                confirmed_rows.append(_rogue_row(row, raised=True))
-            else:
-                probable_rows.append(_rogue_row(row, match_rule=_text(row.get("MatchRule"))))
-        elif result == RESULT_NOT_FOUND:
-            not_found += 1
-        else:
-            uncounted += 1
-    if uncounted:
-        warnings.append(
-            f"{uncounted} row(s) of the validation file are not validated or carry a result that is not "
-            "recognised. They are not counted."
-        )
-    if rogue_rows and not validated:
-        # Every apparent rogue went uncounted: there is no "0 confirmed" to report.
+    raised = _raised_rogues(area, performed, warnings)
+    found = []
+    for facility, rows in performed:
+        where = f"{facility}: " if facility and named_places else ""
+        counts = _rogue_counts(facility, rows, raised, where, warnings)
+        if counts is not None:
+            found.append(counts)
+    if not found:
         return values
-    values["rogue_confirmed"] = len(confirmed_rows)
-    values["rogue_probable"] = len(probable_rows)
-    values["rogue_not_found"] = not_found
-    values["rogue_confirmed_rows"] = confirmed_rows
-    values["rogue_probable_rows"] = probable_rows
+    values["rogue_confirmed_rows"] = [row for counts in found for row in counts["confirmed"]]
+    values["rogue_probable_rows"] = [row for counts in found for row in counts["probable"]]
+    values["rogue_confirmed"] = len(values["rogue_confirmed_rows"])
+    values["rogue_probable"] = len(values["rogue_probable_rows"])
+    values["rogue_not_found"] = sum(counts["not_found"] for counts in found)
     return values
 
 
@@ -404,10 +561,19 @@ def psk_capture_exclusions(artifacts: Mapping[str, Any]) -> Optional[Dict[str, b
     and "clinic" are two networks.
     """
 
+    stored = _stored(artifacts, PSK_CAPTURE)
+    if isinstance(stored, list):
+        return _capture_exclusions(stored)
     if not upload_present(artifacts, PSK_CAPTURE):
         return None
+    return _capture_exclusions(upload_rows(artifacts, PSK_CAPTURE))
+
+
+def _capture_exclusions(rows: Any) -> Dict[str, bool]:
     networks: Dict[str, bool] = {}
-    for row in upload_rows(artifacts, PSK_CAPTURE):
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
         name = _network_name(row.get("SSID"))
         if not name:
             continue
@@ -417,18 +583,38 @@ def psk_capture_exclusions(artifacts: Mapping[str, Any]) -> Optional[Dict[str, b
 
 
 def _psk_values(
-    artifacts: Mapping[str, Any], context: Mapping[str, Any], warnings: List[str]
+    artifacts: Mapping[str, Any],
+    context: Mapping[str, Any],
+    warnings: List[str],
+    area: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Return the capture and cracking result of each network. Never a key."""
+    """Return the capture and cracking result of each network, with the facility it was found at. Never a key.
 
-    if not _flag_on(context, "psk_crack") or not upload_present(artifacts, PSK_CRACK):
+    Each facility's results are matched to that facility's capture log. A key
+    recovered for one network name at two facilities is one key recovered.
+    """
+
+    area = area if isinstance(area, Mapping) else {}
+    if not _flag_on(context, "psk_crack"):
         return {"psk_networks": [], "psk_recovered_count": None}
+    crack_units, unlisted = facility_units(area, artifacts, PSK_CRACK)
+    crack_units = [(facility, rows) for facility, rows, present in crack_units if present]
+    if not crack_units:
+        return {"psk_networks": [], "psk_recovered_count": None}
+    _unlisted_warnings(unlisted, PSK_CRACK.label, warnings)
+    capture_units, capture_unlisted = facility_units(area, artifacts, PSK_CAPTURE)
+    _unlisted_warnings(capture_unlisted, PSK_CAPTURE.label, warnings)
+    captures = {
+        facility_key(facility) if facility else "": _capture_exclusions(rows)
+        for facility, rows, present in capture_units
+        if present
+    }
     networks: List[Dict[str, Any]] = []
     unknown = 0
-    exclusions = psk_capture_exclusions(artifacts)
     unmatched = 0
     spaced = 0
-    for row in upload_rows(artifacts, PSK_CRACK):
+    for facility, row in ((facility, row) for facility, rows in crack_units for row in rows):
+        exclusions = captures.get(facility_key(facility) if facility else "")
         # Blank unless the capture log has a row for this very network.
         name = _network_name(row.get("SSID"))
         excluded = None if exclusions is None or not name else exclusions.get(name)
@@ -458,6 +644,7 @@ def _psk_values(
                 "psk_tiers_skipped": _text(row.get("TiersSkipped"), 120) or None,
                 "psk_disconnected": method == "disconnect",
                 "psk_disconnect_excluded": excluded,
+                "facility": _shown(facility),
             }
         )
     if unknown:
@@ -476,7 +663,10 @@ def _psk_values(
             f"{spaced} network name(s) in the cracking results begin or end with a space. The space is part of "
             "the name: such a network is matched only to a capture log row written the same way."
         )
-    recovered: Optional[int] = sum(1 for network in networks if network["psk_cracked"] == PSK_RECOVERED)
+    # Names as written: "Clinic" and "clinic" are two networks.
+    recovered: Optional[int] = len(
+        {network["ssid"] for network in networks if network["psk_cracked"] == PSK_RECOVERED}
+    )
     if networks and unknown == len(networks):
         # No row holds a result: "0 recovered" would rest on nothing.
         recovered = None
@@ -655,8 +845,8 @@ def derive_wireless_extra(
     }
     values.update(project_counts)
     warnings.extend(_survey_warnings(facilities, artifacts))
-    values.update(_rogue_values(area, artifacts, context, warnings))
-    values.update(_psk_values(artifacts, context, warnings))
+    values.update(_rogue_values(area, artifacts, context, warnings, facilities))
+    values.update(_psk_values(artifacts, context, warnings, area))
     values["warnings"] = warnings
     return values
 
@@ -749,6 +939,7 @@ CARD: Dict[str, Any] = {
             "A row with no note is not raised.",
             "fields": [
                 {"path": "bssid", "label": "BSSID", "type": "text", "max_length": 32},
+                {"path": "facility", "label": "Facility (blank for any)", "type": "text", "max_length": 120},
                 {"path": "note", "label": "Why it is confirmed", "type": "text"},
             ],
         },

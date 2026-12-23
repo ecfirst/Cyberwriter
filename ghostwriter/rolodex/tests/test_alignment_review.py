@@ -358,19 +358,23 @@ CRACK_HEADER = "SSID,Capture,Method,Result,Tier\n"
 CAPTURE_HEADER = "SSID,BSSID,Capture,Method,DisconnectsSent,CapturedAt,Note\n"
 
 
+# The files are kept per facility (CA collection additions spec D.3): both for the one facility listed.
+FACILITY_AREA = {"facilities": [{"name": "HQ"}]}
+
+
 def psk_artifacts(crack_names, capture_text=None):
     artifacts = {}
     crack = CRACK_HEADER + "".join(f"{name},handshake,listen,Resisted,2\n" for name in crack_names)
-    put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CRACK, crack)
+    put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CRACK, crack, scope="HQ")
     if capture_text is not None:
-        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CAPTURE, capture_text)
+        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CAPTURE, capture_text, scope="HQ")
     return artifacts
 
 
 class PskExclusionTests(SimpleTestCase):
     def excluded(self, crack_names, capture_text=None, context=None):
         artifacts = psk_artifacts(crack_names, capture_text)
-        values = wireless_extra.derive_wireless_extra({}, artifacts, context or PSK_FLAGS)
+        values = wireless_extra.derive_wireless_extra(dict(FACILITY_AREA), artifacts, context or PSK_FLAGS)
         return (
             [(network["ssid"], network["psk_disconnect_excluded"]) for network in values["psk_networks"]],
             values["warnings"],
@@ -422,8 +426,9 @@ class PskExclusionTests(SimpleTestCase):
             wireless_extra.OPTION_ID,
             wireless_extra.PSK_CAPTURE,
             CAPTURE_HEADER + "Clinic,aa:bb:cc:00:00:01,handshake,listen,0,,\n",
+            scope="HQ",
         )
-        values = wireless_extra.derive_wireless_extra({}, artifacts, PSK_FLAGS)
+        values = wireless_extra.derive_wireless_extra(dict(FACILITY_AREA), artifacts, PSK_FLAGS)
         self.assertIs(values["psk_networks"][0]["psk_disconnect_excluded"], False)
 
     def test_out_of_scope_no_network_is_listed(self):

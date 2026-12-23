@@ -24,7 +24,13 @@ from ghostwriter.rolodex import ca_scope, option_cards, views
 from ghostwriter.rolodex.models import Project, ProjectDataFile
 from ghostwriter.rolodex.scoring import wireless_extra
 from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
-from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key, legacy_scope, resolve_facility
+from ghostwriter.rolodex.scoring.facilities import (
+    adopt_unscoped,
+    facility_index,
+    facility_key,
+    legacy_scope,
+    resolve_facility,
+)
 from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_ca_remediation import answers_for
 from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
@@ -436,3 +442,249 @@ class FacilitySurveyViewTests(TestCase):
         self.assertEqual(project.data_artifacts["wireless_data_file_name"], "w.xlsx")
         files = ProjectDataFile.objects.filter(project=project, requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG)
         self.assertEqual([data_file.requirement_context for data_file in files], ["wireless data"])
+
+
+# ---------------------------------------------------------------------------
+# D.3: the follow-on files per facility
+# ---------------------------------------------------------------------------
+
+
+def rogue(bssid, result, ssid="Lobby", reason="Strong signal; not client gear"):
+    return {"BSSID": bssid, "SSID": ssid, "Result": result, "RogueReason": reason}
+
+
+def client_gear(ssid):
+    return rogue("AA:BB:CC:00:09:01", "Client equipment", ssid=ssid, reason="Unapproved SSID on client gear")
+
+
+def psk(ssid, result="Resisted"):
+    return {"SSID": ssid, "Capture": "handshake", "Method": "listen", "Result": result}
+
+
+def flags(**changes):
+    return dict({"rogue_validation": True, "psk_crack": True}, **changes)
+
+
+def derive_files(area, rogue_files=None, crack=None, capture=None):
+    artifacts = {}
+    for spec, stored in (
+        (wireless_extra.ROGUE_VALIDATION, rogue_files),
+        (wireless_extra.PSK_CRACK, crack),
+        (wireless_extra.PSK_CAPTURE, capture),
+    ):
+        if stored is not None:
+            artifacts[spec.artifact_key] = stored
+    ctx = context(flags=flags())
+    return wireless_extra.derive_wireless_extra(dict(area), artifacts, ctx)
+
+
+TWO = {"facilities": [{"name": "HQ", "rogue_count_typed": 2}, {"name": "Annex", "rogue_count_typed": 1}]}
+
+
+class RogueByFacilityTests(SimpleTestCase):
+    def test_the_specs_are_kept_per_facility(self):
+        for spec in wireless_extra.FACILITY_UPLOADS:
+            self.assertEqual(spec.scope, "facility")
+
+    def test_each_facility_is_validated_on_its_own_and_the_project_sums_them(self):
+        files = {
+            "HQ": [rogue("AA:BB:CC:00:00:01", "Confirmed"), rogue("AA:BB:CC:00:00:02", "Not found")],
+            "Annex": [rogue("AA:BB:CC:00:00:03", "Probable"), client_gear("Staff-Test")],
+        }
+        values = derive_files(TWO, rogue_files=files)
+        self.assertEqual(values["rogue_validation"], "performed")
+        self.assertEqual([row["rogue_validation"] for row in values["facilities"]], ["performed", "performed"])
+        self.assertEqual((values["rogue_confirmed"], values["rogue_probable"], values["rogue_not_found"]), (1, 1, 1))
+        self.assertEqual(values["rogue_confirmed_rows"][0]["facility"], "HQ")
+        self.assertEqual(values["rogue_probable_rows"][0]["facility"], "Annex")
+        # An undeclared network names the facility whose file found it.
+        self.assertEqual(values["undeclared_networks"], [{"name": "Staff-Test", "facility": "Annex"}])
+        self.assertEqual(values["warnings"], [])
+
+    def test_where_addresses_come_from_is_answered_per_facility(self):
+        area = {
+            "facilities": [
+                {"name": "HQ", "rogue_count_typed": 2, "rogue_not_windows_dhcp": True},
+                {"name": "Annex", "rogue_count_typed": 1},
+            ]
+        }
+        files = {"HQ": [rogue("AA:BB:CC:00:00:01", "Confirmed")], "Annex": [rogue("AA:BB:CC:00:00:03", "Confirmed")]}
+        values = derive_files(area, rogue_files=files)
+        self.assertEqual([row["rogue_validation"] for row in values["facilities"]], ["not_possible", "performed"])
+        self.assertEqual(values["rogue_validation"], "performed")
+        self.assertEqual(values["rogue_confirmed"], 1)
+        self.assertIs(values["rogue_not_windows_dhcp"], False)
+        self.assertTrue(
+            any(warning.startswith("HQ: The validation file holds validated rows") for warning in values["warnings"])
+        )
+        only_hq = derive_files(area, rogue_files={"HQ": files["HQ"]})
+        self.assertEqual(only_hq["rogue_validation"], "not_possible")
+
+    def test_a_facility_with_rogues_and_no_file_is_named_and_one_with_none_is_not(self):
+        area = {"facilities": [{"name": "HQ", "rogue_count_typed": 2}, {"name": "Annex", "rogue_count_typed": 0}]}
+        values = derive_files(area, rogue_files={"Annex": []})
+        self.assertEqual(len(values["warnings"]), 1)
+        self.assertTrue(values["warnings"][0].startswith("HQ: Rogue access point validation is in scope"))
+        values = derive_files(area, rogue_files={"HQ": [rogue("AA:BB:CC:00:00:01", "Confirmed")]})
+        self.assertEqual(values["warnings"], [])
+        self.assertEqual([row["rogue_validation"] for row in values["facilities"]], ["performed", "not_performed"])
+
+    def test_a_file_from_before_belongs_to_the_only_facility(self):
+        area = {"facilities": [{"name": "HQ", "rogue_count_typed": 1}]}
+        values = derive_files(area, rogue_files=[rogue("AA:BB:CC:00:00:01", "Confirmed"), client_gear("Staff-Test")])
+        self.assertEqual(values["rogue_confirmed"], 1)
+        self.assertEqual(values["rogue_confirmed_rows"][0]["facility"], "HQ")
+        self.assertEqual(values["undeclared_networks"], [{"name": "Staff-Test", "facility": "HQ"}])
+        self.assertEqual(values["warnings"], [])
+
+    def test_a_file_from_before_with_two_facilities_is_counted_and_asked_for_again(self):
+        values = derive_files(TWO, rogue_files=[rogue("AA:BB:CC:00:00:01", "Confirmed")])
+        self.assertEqual(values["rogue_confirmed"], 1)
+        self.assertIsNone(values["rogue_confirmed_rows"][0]["facility"])
+        self.assertTrue(
+            any("uploaded before files were kept per facility" in warning for warning in values["warnings"])
+        )
+
+    def test_a_renamed_facility_s_file_is_still_counted_and_named(self):
+        files = {"Old Name": [rogue("AA:BB:CC:00:00:01", "Confirmed")], "HQ": [], "Annex": []}
+        values = derive_files(TWO, rogue_files=files)
+        self.assertEqual(values["rogue_confirmed"], 1)
+        self.assertTrue(any("held for Old Name" in warning for warning in values["warnings"]))
+
+    def test_a_raised_entry_raises_the_probable_row_of_its_facility(self):
+        files = {"HQ": [rogue("AA:BB:CC:00:00:05", "Probable")], "Annex": [rogue("AA:BB:CC:00:00:05", "Probable")]}
+        area = dict(
+            TWO, rogue_raised=[{"bssid": "aa:bb:cc:00:00:05", "facility": "annex", "note": "Seen on the switch"}]
+        )
+        values = derive_files(area, rogue_files=files)
+        self.assertEqual((values["rogue_confirmed"], values["rogue_probable"]), (1, 1))
+        self.assertEqual(values["rogue_confirmed_rows"][0]["facility"], "Annex")
+        area["rogue_raised"] = [{"bssid": "aa:bb:cc:00:00:05", "note": "Seen on the switch"}]
+        values = derive_files(area, rogue_files=files)
+        self.assertEqual((values["rogue_confirmed"], values["rogue_probable"]), (2, 0))
+        area["rogue_raised"] = [{"bssid": "aa:bb:cc:00:00:05", "facility": "South", "note": "x"}]
+        values = derive_files(area, rogue_files=files)
+        self.assertTrue(any("at South is not a Probable row" in warning for warning in values["warnings"]))
+
+    def test_a_project_without_facilities_reads_its_one_file_as_before(self):
+        values = derive_files({}, rogue_files=[rogue("AA:BB:CC:00:00:01", "Confirmed"), client_gear("Staff-Test")])
+        self.assertEqual(values["rogue_confirmed"], 1)
+        self.assertIsNone(values["rogue_confirmed_rows"][0]["facility"])
+        self.assertEqual(values["undeclared_networks"], [{"name": "Staff-Test", "facility": None}])
+
+
+class PskByFacilityTests(SimpleTestCase):
+    def test_a_key_recovered_at_two_facilities_is_one_key(self):
+        crack = {"HQ": [psk("Clinic", "Recovered"), psk("Lab")], "Annex": [psk("Clinic", "Recovered")]}
+        values = derive_files(TWO, crack=crack)
+        self.assertEqual(values["psk_recovered_count"], 1)
+        self.assertEqual([network["facility"] for network in values["psk_networks"]], ["HQ", "HQ", "Annex"])
+
+    def test_each_facility_s_results_are_matched_to_its_own_capture_log(self):
+        crack = {"HQ": [psk("Clinic")], "Annex": [psk("Clinic")]}
+        capture = {"HQ": [{"SSID": "Clinic", "Capture": "none", "Method": "listen", "Note": "Client excluded"}]}
+        values = derive_files(TWO, crack=crack, capture=capture)
+        self.assertEqual([network["psk_disconnect_excluded"] for network in values["psk_networks"]], [True, None])
+
+    def test_a_crack_file_from_before_with_no_facilities_is_read_as_before(self):
+        values = derive_files({}, crack=[psk("Clinic", "Recovered")], capture=[{"SSID": "Clinic", "Note": ""}])
+        self.assertEqual(values["psk_recovered_count"], 1)
+        self.assertIs(values["psk_networks"][0]["psk_disconnect_excluded"], False)
+        self.assertIsNone(values["psk_networks"][0]["facility"])
+
+
+class AdoptUnscopedTests(SimpleTestCase):
+    spec = wireless_extra.ROGUE_VALIDATION
+
+    def test_a_file_from_before_and_its_record_move_under_the_facility(self):
+        record = {"file_name": "x_Rogue-Validation.csv", "rows": 1}
+        artifacts = {
+            self.spec.artifact_key: [rogue("AA:BB:CC:00:00:01", "Confirmed")],
+            "option_upload_files": {"wireless.walkthru": {"rogue_validation": record}},
+        }
+        self.assertTrue(adopt_unscoped(artifacts, "wireless.walkthru", self.spec, "HQ"))
+        self.assertEqual(list(artifacts[self.spec.artifact_key]), ["HQ"])
+        self.assertEqual(artifacts["option_upload_files"]["wireless.walkthru"]["rogue_validation"], {"HQ": record})
+        # Already kept per facility: nothing moves.
+        self.assertFalse(adopt_unscoped(artifacts, "wireless.walkthru", self.spec, "Annex"))
+        self.assertEqual(list(artifacts[self.spec.artifact_key]), ["HQ"])
+
+
+class FacilityFileViewTests(TestCase):
+    """The follow-on files on a real project, through the option upload path."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = MgrFactory(password=PASSWORD)
+
+    def setUp(self):
+        self.client_auth = Client()
+        self.assertTrue(self.client_auth.login(username=self.user.username, password=PASSWORD))
+        self.project = ca_project(facilities=2, wifi_sites=2)
+        self.url = reverse("rolodex:project_workbook_data_update", kwargs={"pk": self.project.pk})
+        self.spec = wireless_extra.ROGUE_VALIDATION
+
+    def post_json(self, payload):
+        return self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
+
+    def upload(self, facility, text=None):
+        text = text or "BSSID,SSID,Result\nAA:BB:CC:00:00:01,Lobby,Confirmed\n"
+        data = {
+            "option_upload": SimpleUploadedFile("x_Rogue-Validation.csv", text.encode(), content_type="text/csv"),
+            "option": "wireless.walkthru",
+            "upload_key": "rogue_validation",
+            "scope": facility,
+        }
+        return self.client_auth.post(self.url, data)
+
+    def stored(self):
+        self.project.refresh_from_db()
+        return self.project.data_artifacts.get(self.spec.artifact_key)
+
+    def old_file(self):
+        artifacts = dict(self.project.data_artifacts or {})
+        artifacts[self.spec.artifact_key] = [{"BSSID": "AA:BB:CC:00:00:09", "SSID": "Old", "Result": "Confirmed"}]
+        artifacts["option_upload_files"] = {
+            "wireless.walkthru": {"rogue_validation": {"file_name": "old.csv", "rows": 1}}
+        }
+        Project.objects.filter(pk=self.project.pk).update(data_artifacts=artifacts)
+
+    def flag_on(self):
+        return option_flag(build_scoring_context(self.project, {}, {}), "wireless.walkthru", "rogue_validation")
+
+    def test_a_file_is_kept_for_a_listed_facility_only(self):
+        if not self.flag_on():
+            self.skipTest("rogue validation is not in this scope")
+        self.post_json({"areas": {"wireless": {"facilities": [{"name": "HQ"}, {"name": "Annex"}]}}})
+        response = self.upload("South")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Add the facility", response.json()["error"])
+        self.assertIsNone(self.stored())
+        self.assertEqual(self.upload("hq").status_code, 200)
+        self.assertEqual(list(self.stored()), ["HQ"])
+
+    def test_an_upload_for_the_only_facility_replaces_a_file_from_before(self):
+        if not self.flag_on():
+            self.skipTest("rogue validation is not in this scope")
+        self.post_json({"areas": {"wireless": {"facilities": [{"name": "HQ"}]}}})
+        self.old_file()
+        response = self.upload("HQ")
+        self.assertEqual(response.status_code, 200, response.content)
+        stored = self.stored()
+        self.assertEqual(list(stored), ["HQ"])
+        self.assertEqual(stored["HQ"][0]["SSID"], "Lobby")
+        record = self.project.data_artifacts["option_upload_files"]["wireless.walkthru"]["rogue_validation"]
+        self.assertEqual(list(record), ["HQ"])
+
+    def test_a_file_from_before_can_be_removed_with_two_facilities(self):
+        if not self.flag_on():
+            self.skipTest("rogue validation is not in this scope")
+        self.post_json({"areas": {"wireless": {"facilities": [{"name": "HQ"}, {"name": "Annex"}]}}})
+        self.old_file()
+        response = self.post_json(
+            {"remove_option_upload": {"option": "wireless.walkthru", "upload_key": "rogue_validation"}}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertIsNone(self.stored())
+        record = (self.project.data_artifacts.get("option_upload_files") or {}).get("wireless.walkthru") or {}
+        self.assertNotIn("rogue_validation", record)

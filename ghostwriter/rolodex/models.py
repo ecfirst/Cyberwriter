@@ -2168,6 +2168,15 @@ class Project(models.Model):
                 else ()
             )
             wireless_extra.reconcile_survey(artifacts, stored_workbook.get("wireless"), survey_file_ids)
+        if getattr(self, "is_ca_model", False):
+            # A follow-on wireless file stored before files were kept per facility is moved under its
+            # facility, or under "not stated" (CA collection additions spec D.3).
+            from ghostwriter.rolodex.scoring.facilities import adopt_unscoped, legacy_scope
+
+            stored_workbook = self.workbook_data if isinstance(self.workbook_data, dict) else {}
+            where = legacy_scope(stored_workbook.get("wireless"))
+            for spec in wireless_extra.FACILITY_UPLOADS:
+                adopt_unscoped(artifacts, wireless_extra.OPTION_ID, spec, where)
 
         if ad_artifacts and "ad" not in artifacts:
             artifacts["ad"] = dict(ad_artifacts)

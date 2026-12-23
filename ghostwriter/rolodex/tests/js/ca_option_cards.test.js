@@ -213,3 +213,13 @@ test('show_if not_equals shows the item unless the value is the one named, a val
   assert.equal(cards.showIfMatches(rule, {validation_source: 'file'}), false);
   assert.equal(cards.showIfMatches({path: 'validation_source', equals: 'file'}, {validation_source: 'file'}), true);
 });
+
+test('a facility file is chosen from the facility list, and a file from before is read as one record', () => {
+  const area = {facilities: [{name: ' HQ '}, {name: 'Annex'}, {name: ''}, 'junk', {name: 'HQ'}]};
+  assert.deepEqual(cards.facilityNames(area), ['HQ', 'Annex']);
+  assert.deepEqual(cards.facilityNames({}), []);
+  assert.deepEqual(cards.facilityNames(null), []);
+  assert.equal(cards.isLegacyRecord({file_name: 'x_Rogue-Validation.csv', rows: 3}), true);
+  assert.equal(cards.isLegacyRecord({HQ: {file_name: 'x_Rogue-Validation.csv'}}), false);
+  assert.equal(cards.isLegacyRecord(null), false);
+});

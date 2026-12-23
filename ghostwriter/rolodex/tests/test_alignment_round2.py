@@ -364,9 +364,10 @@ class NetworkNameIdentityTests(SimpleTestCase):
     def excluded(self, crack_cells, capture_text):
         artifacts = {}
         crack = CRACK_HEADER + "".join(f"{cell},handshake,listen,Resisted,2\n" for cell in crack_cells)
-        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CRACK, crack)
-        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CAPTURE, capture_text)
-        values = wireless_extra.derive_wireless_extra({}, artifacts, PSK_FLAGS)
+        # Kept for the one facility listed (CA collection additions spec D.3).
+        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CRACK, crack, scope="HQ")
+        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CAPTURE, capture_text, scope="HQ")
+        values = wireless_extra.derive_wireless_extra({"facilities": [{"name": "HQ"}]}, artifacts, PSK_FLAGS)
         return (
             [(network["ssid"], network["psk_disconnect_excluded"]) for network in values["psk_networks"]],
             values["warnings"],
@@ -415,7 +416,7 @@ class NetworkNameIdentityTests(SimpleTestCase):
         text = (
             "SSID,Capture,Method,Result,Tier,KeyLength,KeyClasses\n Clinic , handshake , listen ,Resisted,2,12,upper\n"
         )
-        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CRACK, text)
+        put(artifacts, wireless_extra.OPTION_ID, wireless_extra.PSK_CRACK, text, scope="HQ")
         stored = json.dumps(artifacts)
         self.assertIn('" Clinic "', stored)
         self.assertIn('"handshake"', stored)

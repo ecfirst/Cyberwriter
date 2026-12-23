@@ -215,10 +215,20 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "address": "10.1.4.77",
                 "host_name": "AP-UNKNOWN",
                 "scope": "10.1.4.0/24",
+                "raised": False,
+                "facility": "Main Campus",
             }
         ],
         "rogue_probable_rows": [
-            {"ssid": "NETGEAR-5G", "bssid": "AA:BB:CC:00:33:44", "address": "", "host_name": "", "scope": ""}
+            {
+                "ssid": "NETGEAR-5G",
+                "bssid": "AA:BB:CC:00:33:44",
+                "address": "",
+                "host_name": "",
+                "scope": "",
+                "match_rule": "",
+                "facility": "Main Campus",
+            }
         ],
         "undeclared_count": 1,
         "undeclared_networks": [{"name": "Clinic-Guest-2", "facility": "Main Campus"}],
@@ -237,6 +247,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "rogue_count_typed": None,
                 "survey_file": "main-campus.xlsx",
                 "rogue_not_windows_dhcp": False,
+                "rogue_validation": "performed",
             }
         ],
         "facility_counts_source": "facilities",
@@ -259,6 +270,7 @@ SAMPLE_VALUES: Dict[str, Dict[str, Any]] = {
                 "psk_tiers_skipped": "4",
                 "psk_disconnected": False,
                 "psk_disconnect_excluded": False,
+                "facility": "Main Campus",
             }
         ],
     },

@@ -515,6 +515,8 @@ class RogueValidationTests(SimpleTestCase):
                     "host_name": "ap-lab-01",
                     "scope": "10.20.30.0",
                     "raised": False,
+                    # The facility whose file holds the row: none for a file that names none.
+                    "facility": None,
                 }
             ],
         )
@@ -663,6 +665,8 @@ class RogueValidationTests(SimpleTestCase):
                     "rogue_count": None,
                     "survey_file": "",
                     "rogue_not_windows_dhcp": False,
+                    # Each facility's own validation result (CA collection additions spec D.3).
+                    "rogue_validation": "not_performed",
                 }
             ],
         )
@@ -692,7 +696,7 @@ class RogueValidationTests(SimpleTestCase):
         self.assertEqual(facility_list["unique"], "name")
         raised = sections["rogue_raised"]
         self.assertEqual((raised["type"], raised["stamp"], raised["flag"]), ("list", True, "rogue_validation"))
-        self.assertEqual([field["path"] for field in raised["fields"]], ["bssid", "note"])
+        self.assertEqual([field["path"] for field in raised["fields"]], ["bssid", "facility", "note"])
         self.assertEqual(sections["warnings"]["type"], "warnings")
         # Where addresses come from is asked per facility (CA collection additions spec D.3).
         tick = facility_list["fields"][-1]
@@ -797,6 +801,7 @@ class PskCrackTests(SimpleTestCase):
                 "psk_tiers_skipped": None,
                 "psk_disconnected": True,
                 "psk_disconnect_excluded": None,
+                "facility": None,
             },
         )
         self.assertEqual(
@@ -1120,11 +1125,13 @@ class CardAndRebuildTests(TestCase):
     def post_json(self, payload):
         return self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
 
-    def upload(self, text, key, name):
+    def upload(self, text, key, name, facility="Main Clinic"):
         data = {
             "option_upload": SimpleUploadedFile(name, text.encode(), content_type="text/csv"),
             "option": "wireless.walkthru",
             "upload_key": key,
+            # Kept per facility (CA collection additions spec D.3).
+            "scope": facility,
         }
         return self.client_auth.post(self.url, data)
 
@@ -1153,13 +1160,15 @@ class CardAndRebuildTests(TestCase):
             "Clinic-Staff,WPA2-PSK,handshake,listen,Recovered,2,412000,1864,221,11,lower+digits,1;2,\n"
         )
         with registered(*ALL_DEFINITIONS):
+            facility = {"name": "Main Clinic", "address": "1 Example Street", "rogue_count_typed": 5}
+            self.assertEqual(self.post_json({"areas": {"wireless": {"facilities": [facility]}}}).status_code, 200)
             self.assertEqual(self.upload(rogue_text, "rogue_validation", "x_Rogue-Validation.csv").status_code, 200)
             self.assertEqual(self.upload(psk_text, "psk_crack", "x_PSK-Crack.csv").status_code, 200)
             response = self.post_json(
                 {
                     "areas": {
                         "wireless": {
-                            "facilities": [{"name": "Main Clinic", "address": "1 Example Street", "rogue_count": 5}],
+                            "facilities": [facility],
                             "rogue_raised": [{"bssid": "AA:BB:CC:00:00:02", "note": "Seen on the switch"}],
                             "rogue_confirmed": 99,
                         },

@@ -1315,6 +1315,71 @@ def _upload_refused_before_refresh(request, project=None):
     return None
 
 
+FACILITY_UNKNOWN_MESSAGE = (
+    "No facility of that name is listed. Add the facility on the Wireless card first, then upload its file."
+)
+
+
+def _facility_area(project) -> Dict[str, Any]:
+    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
+    area = workbook.get("wireless")
+    return area if isinstance(area, dict) else {}
+
+
+def _listed_facility(project, named) -> Optional[str]:
+    """The facility of the Wireless card's list that ``named`` names, as its files are stored, or ``None``."""
+
+    from ghostwriter.rolodex.scoring.facilities import resolve_facility
+
+    return resolve_facility(_facility_area(project), named)
+
+
+def _held_facility(artifacts, spec, named) -> str:
+    """The key a facility's file is held under, matched without regard to case; ``named`` cleaned if none is."""
+
+    from ghostwriter.rolodex.option_uploads import stored_upload
+    from ghostwriter.rolodex.scoring.facilities import facility_key
+
+    held = stored_upload(artifacts, spec)
+    wanted = facility_key(named)
+    if isinstance(held, Mapping):
+        for key in held:
+            if str(key).casefold() == wanted:
+                return str(key)
+    return clean_scope(named)
+
+
+def _held_legacy_facility(project, artifacts, spec) -> Optional[str]:
+    """Where a file from before files were kept per facility was moved to, when a file is held there."""
+
+    from ghostwriter.rolodex.option_uploads import stored_upload
+    from ghostwriter.rolodex.scoring.facilities import legacy_scope
+
+    held = stored_upload(artifacts, spec)
+    where = _held_facility(artifacts, spec, legacy_scope(_facility_area(project)))
+    return where if isinstance(held, Mapping) and where in held else None
+
+
+def _settle_facility_files(project, artifacts, option_id, spec, facility) -> Optional[str]:
+    """Ready a facility-scoped file's storage for a change, and return where a file from before now lies.
+
+    A file stored before files were kept per facility is moved under the
+    only facility, or under "not stated". With ``facility``, a file held for
+    the same facility under another spelling of its name is dropped, so the
+    new file replaces it rather than standing beside it.
+    """
+
+    from ghostwriter.rolodex.scoring.facilities import adopt_unscoped, legacy_scope
+
+    where = legacy_scope(_facility_area(project))
+    adopted = where if adopt_unscoped(artifacts, option_id, spec, where) else None
+    if facility is not None:
+        held = _held_facility(artifacts, spec, facility)
+        if held != facility:
+            remove_upload(artifacts, option_id, spec, scope=held)
+    return adopted
+
+
 WIRELESS_SURVEY_SHEETS = frozenset({"Client", "Rogue", "Open", "PSKs", "Hidden", "802.1x"})
 # Where the survey workbooks of a project with a scope are held (scoring/wireless_extra.py).
 WIRELESS_SURVEY_KEY = "wireless_survey"
@@ -5907,6 +5972,9 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 return JsonResponse(
                     {"error": f"A {spec.scope} name is required for this upload."}, status=400
                 )
+        if spec.scope == "facility" and _listed_facility(project, request.POST.get("scope")) is None:
+            # A file is kept for a facility the Wireless card names (CA collection additions spec D.3).
+            return JsonResponse({"error": FACILITY_UNKNOWN_MESSAGE}, status=400)
 
         try:
             parsed = read_upload(upload, spec)
@@ -5926,6 +5994,12 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             )
 
         artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        if spec.scope == "facility":
+            # Checked again against the list as it stands now.
+            scope = _listed_facility(project, request.POST.get("scope"))
+            if scope is None:
+                return JsonResponse({"error": FACILITY_UNKNOWN_MESSAGE}, status=400)
+            _settle_facility_files(project, artifacts, definition.option_id, spec, scope)
         try:
             store_upload(
                 artifacts,
@@ -5948,11 +6022,19 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         if error:
             return JsonResponse({"error": error}, status=400)
         scope = clean_scope(removal.get("scope")) if spec.scope else None
+        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        if spec.scope == "facility":
+            # A file from before files were kept per facility is moved under its facility first, and
+            # is what a removal naming no facility removes.
+            adopted = _settle_facility_files(project, artifacts, definition.option_id, spec, None)
+            if scope:
+                scope = _held_facility(artifacts, spec, scope)
+            else:
+                scope = adopted or _held_legacy_facility(project, artifacts, spec)
         if spec.scope and not scope:
             return JsonResponse(
                 {"error": f"A {spec.scope} name is required to remove this file."}, status=400
             )
-        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
         remove_upload(artifacts, definition.option_id, spec, scope=scope)
         project.data_artifacts = artifacts
         return self._option_upload_response(project)
