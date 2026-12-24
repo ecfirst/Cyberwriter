@@ -79,6 +79,7 @@ from ghostwriter.rolodex.password_scope import (
 from ghostwriter.rolodex.report_card_grades import has_provenance, sync_grade_aliases
 from ghostwriter.rolodex import benchmark_results
 from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMARY_KEY
+from ghostwriter.rolodex.scoring import report_scope
 from ghostwriter.rolodex.scoring.benchmarks import (
     platforms_of_project,
     scope_benchmark_summary,
@@ -865,6 +866,9 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
             )
             # The project's own values, withheld the same way, for what reads them whole.
             withheld_workbook, _responses, withheld_cap = benchmark_results.withheld_attack_paths(instance)
+        # The values the option-card files fill, worked out again by the scope and the rules of now,
+        # before anything below reads them (the sample's tags, the rich text): ``report_scope``.
+        data["workbook_data"] = report_scope.report_workbook(instance, data.get("workbook_data"))
         self._apply_share_path_masking(data)
         self._apply_dns_report_values(data)
         self._apply_sample_buckets(data)
@@ -899,6 +903,7 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         )
         # Last, so nothing above can put them back.
         self._withhold_analyst_evidence(data)
+        self._hold_to_current_scope(instance, data)
         return data
 
     @staticmethod
@@ -914,33 +919,23 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         workbook values (the confirmed rows, the counts) and the report keys.
         """
 
-        from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY
-        from ghostwriter.rolodex.scoring.registry import analyst_only_uploads
-
         artifacts = data.get("data_artifacts")
-        if not isinstance(artifacts, dict):
-            return
-        kept = dict(artifacts)
-        files = kept.get(OPTION_UPLOAD_FILES_KEY)
-        if isinstance(files, dict):
-            files = {key: dict(value) if isinstance(value, dict) else value for key, value in files.items()}
-        else:
-            files = None
-        for option_id, spec in analyst_only_uploads():
-            if spec.artifact_subkey is None:
-                kept.pop(spec.artifact_key, None)
-            elif isinstance(kept.get(spec.artifact_key), dict):
-                section = dict(kept[spec.artifact_key])
-                section.pop(spec.artifact_subkey, None)
-                if section:
-                    kept[spec.artifact_key] = section
-                else:
-                    kept.pop(spec.artifact_key)
-            if files is not None and isinstance(files.get(option_id), dict):
-                files[option_id].pop(spec.key, None)
-        if files is not None:
-            kept[OPTION_UPLOAD_FILES_KEY] = {key: value for key, value in files.items() if value}
-        data["data_artifacts"] = kept
+        if isinstance(artifacts, dict):
+            data["data_artifacts"] = report_scope.withhold_analyst_evidence(artifacts)
+
+    @staticmethod
+    def _hold_to_current_scope(instance, data):
+        """Take the option-card files the scope as it is now does not take out of the artifacts a report reads.
+
+        A file kept from an earlier scope (a build selection after a move to
+        Express or to a sample, any file of an option taken out of scope) is
+        not a result of this assessment, whether or not the project was
+        rebuilt since (review CW-CC-03-R1). The values worked out from the
+        files were worked out again above (``report_scope.report_workbook``).
+        The stored copies are not touched.
+        """
+
+        data["data_artifacts"] = report_scope.report_artifacts(instance, data.get("data_artifacts"))
 
     @staticmethod
     def _format_data_responses(raw_responses, workbook_data):

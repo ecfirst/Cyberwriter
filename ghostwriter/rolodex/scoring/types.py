@@ -158,6 +158,13 @@ class OptionDefinition:
     card's fields took their present shape, into that shape without
     changing what is stored: the page shows its result, and a save of the
     card is checked against it (``option_cards.normalize_card_payload``).
+
+    ``read_values`` works out again, on every read of the stored values
+    (the page, the workbook's answers), values a rebuild worked out from the
+    files, where one stored by earlier rules must not be shown as current
+    (review CW-CC-06-R1). It is given the area, the stored artifacts and the
+    scoring context, and returns the keys it replaces. Nothing stored is
+    changed.
     """
 
     area: str
@@ -185,6 +192,7 @@ class OptionDefinition:
     risk_words: bool = True
     export_name: str = ""
     adapt_stored: Optional[Callable[[Any], Dict[str, Any]]] = field(default=None, hash=False, compare=False)
+    read_values: Optional[DeriveFunction] = field(default=None, hash=False, compare=False)
 
     @property
     def option_id(self) -> str:

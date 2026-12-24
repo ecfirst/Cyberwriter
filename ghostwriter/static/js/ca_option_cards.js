@@ -475,9 +475,17 @@
     table.appendChild(thead);
     var body = el('tbody');
     body.setAttribute('data-oc-list', section.path);
+    // A list whose rows carry an identity (the facility list): each stored row keeps it through a
+    // rename, a reorder or the removal of another row; a row added here has none until it is saved,
+    // so it takes nothing of a row removed before it (review CW-CC-04-R1).
+    var identity = typeof section.identity === 'string' ? section.identity : '';
+    if (identity) { body.setAttribute('data-oc-identity', identity); }
     var addRow = function (item) {
       var row = el('tr');
       row.setAttribute('data-oc-item', '1');
+      if (identity && item && typeof item[identity] === 'string' && item[identity]) {
+        row.setAttribute('data-oc-row-id', item[identity]);
+      }
       fields.forEach(function (field) {
         var cell = el('td');
         var input = buildInput(field, item ? item[field.path] : undefined);
@@ -952,11 +960,14 @@
     });
     cardRoot.querySelectorAll('[data-oc-list]').forEach(function (list) {
       var items = [];
+      var identity = list.getAttribute('data-oc-identity');
       list.querySelectorAll('[data-oc-item]').forEach(function (row) {
         var item = {};
         row.querySelectorAll('[data-oc-item-field]').forEach(function (input) {
           item[input.getAttribute('data-oc-item-field')] = readInput(input);
         });
+        var rowId = identity ? row.getAttribute('data-oc-row-id') : null;
+        if (rowId) { item[identity] = rowId; }
         items.push(item);
       });
       setPath(result, list.getAttribute('data-oc-list'), items);

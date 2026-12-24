@@ -4124,6 +4124,42 @@ class ProjectArtifactFile(models.Model):
         return f"{self.project} - {self.artifact_key}"
 
 
+class RetiredSourceFile(models.Model):
+    """An uploaded file whose row was replaced or removed, and whose bytes are still to be deleted.
+
+    Written in the transaction that deletes the row (``artifact_storage.retire_source_file``),
+    so it exists exactly when that deletion was kept: a rollback takes it back with the row.
+    Once committed, the bytes at ``name`` are deleted when no stored row of any project names
+    them, and the record goes. Where that fails (storage or the database not reachable), the
+    record stays for a later settle of the project, or ``manage.py retry_retired_uploads``, to
+    try again (review CW-CC-02-R1). ``byte_size`` and ``modified_at`` are the file's as it was
+    retired: a file found at the name with other values is another file, and is kept.
+    """
+
+    project = models.ForeignKey(
+        Project,
+        related_name="retired_source_files",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    name = models.CharField("Storage Name", max_length=255)
+    byte_size = models.BigIntegerField("File Size (bytes)", null=True, blank=True)
+    modified_at = models.DateTimeField("File Modified", null=True, blank=True)
+    retired_at = models.DateTimeField(auto_now_add=True)
+    attempts = models.PositiveIntegerField("Failed Attempts", default=0)
+    last_error = models.CharField("Last Error Type", max_length=100, blank=True, default="")
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["id"]
+        verbose_name = "Retired source file"
+        verbose_name_plural = "Retired source files"
+
+    def __str__(self):
+        return f"Retired source file {self.pk}"
+
+
 class ShareFindingsExportLog(models.Model):
     """Records each time the full-path file share findings workbook is produced.
 

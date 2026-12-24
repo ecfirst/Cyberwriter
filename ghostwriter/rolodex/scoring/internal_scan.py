@@ -12,6 +12,7 @@ validation file (``validation_results``, CA collection additions spec Part A).
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -20,6 +21,8 @@ from ghostwriter.rolodex.scoring import validation_results
 from ghostwriter.rolodex.scoring.common import norm
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.types import CellRule, OptionDefinition, UploadSpec
+
+logger = logging.getLogger(__name__)
 
 OPTION_ID = "internal.nexpose"
 WORKBOOK_KEY = "internal_nexpose"
@@ -730,6 +733,36 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     return values
 
 
+FULL_SCAN_WARNING_PREFIX = "The build selection of "
+FULL_SCAN_UNREAD_WARNING = "The build selection could not be read again. Upload it again to report its counts."
+
+
+def read_full_scan(area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]):
+    """The build selection's values as a read shows them, worked out from the files again (review CW-CC-06-R1).
+
+    A rebuild by earlier rules counted rows the upload refuses now, and a
+    rebuild under an earlier scope counted a selection the scope no longer
+    takes: neither stored count is shown. The card's warnings about the
+    selection are worked out again with it; its other warnings are kept.
+    """
+
+    try:
+        full_scan = build_full_scan(artifacts) if full_scan_allowed(context) else empty_full_scan()
+        warnings = _full_scan_warnings(full_scan)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: an error's text can hold a row's text.
+        logger.error("The build selection could not be read again: %s", type(exc).__name__)
+        full_scan, warnings = empty_full_scan(), [FULL_SCAN_UNREAD_WARNING]
+    stored = area.get("warnings") if isinstance(area, Mapping) else None
+    kept = [
+        warning
+        for warning in (stored if isinstance(stored, list) else [])
+        if not (isinstance(warning, str) and warning.startswith(FULL_SCAN_WARNING_PREFIX))
+        and warning != FULL_SCAN_UNREAD_WARNING
+    ]
+    return {FULL_SCAN_KEY: full_scan, "warnings": kept + warnings}
+
+
 def _full_scan_warnings(full_scan: Mapping[str, Any]) -> List[str]:
     """Name the sites whose build selection holds rows the upload would refuse now."""
 
@@ -741,7 +774,7 @@ def _full_scan_warnings(full_scan: Mapping[str, Any]) -> List[str]:
     if not unsound:
         return []
     return [
-        "The build selection of " + ", ".join(unsound) + " holds rows that contradict themselves (a workstation "
+        FULL_SCAN_WARNING_PREFIX + ", ".join(unsound) + " holds rows that contradict themselves (a workstation "
         "with no address, or a row outside the pool that is not a missing reference machine). Its counts are left "
         "empty until the file is uploaded again."
     ]
@@ -763,11 +796,19 @@ def late_derive(
     """Tag each Nexpose host row with its sample bucket, matched on address.
 
     Runs once the internal Nexpose export has filled ``top_hosts`` and
-    ``host_counts``. With no selection file the rows are left as they are.
+    ``host_counts``. With no selection file a row keeps no tag: one left by
+    a selection that is gone, or that a report does not read under the scope
+    of now (``report_scope``), is not a bucket of this assessment's. Rows
+    that carry no tag are left as they are.
     """
 
     if not upload_present(artifacts, SAMPLE_SELECTION):
-        return {}
+        untagged: Dict[str, Any] = {}
+        for key in ("top_hosts", "host_counts"):
+            rows = area.get(key)
+            if isinstance(rows, list) and any(isinstance(row, Mapping) and row.get("bucket") for row in rows):
+                untagged[key] = _tagged(rows, {})
+        return untagged
     buckets = sample_buckets(artifacts)
     values: Dict[str, Any] = {}
     for key in ("top_hosts", "host_counts"):
@@ -947,5 +988,6 @@ DEFINITIONS = (
         card=CARD,
         derive=derive,
         late_derive=late_derive,
+        read_values=read_full_scan,
     ),
 )

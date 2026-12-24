@@ -205,23 +205,31 @@ def ad_comparison_sentence(counts: Dict[str, Any]) -> str:
     return f"{first} {second}"
 
 
-def _ad_comparison_coverage(project) -> Dict[str, Any]:
+def _collection_context(project) -> Dict[str, Any]:
+    from ghostwriter.rolodex.scoring.context import build_scoring_context
+
+    return build_scoring_context(project, project.workbook_data, project.data_artifacts)
+
+
+def _artifacts(project) -> Dict[str, Any]:
+    return project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
+
+
+def _ad_comparison_coverage(project, scoring_context: Dict[str, Any]) -> Dict[str, Any]:
     """Return the comparison counts and sentence, while Active Directory is in scope and a file is held.
 
-    The caller asks only while the internal scan is in scope.
+    The caller asks only while the internal scan is in scope. The counts are
+    worked out from the files as they are stored, by the rules and the scope
+    of now: what a rebuild stored may be of earlier rules or an earlier scope
+    (review CW-CC-06-R1).
 
     Only the counts: the files' rows are the analyst's, and are not listed in the report.
     """
 
-    from ghostwriter.rolodex.models import normalize_project_scoping
-    from ghostwriter.rolodex.workbook import scoping_option_selected
+    from ghostwriter.rolodex.scoring import internal_scan
 
-    if not scoping_option_selected(normalize_project_scoping(getattr(project, "scoping", {})), "iam", "ad"):
-        return {}
-    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
-    area = workbook.get("internal_nexpose")
-    stored = area.get("ad_comparison") if isinstance(area, dict) else None
-    if not isinstance(stored, dict):
+    stored = internal_scan.ad_comparison(_artifacts(project), scoring_context)
+    if not stored.get("sites"):
         return {}
     keys = ("matched", "ad_only_active", "nexpose_only_windows", "no_name")
     counts: Dict[str, Any] = {key: whole_number(stored.get(key)) for key in keys}
@@ -273,21 +281,29 @@ def full_scan_sentence(counts: Dict[str, Any]) -> str:
     return sentence
 
 
-def _stored_full_scan(project) -> Dict[str, Any]:
-    workbook = project.workbook_data if isinstance(project.workbook_data, dict) else {}
-    area = workbook.get("internal_nexpose")
-    stored = area.get("full_scan") if isinstance(area, dict) else None
-    return stored if isinstance(stored, dict) else {}
+def current_full_scan(project, scoring_context: Dict[str, Any]) -> Dict[str, Any]:
+    """The build selection's counts, worked out from the files as they are stored (review CW-CC-06-R1).
+
+    A count a rebuild stored may have been worked out by earlier rules (from
+    rows the upload refuses now), or under an earlier scope: neither is read.
+    Empty while the scope takes no build selection.
+    """
+
+    from ghostwriter.rolodex.scoring import internal_scan
+
+    if not internal_scan.full_scan_allowed(scoring_context):
+        return internal_scan.empty_full_scan()
+    return internal_scan.build_full_scan(_artifacts(project))
 
 
-def _full_selection_coverage(project) -> Dict[str, Any]:
+def _full_selection_coverage(full_scan: Dict[str, Any]) -> Dict[str, Any]:
     """Return a Comprehensive's selection counts and sentence, once every figure is known.
 
     The caller takes the hosts discovered from the summary files on their
     own, for a full scan the sample gives no figure for.
     """
 
-    stored = _stored_full_scan(project)
+    stored = full_scan
     counts = {key: whole_number(stored.get(key)) for key in FULL_SCAN_REPORT_KEYS}
     coverage: Dict[str, Any] = {}
     if all(value is not None for value in counts.values()):
@@ -370,13 +386,15 @@ def build_ca_report_context(project, *, workbook: Any = None, cap: Any = None) -
             coverage["hosts_scanned"] = _full_scan_hosts(project)
         # The build selection is the full scan's, at Comprehensive: a selection kept from a scope
         # that no longer applies (an Express, a sample) is not this assessment's (review CW-CC-03).
+        scoring_context = _collection_context(project)
         if not is_express and coverage["selection"] == "full":
-            coverage.update(_full_selection_coverage(project))
+            full_scan = current_full_scan(project, scoring_context)
+            coverage.update(_full_selection_coverage(full_scan))
             if coverage.get("hosts_discovered") is None:
-                coverage["hosts_discovered"] = whole_number(_stored_full_scan(project).get("hosts_discovered"))
+                coverage["hosts_discovered"] = whole_number(full_scan.get("hosts_discovered"))
         # Discovery is the internal scan's: with the scan out of scope its comparison is not reported,
         # whatever is still stored (review CW-CC-03).
-        coverage.update(_ad_comparison_coverage(project))
+        coverage.update(_ad_comparison_coverage(project, scoring_context))
     context[KEY_INTERNAL_COVERAGE] = coverage
 
     # From the items in scope, not the depth: an adjustment can add the

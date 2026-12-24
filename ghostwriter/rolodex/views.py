@@ -1463,8 +1463,9 @@ def _workbook_answer(project, answer: Dict[str, Any], projections) -> Dict[str, 
     benchmark counts or the attack-path values are not current
     (``projections``), copies without them, carrying the marks that say so.
     ``attack_paths_current`` says which the answer is, so the page does not
-    take a missing mark for values worked out again. Nothing stored is
-    changed.
+    take a missing mark for values worked out again. The cards' areas are
+    as the page draws them (``option_cards.adapt_stored_workbook``). Nothing
+    stored is changed.
     """
 
     answer = dict(answer)
@@ -1473,7 +1474,9 @@ def _workbook_answer(project, answer: Dict[str, Any], projections) -> Dict[str, 
         workbook, artifacts = benchmark_results.withheld_projection(project, workbook, artifacts)
     if not projections.attack_paths and isinstance(workbook, Mapping):
         workbook = benchmark_results.withheld_attack_paths(project, workbook, {}, {})[0]
-    answer["workbook_data"] = workbook
+    # The cards' areas as the page draws them (review CW-CC-04-R1, CW-CC-06-R1): in the cards'
+    # present shape, each facility row with its identity, and the values a read works out again.
+    answer["workbook_data"] = adapt_stored_workbook(project, workbook)
     if "data_artifacts" in answer:
         answer["data_artifacts"] = artifacts
     answer["attack_paths_current"] = bool(projections.attack_paths)

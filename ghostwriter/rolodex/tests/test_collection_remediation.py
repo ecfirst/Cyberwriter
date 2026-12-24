@@ -485,18 +485,24 @@ class LegacyFacilityCardTests(SimpleTestCase):
             wireless_extra.WIRELESS_WALKTHRU, {"facilities": posted}, stored, legacy_context(rogue_validation)
         )["facilities"]
 
-    def blank_post(self, rows, **changes):
+    def old_page_post(self, rows, **changes):
+        """What a page drawn before the typed counts and the answer were offered sends: neither, and no identity."""
+
         posted = []
         for row in rows:
             entry = {"name": row["name"], "address": row.get("address")}
-            entry.update({f"{key}_typed": None for key in COUNT_KEYS})
-            entry["rogue_not_windows_dhcp"] = False
+            entry.update({key: row.get(key) for key in COUNT_KEYS})
             posted.append(dict(entry, **changes.get(row["name"], {})))
         return posted
 
+    def shown(self, stored):
+        """The rows as the page draws them now: typed counts, the answer and each row's identity."""
+
+        return wireless_extra.adapt_stored_area(stored)["facilities"]
+
     def test_a_page_that_did_not_show_the_counts_keeps_them_and_the_answer(self):
         stored = {"facilities": [dict(row) for row in LEGACY_ROWS], "rogue_not_windows_dhcp": True}
-        saved = self.normalize(self.blank_post(LEGACY_ROWS, HQ={"address": "9 New Road"}), stored)
+        saved = self.normalize(self.old_page_post(LEGACY_ROWS, HQ={"address": "9 New Road"}), stored)
         self.assertEqual(saved[0]["address"], "9 New Road")
         self.assertEqual([saved[0][f"{key}_typed"] for key in COUNT_KEYS], [6, 2, 0, 1])
         self.assertEqual([saved[1][f"{key}_typed"] for key in COUNT_KEYS], [0, None, 3, 0])
@@ -504,19 +510,25 @@ class LegacyFacilityCardTests(SimpleTestCase):
 
     def test_a_typed_change_on_the_first_save_wins(self):
         stored = {"facilities": [dict(row) for row in LEGACY_ROWS]}
-        saved = self.normalize(self.blank_post(LEGACY_ROWS, HQ={"open_count_typed": 4}), stored)
+        posted = [{"row_id": row["row_id"], "name": row["name"]} for row in self.shown(stored)]
+        posted[0]["open_count_typed"] = 4
+        saved = self.normalize(posted, stored)
         self.assertEqual(saved[0]["open_count_typed"], 4)
         self.assertEqual(saved[0]["psk_count_typed"], 2)
 
     def test_once_saved_in_the_new_shape_a_count_can_be_emptied(self):
         stored = {"facilities": [dict(LEGACY_ROWS[0], **{f"{key}_typed": 5 for key in COUNT_KEYS})]}
-        saved = self.normalize(self.blank_post(LEGACY_ROWS[:1]), stored)
+        posted = [dict({"name": "HQ"}, **{f"{key}_typed": None for key in COUNT_KEYS})]
+        saved = self.normalize(posted, stored)
         self.assertEqual([saved[0][f"{key}_typed"] for key in COUNT_KEYS], [None] * 4)
 
     def test_a_renamed_row_keeps_its_counts(self):
         stored = {"facilities": [dict(LEGACY_ROWS[0])]}
-        saved = self.normalize(self.blank_post([{"name": "Head Office"}]), stored)
+        row_id = self.shown(stored)[0]["row_id"]
+        saved = self.normalize([{"row_id": row_id, "name": "Head Office"}], stored)
+        self.assertEqual(saved[0]["name"], "Head Office")
         self.assertEqual(saved[0]["open_count_typed"], 6)
+        self.assertEqual(saved[0]["row_id"], row_id)
 
     def test_an_answer_the_scope_does_not_offer_now_is_kept(self):
         stored = {"facilities": [{"name": "HQ", "rogue_not_windows_dhcp": True, "open_count_typed": 1}]}
@@ -561,14 +573,12 @@ class LegacyFacilityViewTests(TestCase):
         self.assertEqual(page.status_code, 200)
         shown = page.context["workbook_data_json"]["wireless"]["facilities"]
         self.assertEqual([shown[0][f"{key}_typed"] for key in COUNT_KEYS], [6, 2, 0, 1])
-        # What a page drawn before the counts were shown sends back: every field, blank.
+        # What a page drawn before the counts were shown sends back: the fields it had, and no identity.
         posted = [
-            dict(
-                {"name": row["name"], "address": row["address"], "rogue_not_windows_dhcp": False},
-                **{f"{key}_typed": None for key in COUNT_KEYS},
-            )
+            dict({"name": row["name"], "address": row["address"]}, **{key: None for key in COUNT_KEYS})
             for row in LEGACY_ROWS
         ]
+        posted[1] = {"name": LEGACY_ROWS[1]["name"], "address": LEGACY_ROWS[1]["address"]}
         posted[0]["address"] = "9 New Road"
         response = self.post_json({"areas": {"wireless": {"facilities": posted}}})
         self.assertEqual(response.status_code, 200, response.content)

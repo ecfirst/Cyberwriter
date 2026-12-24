@@ -36,26 +36,39 @@ anything stored, so its bytes outlive its row until a commit keeps the change:
 * ``stage_source_file`` writes the new file under a name of its own, in the
   project's own folder (``project_source_folder``), and remembers the name
   before the row is saved.
-* ``retire_source_file`` deletes the row and remembers its name, without
-  deleting the bytes: the delete signal leaves this one file alone
-  (``source_delete_deferred``).
+* ``retire_source_file`` deletes the row without deleting the bytes (the
+  delete signal leaves this one file alone: ``source_delete_deferred``), and
+  writes a record of the file (``RetiredSourceFile``) in the same transaction.
 
-Settling then checks each name against the ``ProjectDataFile`` rows as stored.
-A rollback brings the old row back and keeps its file, and deletes the staged
-one; a commit deletes the retired file. The sweep of a project's folder of such
-files deletes only what no stored row of any project names, past the grace.
+Settling then checks each staged name against the ``ProjectDataFile`` rows as
+stored: a rollback deletes the staged file. The retired files are kept by their
+records, not by this thread's memory (review CW-CC-02-R1): a rollback takes the
+record back with the row, so the file is never deleted; a commit keeps it, and
+the settle that follows deletes the file at the record's exact name once no
+stored row of any project names it, and then the record. Where that fails (the
+storage or the database not reachable), the record stays: a later settle of the
+same project tries again, up to ``RETIRE_ATTEMPTS`` times, and
+``manage.py retry_retired_uploads`` tries any record, from any process. A file
+already gone counts as deleted. A file found at the name with another size or
+time than it was retired with is another file, and is kept. The sweep of a
+project's folder of staged files deletes only what no stored row of any project
+names, past the grace; nothing else is swept, so a file retired from the shared
+upload folder (one uploaded before files were staged) is deleted only by its
+record.
 """
 
 # Standard Libraries
 import logging
 import threading
 import uuid
+from collections import Counter
 from datetime import timedelta
 
 # Django Imports
 from django.apps import apps
 from django.core.files.base import File
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -69,6 +82,10 @@ _MODELS = {ARTIFACT: "ProjectArtifactFile", SOURCE: "ProjectDataFile"}
 #: No request or background rebuild runs this long, so a younger one may
 #: belong to work still in progress.
 ORPHAN_GRACE = timedelta(hours=24)
+#: Failed attempts a settle makes at a retired file; past them only ``retry_retired_uploads`` tries it.
+RETIRE_ATTEMPTS = 10
+#: What became of a retired file (``retry_retired``).
+DELETED, GONE, KEPT, FAILED, BUSY = "deleted", "gone", "kept", "failed", "busy"
 
 _state = threading.local()
 
@@ -147,14 +164,16 @@ def stage_source_file(data_file, filename, content) -> None:
 def retire_source_file(data_file) -> None:
     """Delete ``data_file``'s row and keep its bytes until the change is kept.
 
-    The file goes once a commit has kept the deletion; on a rollback the row
-    comes back and its file is still there. A file another stored row names
-    is never deleted.
+    A record of the file is written in the caller's transaction, before the
+    row goes. The file goes once a commit has kept both (``retry_retired``);
+    on a rollback the row comes back, the record goes, and the file is still
+    there. A file another stored row names is never deleted.
     """
 
     name = data_file.file.name or ""
     if name:
-        _remember(data_file.file.storage, name, data_file.project_id, SOURCE)
+        _record_retirement(data_file, name)
+        _retired_projects().add(data_file.project_id)
     deferred = _deferred()
     deferred.add(name)
     try:
@@ -162,6 +181,27 @@ def retire_source_file(data_file) -> None:
     finally:
         deferred.discard(name)
     settle_when_done()
+
+
+def _record_retirement(data_file, name) -> None:
+    storage = data_file.file.storage
+    byte_size = modified_at = None
+    try:
+        byte_size = storage.size(name)
+        modified_at = storage.get_modified_time(name)
+    except Exception:  # pylint: disable=broad-except
+        # Not there now, or a storage that cannot say: the record names the file alone.
+        pass
+    apps.get_model("rolodex", "RetiredSourceFile").objects.create(
+        project_id=data_file.project_id, name=name, byte_size=byte_size, modified_at=modified_at
+    )
+
+
+def _retired_projects() -> set:
+    projects = getattr(_state, "retired", None)
+    if projects is None:
+        projects = _state.retired = set()
+    return projects
 
 
 def _deferred() -> set:
@@ -185,7 +225,7 @@ def settle_when_done() -> None:
     registered inside that savepoint went with it.
     """
 
-    if _pending():
+    if _pending() or _retired_projects():
         transaction.on_commit(_settle, robust=True)
 
 
@@ -215,14 +255,131 @@ def _delete(storage, name) -> None:
 
 def _settle() -> None:
     pending = _pending()
-    if not pending:
+    retired = _retired_projects()
+    if not pending and not retired:
         return
     remembered = list(pending)
     del pending[:]
+    projects = set(retired)
+    retired.clear()
     for kind in (ARTIFACT, SOURCE):
         names = [entry for entry in remembered if entry[3] == kind]
         if names:
             _settle_kind(kind, names)
+    if projects:
+        retry_retired(projects)
+        storage = apps.get_model("rolodex", "ProjectDataFile")._meta.get_field("file").storage
+        swept = {project_id for _storage, _name, project_id, kind in remembered if kind == SOURCE}
+        for project_id in projects - swept:
+            sweep_source_folder(project_id, storage)
+
+
+def retry_retired(project_ids=None, *, bounded=True, limit=500) -> Counter:
+    """Delete the retired files of ``project_ids`` (every project's when ``None``) and their records.
+
+    ``bounded``: leave a record that has failed ``RETIRE_ATTEMPTS`` times
+    already (``retry_retired_uploads`` passes ``False``). Each record is taken
+    on its own, locked, so two settles never work on one. Returns how many
+    records came to each outcome. Safe to run any number of times, from any
+    process.
+    """
+
+    model = apps.get_model("rolodex", "RetiredSourceFile")
+    outcomes: Counter = Counter()
+    try:
+        records = model.objects.all()
+        if project_ids is not None:
+            records = records.filter(project_id__in=list(project_ids))
+        if bounded:
+            records = records.filter(attempts__lt=RETIRE_ATTEMPTS)
+        record_ids = list(records.order_by("id").values_list("id", flat=True)[:limit])
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.error("Retired uploads could not be read; they are tried again later: %s", type(exc).__name__)
+        return outcomes
+    for record_id in record_ids:
+        outcomes[_retire_one(model, record_id)] += 1
+    return outcomes
+
+
+def _retire_one(model, record_id) -> str:
+    data_model = apps.get_model("rolodex", "ProjectDataFile")
+    storage = data_model._meta.get_field("file").storage
+    try:
+        with transaction.atomic():
+            record = model.objects.select_for_update(skip_locked=True).filter(pk=record_id).first()
+            if record is None:
+                return BUSY
+            outcome = _delete_retired(record, storage)
+            record.delete()
+            return outcome
+    except Exception as exc:  # pylint: disable=broad-except
+        _note_failure(model, record_id, exc)
+        return FAILED
+
+
+def _referenced(name) -> bool:
+    """Whether a stored row of any project names the file."""
+
+    return apps.get_model("rolodex", "ProjectDataFile").objects.filter(file=name).exists()
+
+
+def _delete_retired(record, storage) -> str:
+    if _referenced(record.name):
+        # A stored row names the file now (the same file kept by another row): it is that row's.
+        return KEPT
+    if not storage.exists(record.name):
+        return GONE
+    if _another_file(record, storage):
+        return KEPT
+    storage.delete(record.name)
+    return DELETED
+
+
+def _another_file(record, storage) -> bool:
+    """Whether the file at the record's name is not the one retired (the name was taken again since)."""
+
+    if record.byte_size is not None and storage.size(record.name) != record.byte_size:
+        return True
+    modified = storage.get_modified_time(record.name)
+    if record.modified_at is not None:
+        return modified != record.modified_at
+    return modified > record.retired_at
+
+
+def _note_failure(model, record_id, exc) -> None:
+    """Count a failed attempt on the record; named by its number and the error's kind only."""
+
+    kind = type(exc).__name__[:100]
+    try:
+        model.objects.filter(pk=record_id).update(
+            attempts=F("attempts") + 1, last_error=kind, last_attempt_at=timezone.now()
+        )
+        attempts = model.objects.filter(pk=record_id).values_list("attempts", flat=True).first()
+    except Exception as note_exc:  # pylint: disable=broad-except
+        logger.error(
+            "A retired upload (record %s) could not be deleted (%s), nor the attempt counted (%s); "
+            "run manage.py retry_retired_uploads once the database and storage are reachable",
+            record_id,
+            kind,
+            type(note_exc).__name__,
+        )
+        return
+    if attempts is not None and attempts >= RETIRE_ATTEMPTS:
+        logger.error(
+            "A retired upload (record %s) could not be deleted after %s attempts (%s); settles leave it now: "
+            "run manage.py retry_retired_uploads once storage is reachable",
+            record_id,
+            attempts,
+            kind,
+        )
+    else:
+        logger.warning(
+            "A retired upload (record %s) could not be deleted (attempt %s, %s); a later settle of its project "
+            "tries again",
+            record_id,
+            attempts,
+            kind,
+        )
 
 
 def _settle_kind(kind, remembered) -> None:

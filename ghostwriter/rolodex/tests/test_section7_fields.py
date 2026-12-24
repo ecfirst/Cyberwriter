@@ -650,6 +650,8 @@ class RogueValidationTests(SimpleTestCase):
         ]
         values = wireless({"facilities": facilities, "open_count": 4})
         self.assertIs(values["client_networks"], True)
+        # Each row is given its identity, which the card carries (review CW-CC-04-R1).
+        self.assertRegex(values["facilities"][0].pop("row_id"), r"^[A-Za-z0-9_-]{1,64}$")
         # A row from before the counts were kept apart has them copied to *_typed, which
         # stand while the facility has no survey workbook (CA collection additions spec D.1).
         self.assertEqual(

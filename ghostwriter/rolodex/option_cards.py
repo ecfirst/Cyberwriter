@@ -60,6 +60,7 @@ from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMA
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number_between
 from ghostwriter.rolodex.scoring import registry
 from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+from ghostwriter.rolodex.scoring.common import new_row_id, row_id
 from ghostwriter.rolodex.scoring.context import build_scoring_context, option_flag
 from ghostwriter.rolodex.scoring.overrides import (
     OVERRIDE_AT_SUFFIX,
@@ -520,23 +521,44 @@ def _row_key(value: Any) -> str:
     return clean_scope(value).casefold()
 
 
-def _stored_match(
-    index: int, item: Mapping[str, Any], stored: List[Mapping[str, Any]], unique: Any, posted_keys: set
-) -> Optional[int]:
-    """The stored row a posted row stands for: the one of the same ``unique`` value, else the one in its place.
+def _match_rows(
+    posted: List[Mapping[str, Any]], stored: List[Mapping[str, Any]], identity: str, unique: Any
+) -> List[Optional[int]]:
+    """The stored row each posted row stands for, one to one (review CW-CC-04-R1).
 
-    A row in the same place stands for it when the list has no ``unique``
-    field, or when its own value is posted for no row (it was renamed).
+    First by the row's identity (``identity``, issued by the server and
+    carried by the page through a rename, a reorder or a removal of another
+    row). A posted row whose identity matches no stored row (a page drawn
+    before identities were kept, or a row added on the page) then stands
+    for the stored row of the same ``unique`` value that is left, if any. A
+    row is never matched by its place in the list: a row added where one was
+    removed is a new row, and takes nothing of the removed one.
     """
 
+    matches: List[Optional[int]] = [None] * len(posted)
+    used: set = set()
+    by_id: Dict[str, int] = {}
+    for position, row in enumerate(stored):
+        key = row_id(row.get(identity))
+        if key and key not in by_id:
+            by_id[key] = position
+    for index, raw in enumerate(posted):
+        key = row_id(raw.get(identity))
+        position = by_id.get(key) if key else None
+        if position is not None and position not in used:
+            matches[index] = position
+            used.add(position)
     if unique:
-        key = _row_key(item.get(unique))
-        for position, row in enumerate(stored):
-            if key and _row_key(row.get(unique)) == key:
-                return position
-    if index < len(stored) and (not unique or _row_key(stored[index].get(unique)) not in posted_keys):
-        return index
-    return None
+        for index, raw in enumerate(posted):
+            if matches[index] is not None:
+                continue
+            key = _row_key(raw.get(unique))
+            for position, row in enumerate(stored):
+                if key and position not in used and _row_key(row.get(unique)) == key:
+                    matches[index] = position
+                    used.add(position)
+                    break
+    return matches
 
 
 def _normalize_list(
@@ -545,54 +567,57 @@ def _normalize_list(
     existing: Any = None,
     user: Any = None,
     *,
-    adapted: Any = None,
     defined: Optional[List[Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Return the posted rows of a list, each holding the fields the card offers.
 
-    Two things of a stored row outlive a save that cannot see them (review
-    CW-CC-04). A field the card defines and does not offer under the scope
-    as it is now (``defined``, the section before the scope was applied)
-    keeps its stored value. And where the stored row predates a field
-    (``adapted``, the stored rows in the card's present shape, gives it a
-    value the stored row does not hold), a post that leaves the field empty
-    keeps that value: the page it came from may not have shown it. Once
-    saved, the row holds the field, and emptying it is kept.
+    A list whose rows carry an identity (``section["identity"]``, the
+    facility list) keeps what a save does not decide (review CW-CC-04-R1).
+    A posted row is matched to the stored row it stands for
+    (:func:`_match_rows`; ``existing`` is the stored rows in the card's
+    present shape). Of a matched row, a field the post holds is taken as
+    posted, an empty one or an unticked box included: the page showed it.
+    A field the post does not hold (a page drawn before the field was
+    offered) and a field the card does not offer under the scope as it is
+    now (``defined``, the section before the scope was applied) keep their
+    stored values. A row matched to none is new: it takes nothing stored
+    and is given a new identity. A list without identities is read as
+    posted.
     """
 
     if not isinstance(value, list):
         return []
     fields = [field for field in section.get("fields", []) if field.get("path")]
     paths = [field["path"] for field in fields]
-    hidden = [
-        field["path"] for field in (defined or []) if field.get("path") and field["path"] not in paths
-    ]
     stamped = [
         entry for entry in (existing if isinstance(existing, list) else []) if isinstance(entry, Mapping)
     ]
-    shaped = [entry for entry in (adapted if isinstance(adapted, list) else []) if isinstance(entry, Mapping)]
-    unique = section.get("unique")
     posted = [raw for raw in value[: int(section.get("max") or LIST_MAX)] if isinstance(raw, Mapping)]
-    posted_keys = {_row_key(raw.get(unique)) for raw in posted} if unique else set()
+    identity = section.get("identity")
+    matches: List[Optional[int]] = [None] * len(posted)
+    hidden: List[str] = []
+    if identity:
+        matches = _match_rows(posted, stamped, identity, section.get("unique"))
+        hidden = [field["path"] for field in (defined or []) if field.get("path") and field["path"] not in paths]
     items: List[Dict[str, Any]] = []
-    for index, raw in enumerate(posted):
+    for raw, match in zip(posted, matches):
+        stored_row = stamped[match] if match is not None else None
         item: Dict[str, Any] = {}
         for field in fields:
-            item[field["path"]] = coerce_field(field, raw.get(field["path"]))
-        match = _stored_match(index, item, stamped, unique, posted_keys)
-        if match is not None:
-            stored_row = stamped[match]
-            shaped_row = shaped[match] if match < len(shaped) else stored_row
-            for path in paths:
-                if path not in stored_row and _unanswered(item[path]):
-                    carried = shaped_row.get(path)
-                    if not _unanswered(carried):
-                        item[path] = carried
+            path = field["path"]
+            if stored_row is not None and path not in raw:
+                item[path] = stored_row.get(path)
+            else:
+                item[path] = coerce_field(field, raw.get(path))
+        if stored_row is not None:
             for path in hidden:
                 if path in stored_row:
                     item[path] = stored_row[path]
         if not any(entry not in (None, "", False) for entry in item.values()):
             continue
+        if identity:
+            kept = row_id(stored_row.get(identity)) if stored_row is not None else None
+            item[identity] = kept or new_row_id()
         if section.get("stamp"):
             # A row that reads as it did keeps its stamp; a new or changed row
             # is stamped with whoever saved it.
@@ -608,12 +633,6 @@ def _normalize_list(
         items.append(item)
     _check_unique(section, items)
     return items
-
-
-def _unanswered(value: Any) -> bool:
-    """An empty cell or an unticked box; a count of 0 is an answer (``0 == False`` in Python)."""
-
-    return value is None or value is False or value == ""
 
 
 def _check_unique(section: Mapping[str, Any], items: List[Dict[str, Any]]) -> None:
@@ -697,8 +716,9 @@ def normalize_card_payload(
         elif section_type == "list" and section.get("path"):
             posted = _get_path(payload, section["path"])
             if posted is not _MISSING:
-                stored = _get_path(existing, section["path"])
-                shaped = _get_path(adapted, section["path"])
+                # Matched against the stored rows in the card's present shape (a row saved
+                # before a field was offered holds it as the card shows it).
+                stored = _get_path(adapted, section["path"])
                 _set_path(
                     values,
                     section["path"],
@@ -707,7 +727,6 @@ def normalize_card_payload(
                         posted,
                         None if stored is _MISSING else stored,
                         user,
-                        adapted=None if shaped is _MISSING else shaped,
                         defined=_defined_fields(definition, section),
                     ),
                 )
@@ -737,21 +756,32 @@ def _defined_fields(definition: OptionDefinition, section: Mapping[str, Any]) ->
 
 
 def adapt_stored_workbook(project: Any, workbook: Any) -> Any:
-    """Return ``workbook`` with the in-scope cards' stored areas in the shape the cards read now.
+    """Return ``workbook`` with the in-scope cards' stored areas as the cards read them now.
 
-    For the page: a card draws what this returns (``OptionDefinition.adapt_stored``).
-    ``workbook`` is not changed; a copy is returned where anything is adapted.
+    For the page and every answer it draws its workbook state from: a card
+    draws what this returns. A stored area is brought into the card's
+    present shape (``OptionDefinition.adapt_stored``), and the values a read
+    works out again from the files are (``OptionDefinition.read_values``,
+    from the project's stored artifacts). ``workbook`` is not changed; a copy
+    is returned where anything is adapted.
     """
 
     if not getattr(project, "is_ca_model", False) or not isinstance(workbook, Mapping):
         return workbook
     adapted = None
+    context = None
+    artifacts = project.data_artifacts if isinstance(getattr(project, "data_artifacts", None), Mapping) else {}
     for definition in definitions_in_scope(project):
         area = workbook.get(definition.workbook_key)
-        if definition.adapt_stored is None or not isinstance(area, Mapping):
+        if not isinstance(area, Mapping) or (definition.adapt_stored is None and definition.read_values is None):
             continue
+        shown = definition.adapt_stored(area) if definition.adapt_stored is not None else dict(area)
+        if definition.read_values is not None:
+            if context is None:
+                context = build_scoring_context(project, workbook, artifacts)
+            shown.update(definition.read_values(shown, artifacts, context) or {})
         adapted = dict(workbook) if adapted is None else adapted
-        adapted[definition.workbook_key] = definition.adapt_stored(area)
+        adapted[definition.workbook_key] = shown
     return workbook if adapted is None else adapted
 
 

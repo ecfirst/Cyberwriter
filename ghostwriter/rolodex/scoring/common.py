@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import uuid
 from copy import deepcopy
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
@@ -9,6 +11,20 @@ from ghostwriter.rolodex.ad_attack_paths_scoring import compute_aggregate
 from ghostwriter.rolodex.numbers import safe_int
 from ghostwriter.rolodex.scoring.overrides import apply_overrides, score_override
 from ghostwriter.rolodex.scoring.types import OptionScore
+
+
+# A list row's identity (review CW-CC-04-R1): issued by the server, carried by the page.
+ROW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def row_id(value: Any) -> Optional[str]:
+    """A list row's identity as stored or posted back, or ``None`` when it is not one the server could have issued."""
+
+    return value if isinstance(value, str) and ROW_ID_RE.match(value) else None
+
+
+def new_row_id() -> str:
+    return uuid.uuid4().hex
 
 
 def as_int(value: Any, default: int = 0) -> int:

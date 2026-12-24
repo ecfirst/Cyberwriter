@@ -22,12 +22,13 @@ worked out from rows that could not be read.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ghostwriter.rolodex.constants import WIRELESS_DATA_FILE_NAME_KEY
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
-from ghostwriter.rolodex.scoring.common import TYPED_SUFFIX, norm, prefer_file
+from ghostwriter.rolodex.scoring.common import TYPED_SUFFIX, norm, prefer_file, row_id
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.facilities import (
     FACILITIES_KEY,
@@ -83,6 +84,8 @@ SURVEY_FILES_KEY = "wireless_data_files"
 COUNTS_SOURCE_KEY = "facility_counts_source"
 COUNTS_SOURCE_WORD = "facilities"
 DHCP_KEY = "rogue_not_windows_dhcp"
+# Each facility row's identity (``option_cards``: the list's "identity").
+ROW_ID_KEY = "row_id"
 # The engagement package's answer naming the facilities (``ca_scope.PACKAGE_ANSWER_SCHEMA``).
 PACKAGE_FACILITIES_ID = "WLS-01"
 
@@ -814,23 +817,37 @@ def _adapt_rows(rows: List[Dict[str, Any]], area: Mapping[str, Any]) -> List[Dic
 
     answered = any(DHCP_KEY in row for row in rows)
     legacy_dhcp = isinstance(area, Mapping) and area.get(DHCP_KEY) is True and not answered
-    for row in rows:
+    for index, row in enumerate(rows):
         for key in FACILITY_COUNT_KEYS:
             if f"{key}{TYPED_SUFFIX}" not in row:
                 row[f"{key}{TYPED_SUFFIX}"] = _optional_int(row.get(key))
         if legacy_dhcp:
             row[DHCP_KEY] = True
+        if row_id(row.get(ROW_ID_KEY)) is None:
+            row[ROW_ID_KEY] = _first_row_id(index, row)
     return rows
+
+
+def _first_row_id(index: int, row: Mapping[str, Any]) -> str:
+    """The identity of a row stored without one: the same wherever it is worked out from the same stored list.
+
+    The page, a save checked against the stored list and the rebuild that
+    stores it all give a row the same identity, so the page can carry it
+    through a rename or a reorder before it is stored (review CW-CC-04-R1).
+    """
+
+    digest = hashlib.sha256(f"{index}:{facility_key(row.get('name'))}".encode("utf-8")).hexdigest()
+    return f"f{digest[:24]}"
 
 
 def adapt_stored_area(area: Any) -> Dict[str, Any]:
     """The Wireless card's stored values in the shape the card reads now (review CW-CC-04).
 
-    Applied to what the page shows and to what a save of the card is
-    checked against, so a project not worked out again since the counts
-    were kept apart shows its typed counts and its answer, and a save made
-    from a page that did not show them keeps them (``option_cards``).
-    Nothing stored is changed here.
+    Applied to what the page shows and to the stored rows a save of the
+    card is matched against (``option_cards``), so a project not worked out
+    again since the counts were kept apart shows its typed counts, its
+    answer and each row's identity, and a save keeps what its page did not
+    post. The rebuild stores the same shape. Nothing stored is changed here.
     """
 
     adapted = dict(area) if isinstance(area, Mapping) else {}
@@ -993,6 +1010,7 @@ CARD: Dict[str, Any] = {
             "title": "Facilities",
             "path": "facilities",
             "unique": "name",
+            "identity": ROW_ID_KEY,
             "reserved": list(RESERVED_NAMES),
             "reserved_message": (
                 '"Not stated" holds the files uploaded before files were kept per facility. '

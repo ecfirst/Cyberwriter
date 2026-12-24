@@ -26,6 +26,7 @@ function makeNode(tag) {
     style: {},
     disabled: false,
     appendChild(child) { node.children.push(child); return child; },
+    removeChild(child) { node.children.splice(node.children.indexOf(child), 1); return child; },
     setAttribute(name, value) { attributes[name] = String(value); },
     getAttribute(name) { return name in attributes ? attributes[name] : null; },
     hasAttribute(name) { return name in attributes; },
@@ -293,4 +294,54 @@ test('a record kept from before facilities is assigned by no facility name, and 
   assert.deepEqual(two.calls, [['assign', 'rogue_validation', '', 'u-old', 'HQ']]);
   const one = drawFacilityFiles(legacy, ['HQ']);
   assert.equal(one.assignSelect, undefined);
+});
+
+/* ---- the facility list: each stored row keeps its identity, a row added here has none (CW-CC-04-R1) ---- */
+
+const FACILITY_CARD = {
+  area: 'wireless',
+  option: 'walkthru',
+  workbook_key: 'wireless',
+  sections: [{
+    type: 'list', title: 'Facilities', path: 'facilities', unique: 'name', identity: 'row_id',
+    fields: [
+      {path: 'name', label: 'Facility', type: 'text'},
+      {path: 'open_count_typed', label: 'Open', type: 'number'},
+    ],
+  }],
+};
+
+function drawFacilities(rows) {
+  const holder = makeNode('div');
+  cards.render(holder, FACILITY_CARD, {area: {facilities: rows}});
+  const press = (label) => buttons(holder).filter((button) => button.textContent === label);
+  return {holder, press};
+}
+
+test('a facility row posts back the identity it was drawn with', () => {
+  const drawn = drawFacilities([{name: 'HQ', open_count_typed: 6, row_id: 'r-hq'}, {name: 'Annex', row_id: 'r-an'}]);
+  assert.deepEqual(cards.serialize(drawn.holder).facilities, [
+    {name: 'HQ', open_count_typed: 6, row_id: 'r-hq'},
+    {name: 'Annex', open_count_typed: null, row_id: 'r-an'},
+  ]);
+});
+
+test('a row added where one was removed has no identity, so it takes nothing of the removed row', () => {
+  const drawn = drawFacilities([{name: 'HQ', row_id: 'r-hq'}, {name: 'Annex', row_id: 'r-an'}]);
+  drawn.press('Remove')[0].click();
+  drawn.press('Add row')[0].click();
+  const posted = cards.serialize(drawn.holder).facilities;
+  assert.deepEqual(posted, [
+    {name: 'Annex', open_count_typed: null, row_id: 'r-an'},
+    {name: null, open_count_typed: null},
+  ]);
+  assert.ok(!('row_id' in posted[1]));
+});
+
+test('a list without identities posts its rows as before', () => {
+  const card = JSON.parse(JSON.stringify(FACILITY_CARD));
+  delete card.sections[0].identity;
+  const holder = makeNode('div');
+  cards.render(holder, card, {area: {facilities: [{name: 'HQ', row_id: 'r-hq'}]}});
+  assert.deepEqual(cards.serialize(holder).facilities, [{name: 'HQ', open_count_typed: null}]);
 });
