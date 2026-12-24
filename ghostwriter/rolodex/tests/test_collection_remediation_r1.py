@@ -734,17 +734,20 @@ class RetirementRecordTests(RetirementFixture):
 
     def test_a_file_found_at_the_name_with_another_size_or_content_is_kept(self):
         # A name no row names (HQ's row still names ``self.legacy``: that file is the row's).
+        # One file each: two records of one name decide together (review CW-CC-02-R4).
         found = default_storage.save("project_data/found-later.xlsx", ContentFile(self.legacy_bytes))
+        found_too = default_storage.save("project_data/found-later-too.xlsx", ContentFile(self.legacy_bytes))
         digest = hashlib.sha256(self.legacy_bytes).hexdigest()
         RetiredSourceFile.objects.create(project=self.project, name=found, byte_size=1, sha256=digest)
         RetiredSourceFile.objects.create(
             project=self.project,
-            name=found,
+            name=found_too,
             byte_size=len(self.legacy_bytes),
             sha256=hashlib.sha256(b"other bytes").hexdigest(),
         )
         self.assertEqual(artifact_storage.retry_retired()[artifact_storage.DIFFERENT], 2)
         self.assertTrue(default_storage.exists(found))
+        self.assertTrue(default_storage.exists(found_too))
         # Held, not closed: the records keep every cleanup from the file (review CW-CC-02-R3).
         self.assertEqual(
             set(RetiredSourceFile.objects.values_list("state", "last_error")),

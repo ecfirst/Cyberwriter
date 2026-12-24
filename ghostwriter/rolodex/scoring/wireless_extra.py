@@ -23,7 +23,6 @@ worked out from rows that could not be read.
 from __future__ import annotations
 
 import hashlib
-import posixpath
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -755,19 +754,17 @@ def reconcile_survey(artifacts: Dict[str, Any], area: Any, files: Any) -> None:
     ``wireless_data_files`` then maps each facility to its file's name,
     listed facilities first in the list's order, and the older single-file
     key holds the first of them, for anything that still reads it. With no
-    entry left both maps go, and the single-file key stays only where it is
-    the name of a workbook held for no facility (``unassigned_alias``): it
-    named one of the entries' files, which are gone (review CW-CC-03-R3).
+    entry left all three go: the single-file key was worked out from an
+    entry, whose file is gone, and a file still held says nothing of it
+    (reviews CW-CC-03-R3, CW-CC-03-R4).
     """
 
     files = list(files or ())
     held = {data_file.pk for data_file in files}
     survey = {key: entry for key, entry in survey_entries(artifacts).items() if entry.get("data_file_id") in held}
     if not survey:
-        artifacts.pop(SURVEY_KEY, None)
-        artifacts.pop(SURVEY_FILES_KEY, None)
-        if unassigned_alias(artifacts, files) is None:
-            artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
+        for key in (SURVEY_KEY, SURVEY_FILES_KEY, WIRELESS_DATA_FILE_NAME_KEY):
+            artifacts.pop(key, None)
         return
     order = [facility_key(row.get("name")) for row in facility_rows(area)]
     keys = [key for key in order if key in survey] + [key for key in survey if key not in order]
@@ -803,58 +800,34 @@ def unassigned_files(files: Any, survey: Mapping[str, Any]) -> List[Any]:
     ]
 
 
-_STORAGE_SUFFIX = re.compile(r"_[A-Za-z0-9]{7}$")
+def stored_name(data_file: Any) -> str:
+    """The last part of the name ``data_file``'s bytes are stored under."""
 
-
-def names_file(name: Any, data_file: Any) -> bool:
-    """Whether ``name``, an uploaded file's name, is the name ``data_file`` was stored under (review CW-CC-03-R3).
-
-    As storage names an upload: the name's valid form (``get_valid_name``),
-    or where that was taken, or too long for the field, its stem (cut to
-    fit) with ``_`` and seven letters or digits after it. Nothing is made
-    up: a name that is not the stored file's is not that file's.
-    """
-
-    text = str(name or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
-    file = getattr(data_file, "file", None)
-    stored = str(getattr(file, "name", "") or "")
-    if not text or not stored:
-        return False
-    try:
-        wanted = file.storage.get_valid_name(text)
-    except Exception:  # pylint: disable=broad-except
-        return False
-    folder, _, stored_name = stored.rpartition("/")
-    if stored_name == wanted:
-        return True
-    root, ext = posixpath.splitext(wanted)
-    stem, stored_ext = posixpath.splitext(stored_name)
-    if stored_ext != ext or not _STORAGE_SUFFIX.search(stem):
-        return False
-    cut = stem[:-8]
-    if cut == root:
-        return True
-    # Cut short only where the whole name would not have fitted.
-    max_length = getattr(getattr(file, "field", None), "max_length", None)
-    whole = f"{folder}/{root}{stem[-8:]}{ext}" if folder else f"{root}{stem[-8:]}{ext}"
-    return bool(cut) and root.startswith(cut) and max_length is not None and len(whole) > max_length
+    return str(getattr(getattr(data_file, "file", None), "name", "") or "").rsplit("/", 1)[-1]
 
 
 def unassigned_alias(artifacts: Any, files: Any) -> Optional[str]:
-    """The single-file key, where it is the name of a survey workbook held for no facility; else ``None``.
+    """The single-file key, where it is shown to name the one workbook held for no facility; else ``None``.
 
-    Where the project keeps no survey per facility, that key may still name
-    a facility's workbook since removed (review CW-CC-03-R3): a file still
-    held does not show that the key is its name, so the name is checked
-    against the files themselves.
+    Only where the project keeps no survey per facility: with one, the key
+    was worked out from an entry (review CW-CC-03-R3). Only with one such
+    workbook held: with two, it names neither for certain. And only as the
+    exact name that workbook is stored under (review CW-CC-03-R4). Storage
+    may have changed the uploaded name (cleaned it, cut it short, or added
+    ``_`` and seven letters where the name was taken), and an uploaded name
+    may end that way itself, so a name that only looks like a changed one is
+    no proof of what was uploaded: the key is then left out, never worked
+    back. The workbook is delivered either way.
     """
 
-    alias = artifacts.get(WIRELESS_DATA_FILE_NAME_KEY) if isinstance(artifacts, Mapping) else None
-    if not isinstance(alias, str) or not alias.strip():
+    if survey_entries(artifacts):
         return None
-    for data_file in unassigned_files(files, survey_entries(artifacts)):
-        if names_file(alias, data_file):
-            return alias
+    alias = artifacts.get(WIRELESS_DATA_FILE_NAME_KEY) if isinstance(artifacts, Mapping) else None
+    if not isinstance(alias, str) or not alias:
+        return None
+    unassigned = unassigned_files(files, {})
+    if len(unassigned) == 1 and stored_name(unassigned[0]) == alias:
+        return alias
     return None
 
 
@@ -899,13 +872,14 @@ def report_survey(artifacts: Dict[str, Any], area: Any, files: Any) -> None:
     held (``report_surveys``), ``wireless_data_files`` their file names, and
     the older single-file key the first of them, as ``reconcile_survey``
     names it. With no such entry, the single-file key stays only where it is
-    the name of a delivered workbook held for no facility (``names_file``),
-    a survey from before; else all three go. So no key names a file the
-    report does not take, nor one the project no longer holds.
+    shown to name the one delivered workbook held for no facility, a survey
+    from before (``unassigned_alias``); else all three go. So no key names a
+    file the report does not take, nor one the project no longer holds, and
+    no name is worked back from a stored one.
     """
 
-    entries, unassigned = report_surveys(artifacts, area, files)
-    alias = artifacts.get(WIRELESS_DATA_FILE_NAME_KEY)
+    entries, _unassigned = report_surveys(artifacts, area, files)
+    verified = unassigned_alias(artifacts, files)
     for key in (SURVEY_KEY, SURVEY_FILES_KEY, WIRELESS_DATA_FILE_NAME_KEY):
         artifacts.pop(key, None)
     if entries:
@@ -913,8 +887,8 @@ def report_survey(artifacts: Dict[str, Any], area: Any, files: Any) -> None:
         names = {_text(entry.get("facility")) or key: _text(entry.get("file_name")) for key, entry in entries.items()}
         artifacts[SURVEY_FILES_KEY] = names
         artifacts[WIRELESS_DATA_FILE_NAME_KEY] = next(iter(names.values()))
-    elif any(names_file(alias, data_file) for data_file in unassigned):
-        artifacts[WIRELESS_DATA_FILE_NAME_KEY] = alias
+    elif verified is not None:
+        artifacts[WIRELESS_DATA_FILE_NAME_KEY] = verified
 
 
 def facilities_without_survey(area: Any, artifacts: Any, holds_unassigned: bool) -> List[str]:

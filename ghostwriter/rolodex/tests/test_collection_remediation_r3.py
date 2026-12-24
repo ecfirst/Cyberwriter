@@ -65,8 +65,8 @@ def read(name):
 # ---------------------------------------------------------------------------
 
 
-class StagedRetirementTests(TransactionTestCase):
-    """HQ's survey staged as every upload now is, then replaced (real transactions and storage)."""
+class StagedRetirementFixture(TransactionTestCase):
+    """HQ's survey staged as every upload now is (real transactions and storage). No tests of its own."""
 
     def setUp(self):
         self.media = temporary_media(self)
@@ -136,6 +136,10 @@ class StagedRetirementTests(TransactionTestCase):
     @staticmethod
     def days_ago(days=3):
         return timezone.now() - timedelta(days=days)
+
+
+class StagedRetirementTests(StagedRetirementFixture):
+    """HQ's staged survey replaced, and what is found at its name later."""
 
     def test_a_file_held_for_its_unknown_identity_outlives_later_uploads_and_sweeps(self):
         # Reproduction A: the original's identity could not be read as it was retired.
@@ -461,44 +465,56 @@ class LegacyAliasTests(TestCase):
 
 
 class StoredNameTests(SimpleTestCase):
-    """An uploaded name against the name storage gave the file (review CW-CC-03-R3)."""
+    """The single-file key against the name storage gave the one file from before (reviews CW-CC-03-R3, -R4)."""
 
     def setUp(self):
         self.storage = FileSystemStorage(location=tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.storage.location, ignore_errors=True)
         self.field = ProjectDataFile._meta.get_field("file")
 
-    def stored(self, uploaded):
+    def stored(self, uploaded, pk=1):
         """Store ``uploaded`` as an upload before facilities was stored."""
 
         name = self.storage.save(
             self.field.generate_filename(None, uploaded), ContentFile(b"x"), max_length=self.field.max_length
         )
         file = SimpleNamespace(name=name, storage=self.storage, field=self.field)
-        return SimpleNamespace(pk=1, requirement_context=wireless_extra.SURVEY_CONTEXT, file=file)
+        return SimpleNamespace(pk=pk, requirement_context=wireless_extra.SURVEY_CONTEXT, file=file)
 
-    def test_a_name_is_a_files_only_as_storage_named_it(self):
+    @staticmethod
+    def alias(name, files):
+        return wireless_extra.unassigned_alias({WIRELESS_DATA_FILE_NAME_KEY: name}, files)
+
+    def test_the_exact_stored_name_of_the_one_file_from_before_is_kept(self):
+        self.assertEqual(self.alias("survey.xlsx", [self.stored("survey.xlsx")]), "survey.xlsx")
+        # An uploaded name that ends like a name storage gave is still its own name.
+        literal = self.stored("SURVEY_Ab3dE9z.xlsx")
+        self.assertEqual(literal.file.name, "project_data/SURVEY_Ab3dE9z.xlsx")
+        self.assertEqual(self.alias("SURVEY_Ab3dE9z.xlsx", [literal]), "SURVEY_Ab3dE9z.xlsx")
+
+    def test_a_name_only_like_the_stored_one_is_withheld(self):
+        # The removed survey's name beside a file from before whose own name ends in seven letters.
+        self.assertIsNone(self.alias("SURVEY.xlsx", [self.stored("SURVEY_Ab3dE9z.xlsx")]))
+        # The name was taken, so storage added letters: what was uploaded cannot be told from what is stored.
+        self.stored("taken.xlsx")
+        renamed = self.stored("taken.xlsx")
+        self.assertNotEqual(renamed.file.name, "project_data/taken.xlsx")
+        self.assertIsNone(self.alias("taken.xlsx", [renamed]))
+        # Cleaned, and cut short to fit.
+        self.assertIsNone(self.alias("My Survey (1).xlsx", [self.stored("My Survey (1).xlsx")]))
         long_name = "w" * 250 + ".xlsx"
-        cases = [("survey.xlsx", "survey.xlsx"), ("My Survey (1).xlsx", "My Survey (1).xlsx")]
-        cases += [("survey.xlsx", "survey.xlsx"), (long_name, long_name)]
-        for uploaded, alias in cases:
-            data_file = self.stored(uploaded)
-            with self.subTest(stored=data_file.file.name[-40:]):
-                self.assertTrue(wireless_extra.names_file(alias, data_file))
-        # The second "survey.xlsx" was stored under a name of its own; the long one was cut to fit.
-        self.assertNotEqual(self.stored("survey.xlsx").file.name, "project_data/survey.xlsx")
-        self.assertLessEqual(len(self.stored(long_name).file.name), self.field.max_length)
+        cut = self.stored(long_name)
+        self.assertLessEqual(len(cut.file.name), self.field.max_length)
+        self.assertIsNone(self.alias(long_name, [cut]))
+        for name in (MARKER, "", None):
+            with self.subTest(name=name):
+                self.assertIsNone(self.alias(name, [self.stored("legacy.xlsx")]))
 
-    def test_another_name_is_not_the_files(self):
-        data_file = self.stored("legacy.xlsx")
-        for alias in (MARKER, "legacy.csv", "leg.xlsx", "", None, "legacy"):
-            with self.subTest(alias=alias):
-                self.assertFalse(wireless_extra.names_file(alias, data_file))
-        # Seven characters after a cut stem are a name storage gave only where the whole would not fit.
-        short = SimpleNamespace(
-            pk=1,
-            requirement_context=wireless_extra.SURVEY_CONTEXT,
-            file=SimpleNamespace(name="project_data/leg_Ab3dE9z.xlsx", storage=self.storage, field=self.field),
-        )
-        self.assertFalse(wireless_extra.names_file("legacy.xlsx", short))
-        self.assertTrue(wireless_extra.names_file("leg.xlsx", short))
+    def test_with_two_files_from_before_or_a_survey_per_facility_no_name_is_kept(self):
+        first, second = self.stored("first.xlsx", pk=1), self.stored("second.xlsx", pk=2)
+        self.assertIsNone(self.alias("first.xlsx", [first, second]))
+        artifacts = {
+            WIRELESS_DATA_FILE_NAME_KEY: "first.xlsx",
+            wireless_extra.SURVEY_KEY: {"hq": {"facility": "HQ", "file_name": "first.xlsx", "data_file_id": 9}},
+        }
+        self.assertIsNone(wireless_extra.unassigned_alias(artifacts, [first]))

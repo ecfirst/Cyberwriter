@@ -65,13 +65,24 @@ the record stays, ``held`` (review CW-CC-02-R3), and is listed by
 A record is the one owner of the file at its name, in every state: settling a
 staged name and sweeping a staged folder both leave a name a record holds
 (``protected_names``, read with the rows; where either cannot be read, nothing
-is deleted). So the file of a held record is never deleted as an abandoned
-upload, and neither is one someone checked and kept (``retry_retired_uploads
---keep``, which keeps the record for that). Only ``retry_retired_uploads
---release`` gives a file up: it drops the record, and a file in a project's
-staged folder is then an upload no row names, which the next sweep of that
-project deletes once it is past the grace. Retired files are settled before
-the folders are swept.
+is deleted). Where several records hold one name (rows of two projects named
+the same file), they decide together (review CW-CC-02-R4): a record deletes
+the file only while no other record for the name is held or kept, and leaves
+it otherwise (``BLOCKED``), to delete it once that hold is released. A retry
+locks every record for the name without waiting (it is busy while another
+process holds one); a keep or a release locks them all in the same order. A
+record written for the name while a retry decides is looked for again right
+before the delete, which then waits for the next retry; one committed between
+that look and the delete is not seen (the database locks no row that is not
+yet written).
+
+So the file of a held record is never deleted as an abandoned upload, nor by
+another record, and neither is one someone checked and kept
+(``retry_retired_uploads --keep``, which keeps the record for that). Only
+``retry_retired_uploads --release`` gives a file up: it drops the record, and
+once no other record holds the name, a file in a project's staged folder is
+an upload no row names, which the next sweep of that project deletes once it
+is past the grace. Retired files are settled before the folders are swept.
 
 The storage offers no delete that holds only while the bytes are unchanged
 (neither ``FileSystemStorage`` nor an S3 bucket without object versions does),
@@ -116,9 +127,14 @@ RETIRE_ATTEMPTS = 10
 #: file, and the record stays, held (review CW-CC-02-R3).
 DELETED, GONE, IN_USE, FAILED, BUSY = "deleted", "gone", "in use", "failed", "busy"
 UNVERIFIED, DIFFERENT = "unverified", "different"
+#: ``BLOCKED``: another record for the same name is held or kept, so this one leaves the file
+#: (review CW-CC-02-R4). It stays as it was, and deletes the file once nothing holds it.
+BLOCKED = "blocked"
 #: The held record's note for each.
 IDENTITY_UNKNOWN = "identity unknown"
 ANOTHER_FILE = "another file"
+#: The note of a record another record's hold keeps from its file.
+HELD_BY_ANOTHER = "held by another record"
 _HELD_NOTES = {UNVERIFIED: IDENTITY_UNKNOWN, DIFFERENT: ANOTHER_FILE}
 #: Where staged uploads are kept: the only uploads a sweep reads (``project_source_folder``).
 STAGED_PREFIX = "project_data/staged/"
@@ -375,19 +391,42 @@ def retry_retired(project_ids=None, *, bounded=True, limit=500) -> Counter:
     return outcomes
 
 
+def _lock_name(model, record_id):
+    """Every record for the record's name, locked, or ``None`` while another process holds one of them.
+
+    The records of one name decide together whether its file goes (review
+    CW-CC-02-R4): a retry takes them all, in one order, without waiting, so
+    two retries never wait on each other, and a keep or a release (which
+    wait, in the same order) is never decided past.
+    """
+
+    name = model.objects.filter(pk=record_id).values_list("name", flat=True).first()
+    if name is None:
+        return None
+    group = list(model.objects.select_for_update(skip_locked=True).filter(name=name).order_by("id"))
+    if len(group) != model.objects.filter(name=name).count():
+        return None
+    return group
+
+
 def _retire_one(model, record_id) -> str:
     data_model = apps.get_model("rolodex", "ProjectDataFile")
     storage = data_model._meta.get_field("file").storage
     try:
         with transaction.atomic():
-            record = (
-                model.objects.select_for_update(skip_locked=True)
-                .filter(pk=record_id, state__in=[model.PENDING, model.HELD])
-                .first()
-            )
-            if record is None:
+            group = _lock_name(model, record_id) or []
+            record = next((member for member in group if member.pk == record_id), None)
+            if record is None or record.state not in (model.PENDING, model.HELD):
                 return BUSY
-            outcome = _delete_retired(record, storage)
+            outcome = _delete_retired(record, storage, [member for member in group if member.pk != record_id])
+            if outcome == BUSY:
+                return outcome
+            if outcome == BLOCKED:
+                # Left as it was: the other record's hold decides, and this one settles once it is released.
+                # A held record keeps its own note: its hold is the stricter decision.
+                note = HELD_BY_ANOTHER if record.state == model.PENDING else record.last_error
+                model.objects.filter(pk=record.pk).update(last_error=note, last_attempt_at=timezone.now())
+                return outcome
             if outcome in _HELD_NOTES:
                 # Kept, file and record, held: no cleanup takes the file while the record stands,
                 # and someone checks it (``retry_retired_uploads --keep`` or ``--release``).
@@ -411,44 +450,77 @@ def _retire_one(model, record_id) -> str:
 
 #: What a released record leaves of its file (``release_retired``).
 LEFT_GONE, LEFT_IN_USE, LEFT_TO_SWEEP, LEFT_IN_PLACE = "gone", "in use", "swept later", "left in place"
-LEFT_HELD = "still held"
+LEFT_HELD, LEFT_PENDING = "still held", "still pending"
 
 
-def keep_retired(record_ids) -> int:
+def source_storage():
+    """The storage uploaded files (``ProjectDataFile``) are kept in."""
+
+    return apps.get_model("rolodex", "ProjectDataFile")._meta.get_field("file").storage
+
+
+def _lock_records_of(model, record_ids) -> list:
+    """The records for the names of ``record_ids``, every one of them, locked in one order (waits)."""
+
+    names = set(model.objects.filter(pk__in=list(record_ids)).values_list("name", flat=True))
+    return list(model.objects.select_for_update().filter(name__in=names).order_by("id"))
+
+
+def keep_retired(record_ids) -> list:
     """Mark the records ``record_ids`` kept: someone checked each file and it stays (``--keep``).
 
     The record stays, for that: while it exists no cleanup deletes the file
-    at its name, and no retry takes it. Returns how many records were marked.
+    at its name, nor another record for the name (review CW-CC-02-R4), and no
+    retry takes it. Taken with every record for the name locked, so a retry
+    is never decided past it. Returns ``(record number, whether its file is
+    there)`` pairs: a file already gone is said to be.
     """
 
     model = apps.get_model("rolodex", "RetiredSourceFile")
-    return model.objects.filter(pk__in=list(record_ids)).update(state=model.KEPT, last_attempt_at=timezone.now())
+    storage = apps.get_model("rolodex", "ProjectDataFile")._meta.get_field("file").storage
+    wanted = set(record_ids)
+    kept = []
+    with transaction.atomic():
+        for record in _lock_records_of(model, wanted):
+            if record.pk not in wanted:
+                continue
+            model.objects.filter(pk=record.pk).update(state=model.KEPT, last_attempt_at=timezone.now())
+            kept.append((record.pk, storage.exists(record.name)))
+    return kept
 
 
 def release_retired(record_ids) -> list:
     """Drop the records ``record_ids``, and say what each leaves of its file (``--release``).
 
     The one action that gives a held or kept file up, and only by dropping
-    its record: nothing is deleted here. A file a stored row names stays
-    that row's (``LEFT_IN_USE``), and one another record holds stays that
-    record's (``LEFT_HELD``); one in a project's staged uploads is then an
-    upload no row names, which the next sweep of that project deletes once
-    it is past the grace (``LEFT_TO_SWEEP``); one elsewhere, the shared
-    upload folder, is never swept (``LEFT_IN_PLACE``). Returns
-    ``(record number, what is left)`` pairs.
+    its record: nothing is deleted here, and every other record for the name
+    stands (review CW-CC-02-R4). A file a stored row names stays that row's
+    (``LEFT_IN_USE``); one another record holds or keeps stays that record's
+    (``LEFT_HELD``); one another record is still to settle goes when that
+    record shows it is the file it retired (``LEFT_PENDING``); one in a
+    project's staged uploads is then an upload no row names, which the next
+    sweep of that project deletes once it is past the grace
+    (``LEFT_TO_SWEEP``); one elsewhere, the shared upload folder, is never
+    swept (``LEFT_IN_PLACE``). Returns ``(record number, what is left)`` pairs.
     """
 
     model = apps.get_model("rolodex", "RetiredSourceFile")
     storage = apps.get_model("rolodex", "ProjectDataFile")._meta.get_field("file").storage
+    wanted = set(record_ids)
     released = []
     with transaction.atomic():
-        for record in model.objects.select_for_update().filter(pk__in=list(record_ids)).order_by("id"):
+        for record in _lock_records_of(model, wanted):
+            if record.pk not in wanted:
+                continue
             record_id, name = record.pk, record.name
             record.delete()
+            others = set(model.objects.filter(name=name).values_list("state", flat=True))
             if _referenced(name):
                 left = LEFT_IN_USE
-            elif model.objects.filter(name=name).exists():
+            elif others & {model.HELD, model.KEPT}:
                 left = LEFT_HELD
+            elif others:
+                left = LEFT_PENDING
             elif not storage.exists(name):
                 left = LEFT_GONE
             elif name.startswith(STAGED_PREFIX):
@@ -476,7 +548,9 @@ def protected_names(names) -> set:
     return set(model.objects.filter(name__in=list(names)).values_list("name", flat=True))
 
 
-def _delete_retired(record, storage) -> str:
+def _delete_retired(record, storage, others=()) -> str:
+    """Settle one record; ``others``: the other records for its name, locked with it."""
+
     if _referenced(record.name):
         # A stored row names the file now (the same file kept by another row): it is that row's.
         return IN_USE
@@ -485,8 +559,16 @@ def _delete_retired(record, storage) -> str:
     if not record.sha256:
         # No identity to check the file against: what is there may have been written since.
         return UNVERIFIED
+    model = type(record)
+    if any(other.state in (model.HELD, model.KEPT) for other in others):
+        # Another record holds the file, kept by someone or held for checking: the stricter
+        # decision stands until it is released (review CW-CC-02-R4).
+        return BLOCKED
     if _another_file(record, storage):
         return DIFFERENT
+    if model.objects.filter(name=record.name).exclude(pk__in=[record.pk, *(other.pk for other in others)]).exists():
+        # A record for the name was written since they were locked: the next retry decides with it.
+        return BUSY
     storage.delete(record.name)
     return DELETED
 

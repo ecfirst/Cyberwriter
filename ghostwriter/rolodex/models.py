@@ -2166,8 +2166,8 @@ class Project(models.Model):
             )
         elif getattr(self, "is_ca_model", False) and WIRELESS_DATA_FILE_NAME_KEY in artifacts:
             # Where no survey is kept per facility, the single-file key may still name a facility's
-            # workbook since removed: it stays only as the name of a file held for no facility
-            # (review CW-CC-03-R3).
+            # workbook since removed: it stays only as the exact stored name of the one file held for
+            # no facility, never worked back from it (reviews CW-CC-03-R3, -R4).
             if wireless_extra.unassigned_alias(artifacts, wireless_extra.survey_files(self)) is None:
                 artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
         if getattr(self, "is_ca_model", False):
@@ -4148,7 +4148,9 @@ class RetiredSourceFile(models.Model):
     written there since: ``last_error`` says which); ``kept`` once someone has checked it and
     chosen to keep it (``retry_retired_uploads --keep``). While a record exists, in any state,
     no cleanup deletes the file at its name but the record's own, by its digest: the sweep of a
-    project's staged uploads leaves it too. ``retry_retired_uploads --release`` drops a record.
+    project's staged uploads leaves it too. A record deletes its file only while no other record
+    for the name is held or kept (review CW-CC-02-R4). ``retry_retired_uploads --release`` drops
+    a record.
     """
 
     PENDING = "pending"

@@ -5855,6 +5855,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         wireless_area = wireless_area if isinstance(wireless_area, dict) else {}
         artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
         survey = wireless_extra.survey_entries(artifacts)
+        had_survey = bool(survey)
         listed = facility_index(wireless_area)
         key = None if named is None else facility_key(named)
         if named is not None and (not key or (key not in survey and key not in listed)):
@@ -5871,10 +5872,12 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         else:
             artifacts.pop(wireless_extra.SURVEY_KEY, None)
             artifacts.pop(wireless_extra.SURVEY_FILES_KEY, None)
-        if not survey and wireless_extra.unassigned_alias(artifacts, wireless_extra.survey_files(project)) is None:
-            # The single-file key named a facility's workbook, or no file is left: a file still held
-            # (one from before, held for no facility) keeps it only where it is that file's name
-            # (review CW-CC-03-R3).
+        if not survey and (
+            had_survey or wireless_extra.unassigned_alias(artifacts, wireless_extra.survey_files(project)) is None
+        ):
+            # The last facility's workbook is gone: the single-file key was worked out from it, and a
+            # file still held (one from before) says nothing of it. Without such workbooks, it stays
+            # only where it is shown to name the one file from before (reviews CW-CC-03-R3, -R4).
             artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
         project.data_artifacts = artifacts
         return None
