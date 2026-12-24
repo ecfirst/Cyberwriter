@@ -837,9 +837,11 @@ def _completeness_warnings(
     warnings: List[str] = []
     wifi_sites = option_flag(context, OPTION_ID, "wifi_sites")
     if isinstance(wifi_sites, int) and not isinstance(wifi_sites, bool) and len(facilities) < wifi_sites:
+        named = f"{wifi_sites} {'facility' if wifi_sites == 1 else 'facilities'}"
+        missing = "the missing facility" if wifi_sites - len(facilities) == 1 else "the missing facilities"
         warnings.append(
-            f"The scope names {wifi_sites} facilities with wireless to survey, and the facility list holds "
-            f"{len(facilities)}. Add the missing facilities."
+            f"The scope names {named} with wireless to survey, and the facility list holds "
+            f"{len(facilities)}. Add {missing}."
         )
     if not facilities:
         return warnings

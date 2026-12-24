@@ -762,6 +762,11 @@ class CompletenessWarningTests(SimpleTestCase):
     def test_fewer_facilities_than_the_scope_names(self):
         warnings = self.derive({"facilities": [{"name": "HQ"}]}, wifi_sites=3)
         self.assertTrue(any("names 3 facilities" in warning and "holds 1" in warning for warning in warnings))
+        self.assertIn(
+            "The scope names 1 facility with wireless to survey, and the facility list holds 0. "
+            "Add the missing facility.",
+            self.derive({}, wifi_sites=1),
+        )
         enough = self.derive({"facilities": [{"name": "HQ"}, {"name": "Annex"}]}, wifi_sites=2)
         self.assertFalse(any("facilities with wireless" in warning for warning in enough))
 
