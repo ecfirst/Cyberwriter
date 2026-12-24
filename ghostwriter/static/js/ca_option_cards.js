@@ -477,7 +477,9 @@
     body.setAttribute('data-oc-list', section.path);
     // A list whose rows carry an identity (the facility list): each stored row keeps it through a
     // rename, a reorder or the removal of another row; a row added here has none until it is saved,
-    // so it takes nothing of a row removed before it (review CW-CC-04-R1).
+    // so it takes nothing of a row removed before it (review CW-CC-04-R1). Every row posts the key,
+    // a new row as null: the server reads a row without it as one from a page that predates
+    // identities, and refuses the save (review CW-CC-04-R2).
     var identity = typeof section.identity === 'string' ? section.identity : '';
     if (identity) { body.setAttribute('data-oc-identity', identity); }
     var addRow = function (item) {
@@ -966,8 +968,7 @@
         row.querySelectorAll('[data-oc-item-field]').forEach(function (input) {
           item[input.getAttribute('data-oc-item-field')] = readInput(input);
         });
-        var rowId = identity ? row.getAttribute('data-oc-row-id') : null;
-        if (rowId) { item[identity] = rowId; }
+        if (identity) { item[identity] = row.getAttribute('data-oc-row-id') || null; }
         items.push(item);
       });
       setPath(result, list.getAttribute('data-oc-list'), items);

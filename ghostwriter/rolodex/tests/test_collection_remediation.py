@@ -39,7 +39,7 @@ from ghostwriter.rolodex.tests.ca_helpers import apply_scope
 from ghostwriter.rolodex.tests.test_ca_remediation import answers_for
 from ghostwriter.rolodex.tests.test_scoring_registry import ca_project
 from ghostwriter.rolodex.tests.test_wireless_facilities import ca_project as wireless_project
-from ghostwriter.rolodex.tests.test_wireless_facilities import survey_bytes
+from ghostwriter.rolodex.tests.test_wireless_facilities import page_rows, survey_bytes
 from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
 
 PASSWORD = "SuperNaturalReporting!"
@@ -428,7 +428,8 @@ class WirelessDeliveryTests(TestCase):
             self.assertEqual(self.client_auth.post(self.url, data).status_code, 200)
 
     def name_facilities(self, *names):
-        payload = {"areas": {"wireless": {"facilities": [{"name": name} for name in names]}}}
+        rows = page_rows(self.project, [{"name": name} for name in names])
+        payload = {"areas": {"wireless": {"facilities": rows}}}
         response = self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
         self.assertEqual(response.status_code, 200, response.content)
 
@@ -500,9 +501,23 @@ class LegacyFacilityCardTests(SimpleTestCase):
 
         return wireless_extra.adapt_stored_area(stored)["facilities"]
 
-    def test_a_page_that_did_not_show_the_counts_keeps_them_and_the_answer(self):
+    def test_a_page_drawn_before_identities_is_refused(self):
+        # It cannot say which stored row each of its rows is (review CW-CC-04-R2).
         stored = {"facilities": [dict(row) for row in LEGACY_ROWS], "rogue_not_windows_dhcp": True}
-        saved = self.normalize(self.old_page_post(LEGACY_ROWS, HQ={"address": "9 New Road"}), stored)
+        with self.assertRaises(option_cards.CardConflictError) as caught:
+            self.normalize(self.old_page_post(LEGACY_ROWS, HQ={"address": "9 New Road"}), stored)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("Reload the page", str(caught.exception))
+
+    def test_a_page_that_did_not_show_the_counts_keeps_them_and_the_answer(self):
+        # A page that posts identities and leaves the new fields out keeps their stored values.
+        stored = {"facilities": [dict(row) for row in LEGACY_ROWS], "rogue_not_windows_dhcp": True}
+        posted = self.old_page_post(LEGACY_ROWS, HQ={"address": "9 New Road"})
+        for entry, row in zip(posted, self.shown(stored)):
+            entry["row_id"] = row["row_id"]
+            for key in COUNT_KEYS:
+                entry.pop(key)
+        saved = self.normalize(posted, stored)
         self.assertEqual(saved[0]["address"], "9 New Road")
         self.assertEqual([saved[0][f"{key}_typed"] for key in COUNT_KEYS], [6, 2, 0, 1])
         self.assertEqual([saved[1][f"{key}_typed"] for key in COUNT_KEYS], [0, None, 3, 0])
@@ -518,7 +533,8 @@ class LegacyFacilityCardTests(SimpleTestCase):
 
     def test_once_saved_in_the_new_shape_a_count_can_be_emptied(self):
         stored = {"facilities": [dict(LEGACY_ROWS[0], **{f"{key}_typed": 5 for key in COUNT_KEYS})]}
-        posted = [dict({"name": "HQ"}, **{f"{key}_typed": None for key in COUNT_KEYS})]
+        row_id = self.shown(stored)[0]["row_id"]
+        posted = [dict({"name": "HQ", "row_id": row_id}, **{f"{key}_typed": None for key in COUNT_KEYS})]
         saved = self.normalize(posted, stored)
         self.assertEqual([saved[0][f"{key}_typed"] for key in COUNT_KEYS], [None] * 4)
 
@@ -532,7 +548,8 @@ class LegacyFacilityCardTests(SimpleTestCase):
 
     def test_an_answer_the_scope_does_not_offer_now_is_kept(self):
         stored = {"facilities": [{"name": "HQ", "rogue_not_windows_dhcp": True, "open_count_typed": 1}]}
-        saved = self.normalize([{"name": "HQ", "open_count_typed": 1}], stored, rogue_validation=False)
+        posted = [{"name": "HQ", "open_count_typed": 1, "row_id": self.shown(stored)[0]["row_id"]}]
+        saved = self.normalize(posted, stored, rogue_validation=False)
         self.assertTrue(saved[0]["rogue_not_windows_dhcp"])
 
     def test_the_page_shows_the_counts_in_the_new_shape(self):
@@ -574,12 +591,21 @@ class LegacyFacilityViewTests(TestCase):
         shown = page.context["workbook_data_json"]["wireless"]["facilities"]
         self.assertEqual([shown[0][f"{key}_typed"] for key in COUNT_KEYS], [6, 2, 0, 1])
         # What a page drawn before the counts were shown sends back: the fields it had, and no identity.
+        # It is refused, with nothing saved (review CW-CC-04-R2).
         posted = [
             dict({"name": row["name"], "address": row["address"]}, **{key: None for key in COUNT_KEYS})
             for row in LEGACY_ROWS
         ]
         posted[1] = {"name": LEGACY_ROWS[1]["name"], "address": LEGACY_ROWS[1]["address"]}
         posted[0]["address"] = "9 New Road"
+        before = self.wireless()
+        response = self.post_json({"areas": {"wireless": {"facilities": posted}}})
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(self.wireless(), before)
+        # The page drawn now posts each row's identity, and what it did not change is kept.
+        posted = [dict(entry, row_id=row["row_id"]) for entry, row in zip(posted, shown)]
+        for key in COUNT_KEYS:
+            posted[0].pop(key)
         response = self.post_json({"areas": {"wireless": {"facilities": posted}}})
         self.assertEqual(response.status_code, 200, response.content)
         rows = self.wireless()["facilities"]
@@ -642,8 +668,8 @@ class LegacyAssignmentTests(TestCase):
         return self.client_auth.post(self.url, json.dumps(payload), content_type="application/json")
 
     def name_facilities(self, *names):
-        response = self.post_json({"areas": {"wireless": {"facilities": [{"name": name} for name in names]}}})
-        return response
+        rows = page_rows(self.project, [{"name": name} for name in names])
+        return self.post_json({"areas": {"wireless": {"facilities": rows}}})
 
     def store_legacy(self, bssid="AA:BB:CC:00:00:09", rebuild=True):
         artifacts = dict(self.project.data_artifacts or {})

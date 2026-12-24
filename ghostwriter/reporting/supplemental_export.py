@@ -1207,12 +1207,13 @@ class SupplementalDocumentBuilder:
         On a project with a scope nothing is delivered while the walkthrough
         is out of scope, and a workbook held for a facility the list no
         longer names (its counts are not used) is not delivered either
-        (review CW-CC-03): both stay on the project.
+        (review CW-CC-03): both stay on the project. Which facilities' are
+        delivered is decided as for the report's copy of the survey keys
+        (``wireless_extra.listed_surveys``, review CW-CC-03-R2).
         """
 
         from ghostwriter.rolodex.models import normalize_project_scoping
         from ghostwriter.rolodex.scoring import wireless_extra
-        from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key
         from ghostwriter.rolodex.workbook import scoping_option_selected
 
         if not getattr(self.project, "is_ca_model", False):
@@ -1223,21 +1224,23 @@ class SupplementalDocumentBuilder:
         if not survey:
             return None
         workbook = self.project.workbook_data if isinstance(self.project.workbook_data, dict) else {}
-        listed = facility_index(workbook.get("wireless"))
+        listed = wireless_extra.listed_surveys(self.artifacts, workbook.get(wireless_extra.WORKBOOK_KEY))
         data_files = getattr(self.project, "data_files", None)
         if data_files is None:
             return None
         held = list(data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).order_by("pk"))
         by_id = {data_file.pk: data_file for data_file in held}
-        surveys: List[Tuple[str, Any]] = []
-        for entry_key, entry in survey.items():
-            data_file = by_id.pop(entry.get("data_file_id"), None)
-            if data_file is not None and facility_key(entry_key) in listed:
-                surveys.append((str(entry.get("facility") or ""), data_file))
+        claimed = {entry.get("data_file_id") for entry in survey.values()}
+        surveys: List[Tuple[str, Any]] = [
+            (str(entry.get("facility") or ""), by_id[entry.get("data_file_id")])
+            for entry in listed.values()
+            if entry.get("data_file_id") in by_id
+        ]
         surveys.extend(
             ("", data_file)
-            for data_file in by_id.values()
-            if wireless_extra.survey_file_facility(data_file.requirement_context) is None
+            for data_file in held
+            if data_file.pk not in claimed
+            and wireless_extra.survey_file_facility(data_file.requirement_context) is None
         )
         return surveys
 

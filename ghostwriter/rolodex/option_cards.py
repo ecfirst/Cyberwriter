@@ -18,7 +18,12 @@ Section types
               when, as ``by`` and ``at``. With ``"unique": <field>`` every row
               must give that field, and no two rows the same value, compared
               as a storage key (``option_uploads.clean_scope``) without regard
-              to case; a save that breaks this is refused (:class:`CardValueError`)
+              to case; a save that breaks this is refused (:class:`CardValueError`).
+              With ``"identity": <field>`` each row holds an identity the server
+              issues; the page posts it back on every row (null on a row added
+              there), and a save is matched to the stored rows by it alone. A
+              save whose rows lack the key, while rows are stored, is from a
+              page drawn before, and is refused (:class:`CardConflictError`)
 ``table``     read-only rows held in the workbook values: ``path`` and ``columns``
 ``scores``    each metric's computed score, explanation, override and note
 ``warnings``  a list of sentences held in the workbook values at ``path``
@@ -108,6 +113,22 @@ class CardValueError(OverrideError):
 
     Refused as an :class:`OverrideError` is: 400, with ``field`` naming the input at fault.
     """
+
+
+class CardConflictError(CardValueError):
+    """A save from a page that cannot say which stored row each of its rows is (review CW-CC-04-R2).
+
+    Refused with 409, and nothing of the save is kept: the page is to be loaded again.
+    """
+
+    status = 409
+
+
+STALE_LIST_MESSAGE = (
+    "The {title} list on this page was drawn before its rows carried an identity, so the save cannot tell which "
+    "stored row each row is, nor whether an empty box was emptied or never shown. Nothing was saved. "
+    "Reload the page and make the change again."
+)
 
 
 def _visible(item: Mapping[str, Any], definition: OptionDefinition, context: Mapping[str, Any]) -> bool:
@@ -515,24 +536,19 @@ def _section_fields(section: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
                 yield cell
 
 
-def _row_key(value: Any) -> str:
-    from ghostwriter.rolodex.option_uploads import clean_scope
-
-    return clean_scope(value).casefold()
-
-
 def _match_rows(
-    posted: List[Mapping[str, Any]], stored: List[Mapping[str, Any]], identity: str, unique: Any
+    posted: List[Mapping[str, Any]], stored: List[Mapping[str, Any]], identity: str
 ) -> List[Optional[int]]:
-    """The stored row each posted row stands for, one to one (review CW-CC-04-R1).
+    """The stored row each posted row stands for, one to one, by identity alone (review CW-CC-04-R2).
 
-    First by the row's identity (``identity``, issued by the server and
-    carried by the page through a rename, a reorder or a removal of another
-    row). A posted row whose identity matches no stored row (a page drawn
-    before identities were kept, or a row added on the page) then stands
-    for the stored row of the same ``unique`` value that is left, if any. A
-    row is never matched by its place in the list: a row added where one was
-    removed is a new row, and takes nothing of the removed one.
+    A posted row stands for the stored row whose identity (``identity``,
+    issued by the server and carried by the page through a rename, a
+    reorder or a removal of another row) it posts. A row that posts none
+    (null: added on the page), an identity no stored row has (stale: its row
+    was removed since; or not one the server issues), or one an earlier row
+    of the post already took, stands for none: it is new. A row is never
+    matched by its place in the list (review CW-CC-04-R1) nor by its name: a
+    facility removed and added again under its own name is a new row.
     """
 
     matches: List[Optional[int]] = [None] * len(posted)
@@ -548,16 +564,6 @@ def _match_rows(
         if position is not None and position not in used:
             matches[index] = position
             used.add(position)
-    if unique:
-        for index, raw in enumerate(posted):
-            if matches[index] is not None:
-                continue
-            key = _row_key(raw.get(unique))
-            for position, row in enumerate(stored):
-                if key and position not in used and _row_key(row.get(unique)) == key:
-                    matches[index] = position
-                    used.add(position)
-                    break
     return matches
 
 
@@ -573,16 +579,24 @@ def _normalize_list(
 
     A list whose rows carry an identity (``section["identity"]``, the
     facility list) keeps what a save does not decide (review CW-CC-04-R1).
+    Every row the page posts carries the identity key: a stored row's
+    identity, or null for a row added on the page. A row posted without the
+    key comes from a page drawn before identities were kept, which may have
+    shown a stored answer as an empty box and posted it back as one: while
+    any row is stored, such a save is refused (:class:`CardConflictError`,
+    review CW-CC-04-R2), since it cannot say which stored row each row is
+    nor whether an empty box was emptied. With no row stored there is
+    nothing to lose, and its rows are new.
+
     A posted row is matched to the stored row it stands for
     (:func:`_match_rows`; ``existing`` is the stored rows in the card's
     present shape). Of a matched row, a field the post holds is taken as
     posted, an empty one or an unticked box included: the page showed it.
-    A field the post does not hold (a page drawn before the field was
-    offered) and a field the card does not offer under the scope as it is
-    now (``defined``, the section before the scope was applied) keep their
-    stored values. A row matched to none is new: it takes nothing stored
-    and is given a new identity. A list without identities is read as
-    posted.
+    A field the post does not hold and a field the card does not offer
+    under the scope as it is now (``defined``, the section before the scope
+    was applied) keep their stored values. A row matched to none is new: it
+    takes nothing stored and is given a new identity. A list without
+    identities is read as posted.
     """
 
     if not isinstance(value, list):
@@ -597,7 +611,10 @@ def _normalize_list(
     matches: List[Optional[int]] = [None] * len(posted)
     hidden: List[str] = []
     if identity:
-        matches = _match_rows(posted, stamped, identity, section.get("unique"))
+        if stamped and any(identity not in raw for raw in posted):
+            title = str(section.get("title") or "The list")
+            raise CardConflictError(STALE_LIST_MESSAGE.format(title=title), str(section.get("path") or ""))
+        matches = _match_rows(posted, stamped, identity)
         hidden = [field["path"] for field in (defined or []) if field.get("path") and field["path"] not in paths]
     items: List[Dict[str, Any]] = []
     for raw, match in zip(posted, matches):

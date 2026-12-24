@@ -773,6 +773,48 @@ def reconcile_survey(artifacts: Dict[str, Any], area: Any, file_ids: Any) -> Non
     artifacts[WIRELESS_DATA_FILE_NAME_KEY] = next(iter(names.values()))
 
 
+def listed_surveys(artifacts: Any, area: Any) -> Dict[str, Dict[str, Any]]:
+    """The survey entries of the facilities the list names now, in the list's order (review CW-CC-03-R2).
+
+    What a report and the client's ZIP take of the survey workbooks, as the
+    counts take them: matched by the facility's cleaned, case-folded name.
+    An entry kept for a facility the list no longer names (renamed or
+    removed) stays with the project for the analyst, and is none of them.
+    ``area`` is the Wireless area as stored: every rebuild stores the list
+    it worked from there, the engagement package's names included.
+    """
+
+    survey = {facility_key(key): entry for key, entry in survey_entries(artifacts).items()}
+    return {key: survey[key] for key in facility_index(area) if key in survey}
+
+
+def report_survey(artifacts: Dict[str, Any], area: Any) -> None:
+    """Hold a report's copy of the survey keys to the facilities the list names now (review CW-CC-03-R2).
+
+    ``wireless_survey`` keeps the listed facilities' entries (no facility
+    listed: none), ``wireless_data_files`` their file names, and the older
+    single-file key the first of them, as ``reconcile_survey`` names it;
+    with no entry left, all three go, so no key names a file of a facility
+    the list no longer has. A project that keeps no survey per facility (its
+    one survey from before) keeps its single-file key: that survey is the
+    project's, and the ZIP delivers it as such.
+    """
+
+    if not survey_entries(artifacts):
+        artifacts.pop(SURVEY_KEY, None)
+        artifacts.pop(SURVEY_FILES_KEY, None)
+        return
+    listed = listed_surveys(artifacts, area)
+    if not listed:
+        for key in (SURVEY_KEY, SURVEY_FILES_KEY, WIRELESS_DATA_FILE_NAME_KEY):
+            artifacts.pop(key, None)
+        return
+    artifacts[SURVEY_KEY] = listed
+    names = {_text(entry.get("facility")) or key: _text(entry.get("file_name")) for key, entry in listed.items()}
+    artifacts[SURVEY_FILES_KEY] = names
+    artifacts[WIRELESS_DATA_FILE_NAME_KEY] = next(iter(names.values()))
+
+
 def facilities_without_survey(area: Any, artifacts: Any, holds_a_file: bool) -> List[str]:
     """What the report's list of missing files says of the survey workbooks: one line per facility without one.
 

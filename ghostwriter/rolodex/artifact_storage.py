@@ -49,15 +49,27 @@ stored row of any project names it, and then the record. Where that fails (the
 storage or the database not reachable), the record stays: a later settle of the
 same project tries again, up to ``RETIRE_ATTEMPTS`` times, and
 ``manage.py retry_retired_uploads`` tries any record, from any process. A file
-already gone counts as deleted. A file found at the name with another size or
-time than it was retired with is another file, and is kept. The sweep of a
-project's folder of staged files deletes only what no stored row of any project
-names, past the grace; nothing else is swept, so a file retired from the shared
-upload folder (one uploaded before files were staged) is deleted only by its
-record.
+already gone counts as deleted. The sweep of a project's folder of staged files
+deletes only what no stored row of any project names, past the grace; nothing
+else is swept, so a file retired from the shared upload folder (one uploaded
+before files were staged) is deleted only by its record.
+
+A file's identity is the digest of its bytes, read from the file as it is
+retired and kept on its record (review CW-CC-02-R2). Before a delete the file at
+the name is read again: another digest (or size) is another file written there
+since, and is kept. A file that could not be read as it was retired has no
+identity: whatever is found at its name later is kept, and its record stays,
+listed by ``retry_retired_uploads`` for someone to check (``--forget`` closes
+it, keeping the file). The storage offers no delete that holds only while the
+bytes are unchanged (neither ``FileSystemStorage`` nor an S3 bucket without
+object versions does), so the digest is read right before the delete, under the
+record's lock; a write to the same name between the two is not excluded. Names
+are not reused here (uploads get names of their own), which leaves that to a
+restore or a hand copy made at that moment.
 """
 
 # Standard Libraries
+import hashlib
 import logging
 import threading
 import uuid
@@ -84,8 +96,12 @@ _MODELS = {ARTIFACT: "ProjectArtifactFile", SOURCE: "ProjectDataFile"}
 ORPHAN_GRACE = timedelta(hours=24)
 #: Failed attempts a settle makes at a retired file; past them only ``retry_retired_uploads`` tries it.
 RETIRE_ATTEMPTS = 10
-#: What became of a retired file (``retry_retired``).
-DELETED, GONE, KEPT, FAILED, BUSY = "deleted", "gone", "kept", "failed", "busy"
+#: What became of a retired file (``retry_retired``). ``UNVERIFIED``: a file is at the name, and the
+#: record has no identity to check it against (the file could not be read as it was retired); it is
+#: kept, and so is the record.
+DELETED, GONE, KEPT, FAILED, BUSY, UNVERIFIED = "deleted", "gone", "kept", "failed", "busy", "unverified"
+#: The record's note for that outcome.
+IDENTITY_UNKNOWN = "identity unknown"
 
 _state = threading.local()
 
@@ -183,18 +199,40 @@ def retire_source_file(data_file) -> None:
     settle_when_done()
 
 
+def file_digest(storage, name) -> str:
+    """The SHA-256 digest of the bytes stored at ``name``, read in parts."""
+
+    digest = hashlib.sha256()
+    with storage.open(name, "rb") as handle:
+        for chunk in handle.chunks():
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _record_retirement(data_file, name) -> None:
+    """Write the record of a retired file, with its identity read from the file itself (review CW-CC-02-R2)."""
+
     storage = data_file.file.storage
     byte_size = modified_at = None
+    digest = failure = ""
     try:
         byte_size = storage.size(name)
         modified_at = storage.get_modified_time(name)
-    except Exception:  # pylint: disable=broad-except
-        # Not there now, or a storage that cannot say: the record names the file alone.
-        pass
-    apps.get_model("rolodex", "RetiredSourceFile").objects.create(
-        project_id=data_file.project_id, name=name, byte_size=byte_size, modified_at=modified_at
+        digest = file_digest(storage, name)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Not there now, or a storage that cannot say. Without its digest nothing found at the
+        # name later can be shown to be this file: it is never deleted by the record.
+        digest, failure = "", type(exc).__name__
+    record = apps.get_model("rolodex", "RetiredSourceFile").objects.create(
+        project_id=data_file.project_id, name=name, byte_size=byte_size, modified_at=modified_at, sha256=digest
     )
+    if failure:
+        logger.warning(
+            "A retired upload (record %s) could not be read as it was retired (%s), so its file is kept for "
+            "checking: run manage.py retry_retired_uploads to list it",
+            record.pk,
+            failure,
+        )
 
 
 def _retired_projects() -> set:
@@ -278,10 +316,10 @@ def retry_retired(project_ids=None, *, bounded=True, limit=500) -> Counter:
     """Delete the retired files of ``project_ids`` (every project's when ``None``) and their records.
 
     ``bounded``: leave a record that has failed ``RETIRE_ATTEMPTS`` times
-    already (``retry_retired_uploads`` passes ``False``). Each record is taken
-    on its own, locked, so two settles never work on one. Returns how many
-    records came to each outcome. Safe to run any number of times, from any
-    process.
+    already, and one with no identity (``retry_retired_uploads`` passes
+    ``False``, and takes both). Each record is taken on its own, locked, so
+    two settles never work on one. Returns how many records came to each
+    outcome. Safe to run any number of times, from any process.
     """
 
     model = apps.get_model("rolodex", "RetiredSourceFile")
@@ -291,7 +329,7 @@ def retry_retired(project_ids=None, *, bounded=True, limit=500) -> Counter:
         if project_ids is not None:
             records = records.filter(project_id__in=list(project_ids))
         if bounded:
-            records = records.filter(attempts__lt=RETIRE_ATTEMPTS)
+            records = records.filter(attempts__lt=RETIRE_ATTEMPTS).exclude(sha256="")
         record_ids = list(records.order_by("id").values_list("id", flat=True)[:limit])
     except Exception as exc:  # pylint: disable=broad-except
         logger.error("Retired uploads could not be read; they are tried again later: %s", type(exc).__name__)
@@ -310,6 +348,12 @@ def _retire_one(model, record_id) -> str:
             if record is None:
                 return BUSY
             outcome = _delete_retired(record, storage)
+            if outcome == UNVERIFIED:
+                # Kept, file and record: someone checks it (``retry_retired_uploads --forget``).
+                model.objects.filter(pk=record.pk).update(
+                    last_error=IDENTITY_UNKNOWN, last_attempt_at=timezone.now()
+                )
+                return outcome
             record.delete()
             return outcome
     except Exception as exc:  # pylint: disable=broad-except
@@ -329,6 +373,9 @@ def _delete_retired(record, storage) -> str:
         return KEPT
     if not storage.exists(record.name):
         return GONE
+    if not record.sha256:
+        # No identity to check the file against: what is there may have been written since.
+        return UNVERIFIED
     if _another_file(record, storage):
         return KEPT
     storage.delete(record.name)
@@ -336,14 +383,16 @@ def _delete_retired(record, storage) -> str:
 
 
 def _another_file(record, storage) -> bool:
-    """Whether the file at the record's name is not the one retired (the name was taken again since)."""
+    """Whether the file at the record's name is not the one retired (the name was taken again since).
+
+    By its bytes (review CW-CC-02-R2): another size, else another digest.
+    Read right before the delete; see the module notes for what the storage
+    cannot rule out.
+    """
 
     if record.byte_size is not None and storage.size(record.name) != record.byte_size:
         return True
-    modified = storage.get_modified_time(record.name)
-    if record.modified_at is not None:
-        return modified != record.modified_at
-    return modified > record.retired_at
+    return file_digest(storage, record.name) != record.sha256
 
 
 def _note_failure(model, record_id, exc) -> None:

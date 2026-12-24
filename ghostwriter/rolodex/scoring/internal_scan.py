@@ -16,6 +16,7 @@ import logging
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ghostwriter.rolodex.numbers import MAX_COUNT
 from ghostwriter.rolodex.option_uploads import stored_upload, upload_present, upload_rows
 from ghostwriter.rolodex.scoring import validation_results
 from ghostwriter.rolodex.scoring.common import norm
@@ -264,11 +265,27 @@ _SENTENCE_RE = re.compile(
 )
 
 
+# The most digits a summary figure can have and still be a count (``numbers.MAX_COUNT``).
+_MAX_DIGITS = len(str(MAX_COUNT))
+
+
 def _whole_number(text: Any) -> Optional[int]:
+    """The figure a summary line starts with, or ``None``: no figure, or more than any count (review CW-CC-06-R2).
+
+    A figure past ``MAX_COUNT`` is a fault of the file, not a count: it is
+    not read, and the line's other figures stand. Its digits are counted
+    before it is turned into a number, so a line of thousands of digits is
+    refused as one of fourteen is.
+    """
+
     match = _LEADING_NUMBER_RE.match(str(text or "").strip())
     if not match:
         return None
-    return int(match.group(1).replace(",", ""))
+    digits = match.group(1).replace(",", "").lstrip("0") or "0"
+    if len(digits) > _MAX_DIGITS:
+        return None
+    number = int(digits)
+    return number if number <= MAX_COUNT else None
 
 
 def _typed_number(value: Any) -> Optional[int]:
@@ -665,6 +682,14 @@ def _ad_counts(rows: Any) -> Dict[str, Any]:
     return counts
 
 
+def empty_ad_comparison() -> Dict[str, Any]:
+    """The comparison's values while there is none to report: every count empty, no sites."""
+
+    comparison: Dict[str, Any] = {key: None for key, _label in AD_COUNTED_GROUPS}
+    comparison.update({"ad_only_active_pct": None, "sites": []})
+    return comparison
+
+
 def ad_comparison(artifacts: Any, context: Mapping[str, Any]) -> Dict[str, Any]:
     """Count each site's comparison file, and the sites together.
 
@@ -672,8 +697,7 @@ def ad_comparison(artifacts: Any, context: Mapping[str, Any]) -> Dict[str, Any]:
     is held, so a report never takes a figure from a test that was not run.
     """
 
-    comparison: Dict[str, Any] = {key: None for key, _label in AD_COUNTED_GROUPS}
-    comparison.update({"ad_only_active_pct": None, "sites": []})
+    comparison = empty_ad_comparison()
     if not option_flag(context, OPTION_ID, "ad_in_scope"):
         return comparison
     sites = [{"site": site, **_ad_counts(rows)} for site, rows in sorted(_scoped(artifacts, AD_COMPARISON).items())]
@@ -695,9 +719,52 @@ def ad_comparison_warning(comparison: Mapping[str, Any]) -> Optional[str]:
     if missed * 100 <= AD_MISSED_PERCENT * active:
         return None
     return (
-        f"Discovery did not find {missed} of the {active} active computers in Active Directory. "
+        f"{AD_WARNING_PREFIX}{missed} of the {active} active computers in Active Directory. "
         "Part of the network may not have been reached."
     )
+
+
+AD_WARNING_PREFIX = "Discovery did not find "
+AD_COMPARISON_UNREAD_WARNING = (
+    "The hosts compared with Active Directory could not be read again. Upload the comparison again to report its "
+    "counts."
+)
+
+
+def safe_ad_comparison(artifacts: Any, context: Mapping[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """The comparison's values and its warning, as every read works them out (review CW-CC-06-R2).
+
+    Where the files cannot be read, every count is empty and a warning says
+    so: no earlier count is shown, and the card's other values stand.
+    """
+
+    try:
+        comparison = ad_comparison(artifacts, context)
+        warning = ad_comparison_warning(comparison)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: an error's text can hold a row's text.
+        logger.error("The hosts compared with Active Directory could not be read: %s", type(exc).__name__)
+        return empty_ad_comparison(), [AD_COMPARISON_UNREAD_WARNING]
+    return comparison, [warning] if warning else []
+
+
+def safe_full_scan(artifacts: Any, context: Mapping[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """The build selection's values and their warnings, as every read works them out (review CW-CC-06-R2).
+
+    The rebuild, the card and a report all take them from here. Empty while
+    the scope takes no build selection. Where the files cannot be read,
+    every count is empty and a warning says so: no earlier count is shown,
+    and the card's other values stand.
+    """
+
+    try:
+        full_scan = build_full_scan(artifacts) if full_scan_allowed(context) else empty_full_scan()
+        warnings = _full_scan_warnings(full_scan)
+    except Exception as exc:  # pylint: disable=broad-except
+        # Named by its kind only: an error's text can hold a row's text.
+        logger.error("The build selection could not be read: %s", type(exc).__name__)
+        return empty_full_scan(), [FULL_SCAN_UNREAD_WARNING]
+    return full_scan, warnings
 
 
 def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -716,12 +783,10 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
             warnings.append(warning)
     validation, validation_warnings = validation_results.derive(area, artifacts, context, VALIDATION, OPTION_ID)
     warnings.extend(validation_warnings)
-    comparison = ad_comparison(artifacts, context)
-    ad_warning = ad_comparison_warning(comparison)
-    if ad_warning:
-        warnings.append(ad_warning)
-    full_scan = build_full_scan(artifacts) if full_scan_allowed(context) else empty_full_scan()
-    warnings.extend(_full_scan_warnings(full_scan))
+    comparison, comparison_warnings = safe_ad_comparison(artifacts, context)
+    warnings.extend(comparison_warnings)
+    full_scan, full_scan_warnings = safe_full_scan(artifacts, context)
+    warnings.extend(full_scan_warnings)
     values: Dict[str, Any] = {
         "sample": sample,
         "warnings": warnings,
@@ -738,29 +803,33 @@ FULL_SCAN_UNREAD_WARNING = "The build selection could not be read again. Upload 
 
 
 def read_full_scan(area: Mapping[str, Any], artifacts: Mapping[str, Any], context: Mapping[str, Any]):
-    """The build selection's values as a read shows them, worked out from the files again (review CW-CC-06-R1).
+    """The build selection's and the comparison's values as a read shows them, worked out from the files again.
 
     A rebuild by earlier rules counted rows the upload refuses now, and a
-    rebuild under an earlier scope counted a selection the scope no longer
-    takes: neither stored count is shown. The card's warnings about the
-    selection are worked out again with it; its other warnings are kept.
+    rebuild under an earlier scope counted a selection or a comparison the
+    scope no longer takes (review CW-CC-06-R1): no stored count is shown.
+    The card's warnings about the two are worked out again with them; its
+    other warnings are kept. Where a file cannot be read, its counts are
+    empty, with a warning (review CW-CC-06-R2).
     """
 
-    try:
-        full_scan = build_full_scan(artifacts) if full_scan_allowed(context) else empty_full_scan()
-        warnings = _full_scan_warnings(full_scan)
-    except Exception as exc:  # pylint: disable=broad-except
-        # Named by its kind only: an error's text can hold a row's text.
-        logger.error("The build selection could not be read again: %s", type(exc).__name__)
-        full_scan, warnings = empty_full_scan(), [FULL_SCAN_UNREAD_WARNING]
+    full_scan, full_scan_warnings = safe_full_scan(artifacts, context)
+    comparison, comparison_warnings = safe_ad_comparison(artifacts, context)
     stored = area.get("warnings") if isinstance(area, Mapping) else None
     kept = [
         warning
         for warning in (stored if isinstance(stored, list) else [])
-        if not (isinstance(warning, str) and warning.startswith(FULL_SCAN_WARNING_PREFIX))
-        and warning != FULL_SCAN_UNREAD_WARNING
+        if not (
+            isinstance(warning, str)
+            and (warning.startswith(FULL_SCAN_WARNING_PREFIX) or warning.startswith(AD_WARNING_PREFIX))
+        )
+        and warning not in (FULL_SCAN_UNREAD_WARNING, AD_COMPARISON_UNREAD_WARNING)
     ]
-    return {FULL_SCAN_KEY: full_scan, "warnings": kept + warnings}
+    return {
+        FULL_SCAN_KEY: full_scan,
+        AD_COMPARISON_KEY: comparison,
+        "warnings": kept + comparison_warnings + full_scan_warnings,
+    }
 
 
 def _full_scan_warnings(full_scan: Mapping[str, Any]) -> List[str]:

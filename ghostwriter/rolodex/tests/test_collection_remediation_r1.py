@@ -4,6 +4,7 @@ Every value here is made up.
 """
 
 # Standard Libraries
+import hashlib
 import io
 import json
 import os
@@ -451,16 +452,15 @@ class RowIdentityCardTests(SimpleTestCase):
                 {"name": "Annex", "open_count_typed": 1, "row_id": "r-annex"},
             ]
         }
-        for posted in (
-            [{"name": "Clinic"}, {"name": "Annex", "open_count_typed": 1, "row_id": "r-annex"}],
-            [{"name": "Clinic"}, {"name": "Annex", "open_count_typed": 1}],
-        ):
-            with self.subTest(posted=posted):
-                saved = self.normalize(posted, stored, rogue_validation=False)
-                self.assertNotIn("rogue_not_windows_dhcp", saved[0])
-                self.assertIsNone(saved[0]["open_count_typed"])
-                self.assertNotIn(saved[0]["row_id"], ("r-hq", "r-annex"))
-                self.assertEqual(saved[1]["row_id"], "r-annex")
+        posted = [{"name": "Clinic", "row_id": None}, {"name": "Annex", "open_count_typed": 1, "row_id": "r-annex"}]
+        saved = self.normalize(posted, stored, rogue_validation=False)
+        self.assertNotIn("rogue_not_windows_dhcp", saved[0])
+        self.assertIsNone(saved[0]["open_count_typed"])
+        self.assertNotIn(saved[0]["row_id"], ("r-hq", "r-annex"))
+        self.assertEqual(saved[1]["row_id"], "r-annex")
+        # Without the identity key the rows are a page's from before: refused, not matched by name.
+        with self.assertRaises(option_cards.CardConflictError):
+            self.normalize([{"name": "Clinic"}, {"name": "Annex", "open_count_typed": 1}], stored)
 
     def test_a_rename_or_a_reorder_keeps_each_rows_own_answers(self):
         stored = {
@@ -492,13 +492,11 @@ class RowIdentityCardTests(SimpleTestCase):
 
     def test_a_zero_and_a_case_only_rename_are_kept(self):
         stored = {"facilities": [{"name": "HQ", "open_count_typed": 0, "psk_count_typed": 3, "row_id": "r-hq"}]}
-        for posted in ([{"name": "hq", "row_id": "r-hq"}], [{"name": "hq"}]):
-            with self.subTest(posted=posted):
-                saved = self.normalize(posted, stored)
-                self.assertEqual(saved[0]["name"], "hq")
-                self.assertEqual(saved[0]["open_count_typed"], 0)
-                self.assertEqual(saved[0]["psk_count_typed"], 3)
-                self.assertEqual(saved[0]["row_id"], "r-hq")
+        saved = self.normalize([{"name": "hq", "row_id": "r-hq"}], stored)
+        self.assertEqual(saved[0]["name"], "hq")
+        self.assertEqual(saved[0]["open_count_typed"], 0)
+        self.assertEqual(saved[0]["psk_count_typed"], 3)
+        self.assertEqual(saved[0]["row_id"], "r-hq")
 
     def test_each_read_gives_a_stored_row_the_same_identity(self):
         stored = {"facilities": [dict(row) for row in LEGACY_ROWS]}
@@ -591,7 +589,7 @@ class RowIdentityViewTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         hq, annex = self.page_rows()
         # HQ removed, a facility added in its place, Annex renamed.
-        posted = [{"name": "Clinic"}, {"row_id": annex["row_id"], "name": "Annex Two"}]
+        posted = [{"name": "Clinic", "row_id": None}, {"row_id": annex["row_id"], "name": "Annex Two"}]
         response = self.post_json({"areas": {"wireless": {"facilities": posted}}})
         self.assertEqual(response.status_code, 200, response.content)
         clinic, renamed = self.stored_rows()
@@ -606,7 +604,7 @@ class RowIdentityViewTests(TestCase):
                         "facilities": [
                             {"row_id": clinic["row_id"], "name": "Clinic"},
                             {"row_id": renamed["row_id"], "name": "Annex Two"},
-                            {"name": "HQ"},
+                            {"name": "HQ", "row_id": None},
                         ]
                     }
                 }
@@ -624,8 +622,12 @@ class RowIdentityViewTests(TestCase):
 LEGACY_NAME = "project_data/legacy-original.xlsx"
 
 
-class RetirementRecordTests(TransactionTestCase):
-    """Real transactions, so a failed request rolls back as it does in production (ATOMIC_REQUESTS)."""
+class RetirementFixture(TransactionTestCase):
+    """Real transactions, so a failed request rolls back as it does in production (ATOMIC_REQUESTS).
+
+    A project with two facilities whose HQ survey is held at a name from before files were staged
+    (``LEGACY_NAME``, in the shared upload folder). No tests of its own.
+    """
 
     def setUp(self):
         self.media = tempfile.mkdtemp()
@@ -679,6 +681,8 @@ class RetirementRecordTests(TransactionTestCase):
         self.assertNotEqual(replacement, self.legacy)
         return replacement
 
+
+class RetirementRecordTests(RetirementFixture):
     def test_a_file_storage_could_not_delete_is_deleted_by_a_later_process(self):
         with mock.patch.object(FileSystemStorage, "delete", side_effect=OSError("read only")):
             response = self.upload("HQ", open_rows=0, psk_rows=1)
@@ -723,19 +727,19 @@ class RetirementRecordTests(TransactionTestCase):
         self.assertFalse(RetiredSourceFile.objects.exists())
 
     def test_a_file_already_gone_counts_as_deleted(self):
-        RetiredSourceFile.objects.create(project=self.project, name="project_data/gone.xlsx")
+        RetiredSourceFile.objects.create(project=self.project, name="project_data/gone.xlsx", sha256="0" * 64)
         self.assertEqual(artifact_storage.retry_retired()[artifact_storage.GONE], 1)
         self.assertEqual(artifact_storage.retry_retired(), {})
         self.assertFalse(RetiredSourceFile.objects.exists())
 
-    def test_a_file_found_at_the_name_with_another_size_or_time_is_kept(self):
-        modified = default_storage.get_modified_time(self.legacy)
-        RetiredSourceFile.objects.create(project=self.project, name=self.legacy, byte_size=1, modified_at=modified)
+    def test_a_file_found_at_the_name_with_another_size_or_content_is_kept(self):
+        digest = hashlib.sha256(self.legacy_bytes).hexdigest()
+        RetiredSourceFile.objects.create(project=self.project, name=self.legacy, byte_size=1, sha256=digest)
         RetiredSourceFile.objects.create(
             project=self.project,
             name=self.legacy,
             byte_size=len(self.legacy_bytes),
-            modified_at=modified - timedelta(seconds=5),
+            sha256=hashlib.sha256(b"other bytes").hexdigest(),
         )
         self.assertEqual(artifact_storage.retry_retired()[artifact_storage.KEPT], 2)
         self.assertTrue(default_storage.exists(self.legacy))
@@ -760,6 +764,7 @@ class RetirementRecordTests(TransactionTestCase):
             project=self.project,
             name=name,
             byte_size=8,
+            sha256=hashlib.sha256(b"stubborn").hexdigest(),
             attempts=artifact_storage.RETIRE_ATTEMPTS,
             last_error="OSError",
         )

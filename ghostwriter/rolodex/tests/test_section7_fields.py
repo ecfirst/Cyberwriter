@@ -18,6 +18,7 @@ from ghostwriter.rolodex import option_cards, option_uploads
 from ghostwriter.rolodex.scoring import benchmarks, typed_fields, wireless_extra
 from ghostwriter.rolodex.scoring.context import build_scoring_context
 from ghostwriter.rolodex.tests.test_scoring_registry import ca_project, registered
+from ghostwriter.rolodex.tests.test_wireless_facilities import page_rows
 from ghostwriter.rolodex.workbook_defaults import WORKBOOK_DEFAULTS
 from ghostwriter.rolodex.workbook_entry import AREA_FIELDS, FIREWALL_SUMMARY_FIELDS, OSINT_FIELDS
 
@@ -1170,7 +1171,7 @@ class CardAndRebuildTests(TestCase):
                 {
                     "areas": {
                         "wireless": {
-                            "facilities": [facility],
+                            "facilities": page_rows(self.project, [facility]),
                             "rogue_raised": [{"bssid": "AA:BB:CC:00:00:02", "note": "Seen on the switch"}],
                             "rogue_confirmed": 99,
                         },

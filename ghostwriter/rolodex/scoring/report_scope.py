@@ -15,6 +15,10 @@ and never to what is stored:
   made before the scope changed nor one made by earlier rules (review
   CW-CC-06-R1) can speak for them. An option out of scope is worked out with
   none of its files.
+* The survey workbooks of the wireless walkthrough reach a report only for the
+  facilities the list names now, as the client's ZIP takes them (review
+  CW-CC-03-R2): one kept for a facility since renamed or removed stays with the
+  project, and is worked into neither the report's keys nor its values.
 """
 
 from __future__ import annotations
@@ -85,8 +89,23 @@ def withhold_analyst_evidence(artifacts: Any) -> Any:
     return _with_files(kept, files)
 
 
-def _without(artifacts: Mapping[str, Any], definition: Any, specs: Iterable[Any], whole: bool) -> Dict[str, Any]:
-    """The evidence without ``specs`` of ``definition`` (and, ``whole``, the rest of its own evidence)."""
+def _held_to_facilities(artifacts: Dict[str, Any], project: Any) -> None:
+    """Hold the survey keys of a copy to the facilities the list names now (review CW-CC-03-R2)."""
+
+    from ghostwriter.rolodex.scoring import wireless_extra
+
+    workbook = project.workbook_data if isinstance(project.workbook_data, Mapping) else {}
+    wireless_extra.report_survey(artifacts, workbook.get(wireless_extra.WORKBOOK_KEY))
+
+
+def _without(
+    artifacts: Mapping[str, Any], definition: Any, specs: Iterable[Any], whole: bool, project: Any
+) -> Dict[str, Any]:
+    """The evidence without ``specs`` of ``definition`` (and, ``whole``, the rest of its own evidence).
+
+    The walkthrough in scope reads the survey workbooks of the facilities
+    listed now only, as the report's artifacts hold them.
+    """
 
     kept = dict(artifacts)
     files = _files_copy(kept)
@@ -94,6 +113,8 @@ def _without(artifacts: Mapping[str, Any], definition: Any, specs: Iterable[Any]
         _drop(kept, files, definition.option_id, spec)
     for key in _OTHER_EVIDENCE.get(definition.option_id, ()) if whole else ():
         kept.pop(key, None)
+    if not whole and definition.option_id in _OTHER_EVIDENCE:
+        _held_to_facilities(kept, project)
     return _with_files(kept, files)
 
 
@@ -140,7 +161,7 @@ def report_workbook(project: Any, workbook: Any) -> Any:
         if definition.option_id not in REDERIVED_OPTIONS:
             continue
         scoped = definition.option_id in in_scope
-        evidence = _without(stored, definition, _refused(definition, scoped, context), whole=not scoped)
+        evidence = _without(stored, definition, _refused(definition, scoped, context), not scoped, project)
         _rederive(definition, values, evidence, context, scoped or definition.workbook_key in areas)
     return values
 
@@ -151,7 +172,9 @@ def report_artifacts(project: Any, artifacts: Any) -> Any:
     A file the scope does not take (its option out of scope, or the file not
     offered under the option's scope: ``upload_allowed``) is left out with
     its record; another file under the same key or in the same record map
-    stays (review CW-CC-03-R1). For a project with a scope only.
+    stays (review CW-CC-03-R1). A survey workbook of a facility the list no
+    longer names is left out too (review CW-CC-03-R2). For a project with a
+    scope only.
     """
 
     from ghostwriter.rolodex.scoring import registry
@@ -167,6 +190,8 @@ def report_artifacts(project: Any, artifacts: Any) -> Any:
             _drop(kept, files, definition.option_id, spec)
         for key in _OTHER_EVIDENCE.get(definition.option_id, ()) if not scoped else ():
             kept.pop(key, None)
+        if scoped and definition.option_id in _OTHER_EVIDENCE:
+            _held_to_facilities(kept, project)
     return _with_files(kept, files)
 
 

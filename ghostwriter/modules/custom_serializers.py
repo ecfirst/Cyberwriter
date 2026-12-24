@@ -872,11 +872,17 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         self._apply_share_path_masking(data)
         self._apply_dns_report_values(data)
         self._apply_sample_buckets(data)
-        # Profile, Depth and Size values (spec 5.8). Present on every project.
+        # Profile, Depth and Size values (spec 5.8). Present on every project. The coverage keys read
+        # the collection values worked out above, not a second working out (review CW-CC-06-R2).
+        collection = data.get("workbook_data")
         if attack_paths_withheld:
-            data.update(build_ca_report_context(instance, workbook=withheld_workbook, cap=withheld_cap))
+            data.update(
+                build_ca_report_context(
+                    instance, workbook=withheld_workbook, cap=withheld_cap, collection=collection
+                )
+            )
         else:
-            data.update(build_ca_report_context(instance))
+            data.update(build_ca_report_context(instance, collection=collection))
         # The risks the project's workbook and scope give now. The stored
         # ``risks`` is what the last save worked out, and that save may have
         # been made by an older version: a report never reads it.

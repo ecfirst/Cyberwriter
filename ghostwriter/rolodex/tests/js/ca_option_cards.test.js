@@ -326,16 +326,26 @@ test('a facility row posts back the identity it was drawn with', () => {
   ]);
 });
 
-test('a row added where one was removed has no identity, so it takes nothing of the removed row', () => {
+test('a row added where one was removed posts a null identity, so it takes nothing of the removed row', () => {
   const drawn = drawFacilities([{name: 'HQ', row_id: 'r-hq'}, {name: 'Annex', row_id: 'r-an'}]);
   drawn.press('Remove')[0].click();
   drawn.press('Add row')[0].click();
   const posted = cards.serialize(drawn.holder).facilities;
   assert.deepEqual(posted, [
     {name: 'Annex', open_count_typed: null, row_id: 'r-an'},
-    {name: null, open_count_typed: null},
+    {name: null, open_count_typed: null, row_id: null},
   ]);
-  assert.ok(!('row_id' in posted[1]));
+  // The key is there, as null: a row without it is one from a page that predates identities (CW-CC-04-R2).
+  assert.ok('row_id' in posted[1]);
+});
+
+test('a facility removed and added again under its own name posts as a new row', () => {
+  const drawn = drawFacilities([{name: 'HQ', open_count_typed: 6, row_id: 'r-hq'}]);
+  drawn.press('Remove')[0].click();
+  drawn.press('Add row')[0].click();
+  const name = drawn.holder.querySelectorAll('[data-oc-item-field]')[0];
+  name.value = 'HQ';
+  assert.deepEqual(cards.serialize(drawn.holder).facilities, [{name: 'HQ', open_count_typed: null, row_id: null}]);
 });
 
 test('a list without identities posts its rows as before', () => {

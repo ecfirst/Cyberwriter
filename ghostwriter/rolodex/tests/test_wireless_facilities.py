@@ -69,6 +69,27 @@ def derive(area, artifacts=None, answers=None):
     return wireless_extra.derive_wireless_extra(dict(area), artifacts or {}, context(answers))
 
 
+def page_rows(project, rows):
+    """Facility rows as the page posts them now (review CW-CC-04-R2).
+
+    A row naming a facility the page drew carries that row's identity, as the
+    page keeps it; any other posts null, as a row added on the page does. A
+    row that sets ``row_id`` itself keeps it.
+    """
+
+    project.refresh_from_db()
+    area = (project.workbook_data or {}).get("wireless")
+    drawn = {
+        facility_key(row.get("name")): row.get("row_id")
+        for row in wireless_extra.adapt_stored_area(area).get("facilities") or []
+    }
+    posted = []
+    for row in rows:
+        known = drawn.get(facility_key(row.get("name")))
+        posted.append(dict(row, row_id=row["row_id"] if "row_id" in row else known))
+    return posted
+
+
 def ca_project(facilities=1, wifi_sites=1):
     project = ProjectFactory()
     form = answers_for("Hybrid", "comprehensive", facilities=facilities, wifiSites=wifi_sites)
@@ -414,7 +435,8 @@ class FacilitySurveyViewTests(TestCase):
 
     def test_two_facilities_of_one_name_are_refused_with_nothing_saved(self):
         self.name_facilities({"name": "HQ"})
-        response = self.post_json({"areas": {"wireless": {"facilities": [{"name": "HQ"}, {"name": "hq"}]}}})
+        posted = page_rows(self.project, [{"name": "HQ"}, {"name": "hq"}])
+        response = self.post_json({"areas": {"wireless": {"facilities": posted}}})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["field"], "facilities.name")
         self.assertEqual([row["name"] for row in self.wireless()["facilities"]], ["HQ"])
@@ -833,6 +855,7 @@ class SegmentationViewTests(TestCase):
             {"facility": "HQ", "reach": "management", "reached": "Switch web page"},
             {"facility": "Annex", "reach": "dc_or_database", "reached": "A domain controller"},
         ]
+        facilities = page_rows(self.project, facilities)
         area = self.post_json({"areas": {"wireless": {"facilities": facilities, "segmentation_facilities": results}}})
         self.assertEqual((area["segmentation_reach"], area["segmentation_source"]), ("dc_or_database", "facilities"))
         self.assertEqual(area["segmentation_reach_typed"], "isolated")
