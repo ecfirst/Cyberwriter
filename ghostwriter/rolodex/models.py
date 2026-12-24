@@ -2155,19 +2155,21 @@ class Project(models.Model):
         # What each facility's survey workbook gave (CA collection additions spec D.2),
         # kept in step with the survey files the project still holds.
         from ghostwriter.rolodex.scoring import wireless_extra
-        from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
 
         for key in (wireless_extra.SURVEY_KEY, wireless_extra.SURVEY_FILES_KEY):
             if key in existing_artifacts and key not in artifacts:
                 artifacts[key] = existing_artifacts[key]
         if wireless_extra.SURVEY_KEY in artifacts:
             stored_workbook = self.workbook_data if isinstance(self.workbook_data, dict) else {}
-            survey_file_ids = (
-                self.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).values_list("pk", flat=True)
-                if self.pk
-                else ()
+            wireless_extra.reconcile_survey(
+                artifacts, stored_workbook.get("wireless"), wireless_extra.survey_files(self)
             )
-            wireless_extra.reconcile_survey(artifacts, stored_workbook.get("wireless"), survey_file_ids)
+        elif getattr(self, "is_ca_model", False) and WIRELESS_DATA_FILE_NAME_KEY in artifacts:
+            # Where no survey is kept per facility, the single-file key may still name a facility's
+            # workbook since removed: it stays only as the name of a file held for no facility
+            # (review CW-CC-03-R3).
+            if wireless_extra.unassigned_alias(artifacts, wireless_extra.survey_files(self)) is None:
+                artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
         if getattr(self, "is_ca_model", False):
             # A follow-on wireless file stored before files were kept per facility is moved under its
             # facility, or under "not stated" (CA collection additions spec D.3).
@@ -4140,7 +4142,23 @@ class RetiredSourceFile(models.Model):
     the name later can be shown to be the file retired, so it is kept, and the record stays for
     someone to check (``retry_retired_uploads`` lists it). ``byte_size`` and ``modified_at`` are
     the file's as it was retired, for whoever checks; a time is no identity.
+
+    ``state`` (review CW-CC-02-R3): ``pending`` until the file is deleted or gone; ``held`` where
+    what is at the name could not be shown to be the file retired (no digest, or another file
+    written there since: ``last_error`` says which); ``kept`` once someone has checked it and
+    chosen to keep it (``retry_retired_uploads --keep``). While a record exists, in any state,
+    no cleanup deletes the file at its name but the record's own, by its digest: the sweep of a
+    project's staged uploads leaves it too. ``retry_retired_uploads --release`` drops a record.
     """
+
+    PENDING = "pending"
+    HELD = "held"
+    KEPT = "kept"
+    STATE_CHOICES = [
+        (PENDING, "Deleted once shown to be the file retired"),
+        (HELD, "Kept for checking: not shown to be the file retired"),
+        (KEPT, "Checked and kept: no cleanup deletes it"),
+    ]
 
     project = models.ForeignKey(
         Project,
@@ -4153,6 +4171,7 @@ class RetiredSourceFile(models.Model):
     byte_size = models.BigIntegerField("File Size (bytes)", null=True, blank=True)
     modified_at = models.DateTimeField("File Modified", null=True, blank=True)
     sha256 = models.CharField("Content Digest (SHA-256)", max_length=64, blank=True, default="")
+    state = models.CharField("State", max_length=16, choices=STATE_CHOICES, default=PENDING)
     retired_at = models.DateTimeField(auto_now_add=True)
     attempts = models.PositiveIntegerField("Failed Attempts", default=0)
     last_error = models.CharField("Last Error Type", max_length=100, blank=True, default="")

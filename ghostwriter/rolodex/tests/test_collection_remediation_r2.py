@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest import mock, skipUnless
 
 # Django Imports
@@ -188,8 +189,16 @@ class ReportFacilityTests(TestCase):
         self.assertEqual(list(listed), list(survey))
 
 
+def held_file(pk, name, facility=None):
+    """A survey workbook row as the helpers read it: its number, its facility and its stored name."""
+
+    context = wireless_extra.survey_context(facility) if facility else wireless_extra.SURVEY_CONTEXT
+    file = SimpleNamespace(name=name, storage=FileSystemStorage(), field=SimpleNamespace(max_length=255))
+    return SimpleNamespace(pk=pk, requirement_context=context, file=file)
+
+
 class ReportSurveyKeyTests(SimpleTestCase):
-    """The single-file key of the report's copy, on each kind of stored survey (review CW-CC-03-R2)."""
+    """The single-file key of the report's copy, on each kind of stored survey (reviews CW-CC-03-R2, -R3)."""
 
     def survey(self, *keys):
         return {
@@ -197,13 +206,19 @@ class ReportSurveyKeyTests(SimpleTestCase):
             for index, key in enumerate(keys, start=1)
         }
 
+    def files(self, *keys):
+        return [
+            held_file(index, f"project_data/staged/1/{index:012d}/{key}.xlsx", key.title())
+            for index, key in enumerate(keys, start=1)
+        ]
+
     def test_the_single_file_key_names_a_listed_facilitys_file_only(self):
         artifacts = {
             wireless_extra.SURVEY_KEY: self.survey("annex", "hq"),
             wireless_extra.SURVEY_FILES_KEY: {"Annex": "annex.xlsx", "Hq": "hq.xlsx"},
             WIRELESS_DATA_FILE_NAME_KEY: "annex.xlsx",
         }
-        wireless_extra.report_survey(artifacts, {"facilities": [{"name": "HQ"}]})
+        wireless_extra.report_survey(artifacts, {"facilities": [{"name": "HQ"}]}, self.files("annex", "hq"))
         self.assertEqual(list(artifacts[wireless_extra.SURVEY_KEY]), ["hq"])
         self.assertEqual(artifacts[wireless_extra.SURVEY_FILES_KEY], {"Hq": "hq.xlsx"})
         self.assertEqual(artifacts[WIRELESS_DATA_FILE_NAME_KEY], "hq.xlsx")
@@ -217,14 +232,21 @@ class ReportSurveyKeyTests(SimpleTestCase):
         for area in ({"facilities": [{"name": "HQ"}]}, {"facilities": []}, None):
             with self.subTest(area=area):
                 kept = copy.deepcopy(artifacts)
-                wireless_extra.report_survey(kept, area)
+                wireless_extra.report_survey(kept, area, self.files("annex"))
                 self.assertFalse(set(SURVEY_KEYS) & set(kept))
 
-    def test_a_survey_from_before_facilities_keeps_its_key(self):
+    def test_a_survey_from_before_facilities_keeps_its_key_while_it_is_that_files_name(self):
         # One survey, uploaded before surveys were kept per facility: the project's, as the ZIP delivers it.
+        area = {"facilities": [{"name": "HQ"}]}
         artifacts = {WIRELESS_DATA_FILE_NAME_KEY: "survey.xlsx"}
-        wireless_extra.report_survey(artifacts, {"facilities": [{"name": "HQ"}]})
+        wireless_extra.report_survey(artifacts, area, [held_file(5, "project_data/survey.xlsx")])
         self.assertEqual(artifacts, {WIRELESS_DATA_FILE_NAME_KEY: "survey.xlsx"})
+        # Not the name of the file held, no file held, or only a facility's file: no name (review CW-CC-03-R3).
+        for files in ([held_file(5, "project_data/other.xlsx")], [], [held_file(5, "project_data/survey.xlsx", "HQ")]):
+            with self.subTest(files=files):
+                artifacts = {WIRELESS_DATA_FILE_NAME_KEY: "survey.xlsx"}
+                wireless_extra.report_survey(artifacts, area, files)
+                self.assertEqual(artifacts, {})
 
 
 class UnassignedSurveyTests(TestCase):
@@ -610,14 +632,18 @@ class RetirementIdentityTests(RetirementFixture):
         for _attempt in range(2):
             out = self.command()
             self.assertIn("unverified: 1", out)
-            self.assertIn(f"record {record.pk}: unverified", out)
+            self.assertIn(f"record {record.pk}: held, its file could not be read", out)
             self.assertNotIn("legacy-original", out)
             with default_storage.open(self.legacy, "rb") as handle:
                 self.assertEqual(handle.read(), other)
         record.refresh_from_db()
-        self.assertEqual(record.last_error, artifact_storage.IDENTITY_UNKNOWN)
-        self.assertIn("forgotten: 1", self.command("--forget", str(record.pk)))
-        self.assertFalse(RetiredSourceFile.objects.exists())
+        self.assertEqual(
+            (record.state, record.last_error), (RetiredSourceFile.HELD, artifact_storage.IDENTITY_UNKNOWN)
+        )
+        # Its earlier name keeps the file, and now the record with it (review CW-CC-02-R3).
+        self.assertIn("kept: 1", self.command("--forget", str(record.pk)))
+        record.refresh_from_db()
+        self.assertEqual(record.state, RetiredSourceFile.KEPT)
         self.assertTrue(default_storage.exists(self.legacy))
 
     def test_a_retired_file_is_known_by_its_bytes_and_deleted_after_a_failure(self):
@@ -640,10 +666,11 @@ class RetirementIdentityTests(RetirementFixture):
         self.assertNotEqual(other, self.legacy_bytes)
         self.write_other_bytes(other, modified)
         self.restart()
-        self.assertEqual(artifact_storage.retry_retired()[artifact_storage.KEPT], 1)
+        self.assertEqual(artifact_storage.retry_retired()[artifact_storage.DIFFERENT], 1)
         with default_storage.open(self.legacy, "rb") as handle:
             self.assertEqual(handle.read(), other)
-        self.assertFalse(RetiredSourceFile.objects.exists())
+        record = RetiredSourceFile.objects.get(name=self.legacy)
+        self.assertEqual((record.state, record.last_error), (RetiredSourceFile.HELD, artifact_storage.ANOTHER_FILE))
 
     def test_a_record_without_identity_still_settles_a_named_or_missing_file(self):
         other = wireless_project()
@@ -652,7 +679,7 @@ class RetirementIdentityTests(RetirementFixture):
         RetiredSourceFile.objects.create(project=self.project, name=named)
         RetiredSourceFile.objects.create(project=self.project, name="project_data/missing.xlsx")
         out = self.command()
-        self.assertIn("kept: 1", out)
+        self.assertIn("in use: 1", out)
         self.assertIn("gone: 1", out)
         self.assertIn("left: 0", out)
         self.assertTrue(default_storage.exists(named))

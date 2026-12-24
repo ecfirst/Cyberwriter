@@ -1199,17 +1199,17 @@ class SupplementalDocumentBuilder:
         )
 
     def _facility_surveys(self) -> Optional[List[Tuple[str, Any]]]:
-        """The survey workbooks of a project that keeps one per facility, in the facility list's order.
+        """The survey workbooks of a project with a scope, in the facility list's order.
 
-        ``None`` for a project that does not (a tier project, or one with
-        only a survey from before), which delivers its one survey as before.
+        ``None`` for a tier project, which delivers its one survey as before.
         A workbook held for no facility (from before) comes last, unnamed.
-        On a project with a scope nothing is delivered while the walkthrough
-        is out of scope, and a workbook held for a facility the list no
-        longer names (its counts are not used) is not delivered either
-        (review CW-CC-03): both stay on the project. Which facilities' are
-        delivered is decided as for the report's copy of the survey keys
-        (``wireless_extra.listed_surveys``, review CW-CC-03-R2).
+        Nothing is delivered while the walkthrough is out of scope, and a
+        workbook held for a facility the list no longer names (its counts are
+        not used) is not delivered either (review CW-CC-03): both stay on the
+        project. Which workbooks are delivered is decided as for the report's
+        copy of the survey keys (``wireless_extra.report_surveys``, reviews
+        CW-CC-03-R2 and CW-CC-03-R3): with no survey kept per facility, only a
+        workbook held for no facility, never one held for a facility.
         """
 
         from ghostwriter.rolodex.models import normalize_project_scoping
@@ -1220,28 +1220,18 @@ class SupplementalDocumentBuilder:
             return None
         if not scoping_option_selected(normalize_project_scoping(self.project.scoping), "wireless", "walkthru"):
             return []
-        survey = wireless_extra.survey_entries(self.artifacts)
-        if not survey:
+        if getattr(self.project, "data_files", None) is None:
             return None
         workbook = self.project.workbook_data if isinstance(self.project.workbook_data, dict) else {}
-        listed = wireless_extra.listed_surveys(self.artifacts, workbook.get(wireless_extra.WORKBOOK_KEY))
-        data_files = getattr(self.project, "data_files", None)
-        if data_files is None:
-            return None
-        held = list(data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).order_by("pk"))
-        by_id = {data_file.pk: data_file for data_file in held}
-        claimed = {entry.get("data_file_id") for entry in survey.values()}
-        surveys: List[Tuple[str, Any]] = [
-            (str(entry.get("facility") or ""), by_id[entry.get("data_file_id")])
-            for entry in listed.values()
-            if entry.get("data_file_id") in by_id
-        ]
-        surveys.extend(
-            ("", data_file)
-            for data_file in held
-            if data_file.pk not in claimed
-            and wireless_extra.survey_file_facility(data_file.requirement_context) is None
+        files = wireless_extra.survey_files(self.project)
+        entries, unassigned = wireless_extra.report_surveys(
+            self.artifacts, workbook.get(wireless_extra.WORKBOOK_KEY), files
         )
+        by_id = {data_file.pk: data_file for data_file in files}
+        surveys: List[Tuple[str, Any]] = [
+            (str(entry.get("facility") or ""), by_id[entry.get("data_file_id")]) for entry in entries.values()
+        ]
+        surveys.extend(("", data_file) for data_file in unassigned)
         return surveys
 
     def _read_wireless_file(self, data_file: Any) -> Optional[bytes]:

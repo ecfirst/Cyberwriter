@@ -90,12 +90,14 @@ def withhold_analyst_evidence(artifacts: Any) -> Any:
 
 
 def _held_to_facilities(artifacts: Dict[str, Any], project: Any) -> None:
-    """Hold the survey keys of a copy to the facilities the list names now (review CW-CC-03-R2)."""
+    """Hold the survey keys of a copy to what the client's ZIP delivers (reviews CW-CC-03-R2, CW-CC-03-R3)."""
 
     from ghostwriter.rolodex.scoring import wireless_extra
 
     workbook = project.workbook_data if isinstance(project.workbook_data, Mapping) else {}
-    wireless_extra.report_survey(artifacts, workbook.get(wireless_extra.WORKBOOK_KEY))
+    wireless_extra.report_survey(
+        artifacts, workbook.get(wireless_extra.WORKBOOK_KEY), wireless_extra.survey_files(project)
+    )
 
 
 def _without(

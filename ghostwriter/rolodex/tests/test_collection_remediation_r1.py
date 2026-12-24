@@ -733,17 +733,26 @@ class RetirementRecordTests(RetirementFixture):
         self.assertFalse(RetiredSourceFile.objects.exists())
 
     def test_a_file_found_at_the_name_with_another_size_or_content_is_kept(self):
+        # A name no row names (HQ's row still names ``self.legacy``: that file is the row's).
+        found = default_storage.save("project_data/found-later.xlsx", ContentFile(self.legacy_bytes))
         digest = hashlib.sha256(self.legacy_bytes).hexdigest()
-        RetiredSourceFile.objects.create(project=self.project, name=self.legacy, byte_size=1, sha256=digest)
+        RetiredSourceFile.objects.create(project=self.project, name=found, byte_size=1, sha256=digest)
         RetiredSourceFile.objects.create(
             project=self.project,
-            name=self.legacy,
+            name=found,
             byte_size=len(self.legacy_bytes),
             sha256=hashlib.sha256(b"other bytes").hexdigest(),
         )
-        self.assertEqual(artifact_storage.retry_retired()[artifact_storage.KEPT], 2)
+        self.assertEqual(artifact_storage.retry_retired()[artifact_storage.DIFFERENT], 2)
+        self.assertTrue(default_storage.exists(found))
+        # Held, not closed: the records keep every cleanup from the file (review CW-CC-02-R3).
+        self.assertEqual(
+            set(RetiredSourceFile.objects.values_list("state", "last_error")),
+            {(RetiredSourceFile.HELD, artifact_storage.ANOTHER_FILE)},
+        )
+        RetiredSourceFile.objects.create(project=self.project, name=self.legacy, sha256=digest)
+        self.assertEqual(artifact_storage.retry_retired()[artifact_storage.IN_USE], 1)
         self.assertTrue(default_storage.exists(self.legacy))
-        self.assertFalse(RetiredSourceFile.objects.exists())
 
     def test_another_projects_records_and_the_shared_folder_are_left_alone(self):
         other = wireless_project()

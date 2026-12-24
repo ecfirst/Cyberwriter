@@ -5871,7 +5871,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         else:
             artifacts.pop(wireless_extra.SURVEY_KEY, None)
             artifacts.pop(wireless_extra.SURVEY_FILES_KEY, None)
-        if not project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).exists():
+        if not survey and wireless_extra.unassigned_alias(artifacts, wireless_extra.survey_files(project)) is None:
+            # The single-file key named a facility's workbook, or no file is left: a file still held
+            # (one from before, held for no facility) keeps it only where it is that file's name
+            # (review CW-CC-03-R3).
             artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
         project.data_artifacts = artifacts
         return None

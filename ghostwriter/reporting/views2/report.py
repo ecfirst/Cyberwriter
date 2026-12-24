@@ -414,13 +414,15 @@ class ReportDetailView(RoleBasedAccessControlMixin, DetailView):
 
         if wireless_scope.get("selected"):
             if getattr(project, "is_ca_model", False):
-                # One survey workbook per facility (CA collection additions spec D.2).
+                # One survey workbook per facility (CA collection additions spec D.2). A workbook
+                # held for a facility is no survey from before (review CW-CC-03-R3).
                 from ghostwriter.rolodex.scoring import wireless_extra
 
+                from_before = wireless_extra.unassigned_files(
+                    wireless_extra.survey_files(project), wireless_extra.survey_entries(artifacts)
+                )
                 missing.extend(
-                    wireless_extra.facilities_without_survey(
-                        workbook.get("wireless"), artifacts, has_data_file(WIRELESS_DATA_REQUIREMENT_SLUG)
-                    )
+                    wireless_extra.facilities_without_survey(workbook.get("wireless"), artifacts, bool(from_before))
                 )
             elif not has_data_file(WIRELESS_DATA_REQUIREMENT_SLUG):
                 missing.append("Wireless Data file")

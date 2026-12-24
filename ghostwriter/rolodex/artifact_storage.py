@@ -50,22 +50,35 @@ storage or the database not reachable), the record stays: a later settle of the
 same project tries again, up to ``RETIRE_ATTEMPTS`` times, and
 ``manage.py retry_retired_uploads`` tries any record, from any process. A file
 already gone counts as deleted. The sweep of a project's folder of staged files
-deletes only what no stored row of any project names, past the grace; nothing
-else is swept, so a file retired from the shared upload folder (one uploaded
-before files were staged) is deleted only by its record.
+deletes only what no stored row of any project names and no record holds, past
+the grace; nothing else is swept, so a file retired from the shared upload
+folder (one uploaded before files were staged) is deleted only by its record.
 
 A file's identity is the digest of its bytes, read from the file as it is
 retired and kept on its record (review CW-CC-02-R2). Before a delete the file at
 the name is read again: another digest (or size) is another file written there
-since, and is kept. A file that could not be read as it was retired has no
-identity: whatever is found at its name later is kept, and its record stays,
-listed by ``retry_retired_uploads`` for someone to check (``--forget`` closes
-it, keeping the file). The storage offers no delete that holds only while the
-bytes are unchanged (neither ``FileSystemStorage`` nor an S3 bucket without
-object versions does), so the digest is read right before the delete, under the
-record's lock; a write to the same name between the two is not excluded. Names
-are not reused here (uploads get names of their own), which leaves that to a
-restore or a hand copy made at that moment.
+since. A file that could not be read as it was retired has no identity: nothing
+found at its name later can be shown to be it. Either way the file is kept and
+the record stays, ``held`` (review CW-CC-02-R3), and is listed by
+``retry_retired_uploads`` for someone to check.
+
+A record is the one owner of the file at its name, in every state: settling a
+staged name and sweeping a staged folder both leave a name a record holds
+(``protected_names``, read with the rows; where either cannot be read, nothing
+is deleted). So the file of a held record is never deleted as an abandoned
+upload, and neither is one someone checked and kept (``retry_retired_uploads
+--keep``, which keeps the record for that). Only ``retry_retired_uploads
+--release`` gives a file up: it drops the record, and a file in a project's
+staged folder is then an upload no row names, which the next sweep of that
+project deletes once it is past the grace. Retired files are settled before
+the folders are swept.
+
+The storage offers no delete that holds only while the bytes are unchanged
+(neither ``FileSystemStorage`` nor an S3 bucket without object versions does),
+so the digest is read right before the delete, under the record's lock; a write
+to the same name between the two is not excluded. Names are not reused here
+(uploads get names of their own), which leaves that to a restore or a hand copy
+made at that moment.
 """
 
 # Standard Libraries
@@ -96,12 +109,19 @@ _MODELS = {ARTIFACT: "ProjectArtifactFile", SOURCE: "ProjectDataFile"}
 ORPHAN_GRACE = timedelta(hours=24)
 #: Failed attempts a settle makes at a retired file; past them only ``retry_retired_uploads`` tries it.
 RETIRE_ATTEMPTS = 10
-#: What became of a retired file (``retry_retired``). ``UNVERIFIED``: a file is at the name, and the
-#: record has no identity to check it against (the file could not be read as it was retired); it is
-#: kept, and so is the record.
-DELETED, GONE, KEPT, FAILED, BUSY, UNVERIFIED = "deleted", "gone", "kept", "failed", "busy", "unverified"
-#: The record's note for that outcome.
+#: What became of a retired file (``retry_retired``). ``IN_USE``: a stored row names the file now,
+#: and it is that row's; the record goes. ``UNVERIFIED``: a file is at the name, and the record has
+#: no identity to check it against (the file could not be read as it was retired). ``DIFFERENT``: the
+#: file at the name is not the one retired (another was written there since). Both of those keep the
+#: file, and the record stays, held (review CW-CC-02-R3).
+DELETED, GONE, IN_USE, FAILED, BUSY = "deleted", "gone", "in use", "failed", "busy"
+UNVERIFIED, DIFFERENT = "unverified", "different"
+#: The held record's note for each.
 IDENTITY_UNKNOWN = "identity unknown"
+ANOTHER_FILE = "another file"
+_HELD_NOTES = {UNVERIFIED: IDENTITY_UNKNOWN, DIFFERENT: ANOTHER_FILE}
+#: Where staged uploads are kept: the only uploads a sweep reads (``project_source_folder``).
+STAGED_PREFIX = "project_data/staged/"
 
 _state = threading.local()
 
@@ -121,7 +141,7 @@ def project_artifact_name(project_id, artifact_key, extension) -> str:
 def project_source_folder(project_id) -> str:
     """The storage folder of a project's uploads that are staged here; nothing else is written there."""
 
-    return f"project_data/staged/{project_id}"
+    return f"{STAGED_PREFIX}{project_id}"
 
 
 def _pending() -> list:
@@ -221,10 +241,18 @@ def _record_retirement(data_file, name) -> None:
         digest = file_digest(storage, name)
     except Exception as exc:  # pylint: disable=broad-except
         # Not there now, or a storage that cannot say. Without its digest nothing found at the
-        # name later can be shown to be this file: it is never deleted by the record.
+        # name later can be shown to be this file: it is never deleted by the record, and the
+        # record is held from the start, which keeps every cleanup from the file.
         digest, failure = "", type(exc).__name__
-    record = apps.get_model("rolodex", "RetiredSourceFile").objects.create(
-        project_id=data_file.project_id, name=name, byte_size=byte_size, modified_at=modified_at, sha256=digest
+    model = apps.get_model("rolodex", "RetiredSourceFile")
+    record = model.objects.create(
+        project_id=data_file.project_id,
+        name=name,
+        byte_size=byte_size,
+        modified_at=modified_at,
+        sha256=digest,
+        state=model.HELD if failure else model.PENDING,
+        last_error=IDENTITY_UNKNOWN if failure else "",
     )
     if failure:
         logger.warning(
@@ -300,36 +328,44 @@ def _settle() -> None:
     del pending[:]
     projects = set(retired)
     retired.clear()
+    folders = {}
     for kind in (ARTIFACT, SOURCE):
         names = [entry for entry in remembered if entry[3] == kind]
         if names:
-            _settle_kind(kind, names)
+            folders.update(_settle_kind(kind, names))
     if projects:
+        # The retired files first, each by its record: the sweep then finds each one deleted,
+        # or still held by its record (review CW-CC-02-R3).
         retry_retired(projects)
         storage = apps.get_model("rolodex", "ProjectDataFile")._meta.get_field("file").storage
-        swept = {project_id for _storage, _name, project_id, kind in remembered if kind == SOURCE}
-        for project_id in projects - swept:
+        for project_id in projects:
+            folders.setdefault((SOURCE, project_id), storage)
+    for (kind, project_id), storage in folders.items():
+        if kind == SOURCE:
             sweep_source_folder(project_id, storage)
+        else:
+            sweep_project_folder(project_id, storage)
 
 
 def retry_retired(project_ids=None, *, bounded=True, limit=500) -> Counter:
     """Delete the retired files of ``project_ids`` (every project's when ``None``) and their records.
 
-    ``bounded``: leave a record that has failed ``RETIRE_ATTEMPTS`` times
-    already, and one with no identity (``retry_retired_uploads`` passes
-    ``False``, and takes both). Each record is taken on its own, locked, so
-    two settles never work on one. Returns how many records came to each
-    outcome. Safe to run any number of times, from any process.
+    ``bounded``: take only pending records that have failed fewer than
+    ``RETIRE_ATTEMPTS`` times (``retry_retired_uploads`` passes ``False``,
+    and takes the held ones too). A record someone kept is never taken. Each
+    record is taken on its own, locked, so two settles never work on one.
+    Returns how many records came to each outcome. Safe to run any number of
+    times, from any process.
     """
 
     model = apps.get_model("rolodex", "RetiredSourceFile")
     outcomes: Counter = Counter()
     try:
-        records = model.objects.all()
+        records = model.objects.filter(state__in=[model.PENDING, model.HELD])
         if project_ids is not None:
             records = records.filter(project_id__in=list(project_ids))
         if bounded:
-            records = records.filter(attempts__lt=RETIRE_ATTEMPTS).exclude(sha256="")
+            records = records.filter(state=model.PENDING, attempts__lt=RETIRE_ATTEMPTS).exclude(sha256="")
         record_ids = list(records.order_by("id").values_list("id", flat=True)[:limit])
     except Exception as exc:  # pylint: disable=broad-except
         logger.error("Retired uploads could not be read; they are tried again later: %s", type(exc).__name__)
@@ -344,15 +380,27 @@ def _retire_one(model, record_id) -> str:
     storage = data_model._meta.get_field("file").storage
     try:
         with transaction.atomic():
-            record = model.objects.select_for_update(skip_locked=True).filter(pk=record_id).first()
+            record = (
+                model.objects.select_for_update(skip_locked=True)
+                .filter(pk=record_id, state__in=[model.PENDING, model.HELD])
+                .first()
+            )
             if record is None:
                 return BUSY
             outcome = _delete_retired(record, storage)
-            if outcome == UNVERIFIED:
-                # Kept, file and record: someone checks it (``retry_retired_uploads --forget``).
+            if outcome in _HELD_NOTES:
+                # Kept, file and record, held: no cleanup takes the file while the record stands,
+                # and someone checks it (``retry_retired_uploads --keep`` or ``--release``).
                 model.objects.filter(pk=record.pk).update(
-                    last_error=IDENTITY_UNKNOWN, last_attempt_at=timezone.now()
+                    state=model.HELD, last_error=_HELD_NOTES[outcome], last_attempt_at=timezone.now()
                 )
+                if record.state != model.HELD:
+                    logger.warning(
+                        "A retired upload (record %s) is kept for checking (%s): run manage.py "
+                        "retry_retired_uploads to list it",
+                        record.pk,
+                        _HELD_NOTES[outcome],
+                    )
                 return outcome
             record.delete()
             return outcome
@@ -361,23 +409,84 @@ def _retire_one(model, record_id) -> str:
         return FAILED
 
 
+#: What a released record leaves of its file (``release_retired``).
+LEFT_GONE, LEFT_IN_USE, LEFT_TO_SWEEP, LEFT_IN_PLACE = "gone", "in use", "swept later", "left in place"
+LEFT_HELD = "still held"
+
+
+def keep_retired(record_ids) -> int:
+    """Mark the records ``record_ids`` kept: someone checked each file and it stays (``--keep``).
+
+    The record stays, for that: while it exists no cleanup deletes the file
+    at its name, and no retry takes it. Returns how many records were marked.
+    """
+
+    model = apps.get_model("rolodex", "RetiredSourceFile")
+    return model.objects.filter(pk__in=list(record_ids)).update(state=model.KEPT, last_attempt_at=timezone.now())
+
+
+def release_retired(record_ids) -> list:
+    """Drop the records ``record_ids``, and say what each leaves of its file (``--release``).
+
+    The one action that gives a held or kept file up, and only by dropping
+    its record: nothing is deleted here. A file a stored row names stays
+    that row's (``LEFT_IN_USE``), and one another record holds stays that
+    record's (``LEFT_HELD``); one in a project's staged uploads is then an
+    upload no row names, which the next sweep of that project deletes once
+    it is past the grace (``LEFT_TO_SWEEP``); one elsewhere, the shared
+    upload folder, is never swept (``LEFT_IN_PLACE``). Returns
+    ``(record number, what is left)`` pairs.
+    """
+
+    model = apps.get_model("rolodex", "RetiredSourceFile")
+    storage = apps.get_model("rolodex", "ProjectDataFile")._meta.get_field("file").storage
+    released = []
+    with transaction.atomic():
+        for record in model.objects.select_for_update().filter(pk__in=list(record_ids)).order_by("id"):
+            record_id, name = record.pk, record.name
+            record.delete()
+            if _referenced(name):
+                left = LEFT_IN_USE
+            elif model.objects.filter(name=name).exists():
+                left = LEFT_HELD
+            elif not storage.exists(name):
+                left = LEFT_GONE
+            elif name.startswith(STAGED_PREFIX):
+                left = LEFT_TO_SWEEP
+            else:
+                left = LEFT_IN_PLACE
+            released.append((record_id, left))
+    return released
+
+
 def _referenced(name) -> bool:
     """Whether a stored row of any project names the file."""
 
     return apps.get_model("rolodex", "ProjectDataFile").objects.filter(file=name).exists()
 
 
+def protected_names(names) -> set:
+    """The names among ``names`` that a retirement record holds, in any state, of any project (review CW-CC-02-R3).
+
+    Such a file is its record's: deleted by the record once it is shown to
+    be the file retired, else kept. No other cleanup deletes it.
+    """
+
+    model = apps.get_model("rolodex", "RetiredSourceFile")
+    return set(model.objects.filter(name__in=list(names)).values_list("name", flat=True))
+
+
 def _delete_retired(record, storage) -> str:
     if _referenced(record.name):
         # A stored row names the file now (the same file kept by another row): it is that row's.
-        return KEPT
+        return IN_USE
     if not storage.exists(record.name):
         return GONE
     if not record.sha256:
         # No identity to check the file against: what is there may have been written since.
         return UNVERIFIED
     if _another_file(record, storage):
-        return KEPT
+        return DIFFERENT
     storage.delete(record.name)
     return DELETED
 
@@ -431,23 +540,30 @@ def _note_failure(model, record_id, exc) -> None:
         )
 
 
-def _settle_kind(kind, remembered) -> None:
+def _kept_names(names, kind) -> set:
+    """The names a stored row refers to, and for uploads also those a retirement record holds."""
+
+    kept = _stored_names(names, kind)
+    if kind == SOURCE:
+        kept |= protected_names(names)
+    return kept
+
+
+def _settle_kind(kind, remembered) -> dict:
+    """Delete the remembered names nothing keeps; returns the folders to sweep, by kind and project."""
+
     try:
-        stored = _stored_names({name for _storage, name, _project_id, _kind in remembered}, kind)
+        kept = _kept_names({name for _storage, name, _project_id, _kind in remembered}, kind)
     except Exception as exc:  # pylint: disable=broad-except
-        # Nothing is deleted that a stored row might refer to; the sweep finds what is left.
+        # Nothing is deleted that a stored row or a record might keep; a later sweep finds what is left.
         logger.error("Stored files could not be checked against the stored rows: %s", type(exc).__name__)
-        return
+        return {}
     folders = {}
     for storage, name, project_id, _kind in remembered:
-        folders[project_id] = storage
-        if name not in stored:
+        folders[(kind, project_id)] = storage
+        if name not in kept:
             _delete(storage, name)
-    for project_id, storage in folders.items():
-        if kind == SOURCE:
-            sweep_source_folder(project_id, storage)
-        else:
-            sweep_project_folder(project_id, storage)
+    return folders
 
 
 def sweep_project_folder(project_id, storage, *, now=None) -> None:
@@ -465,10 +581,12 @@ def sweep_project_folder(project_id, storage, *, now=None) -> None:
 
 
 def sweep_source_folder(project_id, storage, *, now=None) -> None:
-    """Delete the staged uploads of a project that no stored row refers to and that are older than the grace.
+    """Delete the staged uploads of a project that nothing keeps and that are older than the grace.
 
     Each staged file has a folder of its own (``stage_source_file``), so the
-    files are one level down. Only this project's staged folder is read.
+    files are one level down. Only this project's staged folder is read. A
+    file a stored row of any project names is kept, and so is one a
+    retirement record holds, in any state (review CW-CC-02-R3).
     """
 
     folder = project_source_folder(project_id)
@@ -493,13 +611,14 @@ def _sweep(names, storage, kind, now) -> None:
     if not names:
         return
     try:
-        stored = _stored_names(names, kind)
+        kept = _kept_names(names, kind)
     except Exception as exc:  # pylint: disable=broad-except
+        # Nothing is swept that might be kept; the next sweep tries again.
         logger.error("Stored files could not be checked against the stored rows: %s", type(exc).__name__)
         return
     cutoff = (now or timezone.now()) - ORPHAN_GRACE
     for name in names:
-        if name in stored:
+        if name in kept:
             continue
         try:
             modified = storage.get_modified_time(name)

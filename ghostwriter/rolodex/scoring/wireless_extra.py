@@ -23,6 +23,7 @@ worked out from rows that could not be read.
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -746,23 +747,26 @@ def survey_file_facility(context: Any) -> Optional[str]:
     return facility_key(text[len(prefix):]) or None
 
 
-def reconcile_survey(artifacts: Dict[str, Any], area: Any, file_ids: Any) -> None:
+def reconcile_survey(artifacts: Dict[str, Any], area: Any, files: Any) -> None:
     """Keep the survey entries in step with the survey files the project holds, and name the files.
 
-    An entry whose file is gone (deleted from the project's data files) is
-    dropped. ``wireless_data_files`` then maps each facility to its file's
-    name, listed facilities first in the list's order, and the older
-    single-file key holds the first of them, for anything that still reads
-    it. With no entry left, both keys are left as they are.
+    ``files``: the project's survey workbooks (``survey_files``). An entry
+    whose file is gone (deleted from the project's data files) is dropped.
+    ``wireless_data_files`` then maps each facility to its file's name,
+    listed facilities first in the list's order, and the older single-file
+    key holds the first of them, for anything that still reads it. With no
+    entry left both maps go, and the single-file key stays only where it is
+    the name of a workbook held for no facility (``unassigned_alias``): it
+    named one of the entries' files, which are gone (review CW-CC-03-R3).
     """
 
-    survey = survey_entries(artifacts)
-    held = {int(file_id) for file_id in file_ids or ()}
-    survey = {key: entry for key, entry in survey.items() if entry.get("data_file_id") in held}
+    files = list(files or ())
+    held = {data_file.pk for data_file in files}
+    survey = {key: entry for key, entry in survey_entries(artifacts).items() if entry.get("data_file_id") in held}
     if not survey:
         artifacts.pop(SURVEY_KEY, None)
         artifacts.pop(SURVEY_FILES_KEY, None)
-        if not held:
+        if unassigned_alias(artifacts, files) is None:
             artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
         return
     order = [facility_key(row.get("name")) for row in facility_rows(area)]
@@ -773,12 +777,92 @@ def reconcile_survey(artifacts: Dict[str, Any], area: Any, file_ids: Any) -> Non
     artifacts[WIRELESS_DATA_FILE_NAME_KEY] = next(iter(names.values()))
 
 
+def survey_files(project: Any) -> List[Any]:
+    """The survey workbooks a project holds (its wireless data files), by row number."""
+
+    from ghostwriter.rolodex.workbook import WIRELESS_DATA_REQUIREMENT_SLUG
+
+    if not getattr(project, "pk", None):
+        return []
+    return list(project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).order_by("pk"))
+
+
+def unassigned_files(files: Any, survey: Mapping[str, Any]) -> List[Any]:
+    """The workbooks of ``files`` held for no facility (uploaded before surveys were kept per facility).
+
+    A file whose row names a facility is never one, with or without an
+    entry: a map-less project holding only such files has no survey from
+    before (review CW-CC-03-R3). Nor is a file an entry of ``survey`` claims.
+    """
+
+    claimed = {entry.get("data_file_id") for entry in survey.values() if isinstance(entry, Mapping)}
+    return [
+        data_file
+        for data_file in files or ()
+        if data_file.pk not in claimed and survey_file_facility(getattr(data_file, "requirement_context", "")) is None
+    ]
+
+
+_STORAGE_SUFFIX = re.compile(r"_[A-Za-z0-9]{7}$")
+
+
+def names_file(name: Any, data_file: Any) -> bool:
+    """Whether ``name``, an uploaded file's name, is the name ``data_file`` was stored under (review CW-CC-03-R3).
+
+    As storage names an upload: the name's valid form (``get_valid_name``),
+    or where that was taken, or too long for the field, its stem (cut to
+    fit) with ``_`` and seven letters or digits after it. Nothing is made
+    up: a name that is not the stored file's is not that file's.
+    """
+
+    text = str(name or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    file = getattr(data_file, "file", None)
+    stored = str(getattr(file, "name", "") or "")
+    if not text or not stored:
+        return False
+    try:
+        wanted = file.storage.get_valid_name(text)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    folder, _, stored_name = stored.rpartition("/")
+    if stored_name == wanted:
+        return True
+    root, ext = posixpath.splitext(wanted)
+    stem, stored_ext = posixpath.splitext(stored_name)
+    if stored_ext != ext or not _STORAGE_SUFFIX.search(stem):
+        return False
+    cut = stem[:-8]
+    if cut == root:
+        return True
+    # Cut short only where the whole name would not have fitted.
+    max_length = getattr(getattr(file, "field", None), "max_length", None)
+    whole = f"{folder}/{root}{stem[-8:]}{ext}" if folder else f"{root}{stem[-8:]}{ext}"
+    return bool(cut) and root.startswith(cut) and max_length is not None and len(whole) > max_length
+
+
+def unassigned_alias(artifacts: Any, files: Any) -> Optional[str]:
+    """The single-file key, where it is the name of a survey workbook held for no facility; else ``None``.
+
+    Where the project keeps no survey per facility, that key may still name
+    a facility's workbook since removed (review CW-CC-03-R3): a file still
+    held does not show that the key is its name, so the name is checked
+    against the files themselves.
+    """
+
+    alias = artifacts.get(WIRELESS_DATA_FILE_NAME_KEY) if isinstance(artifacts, Mapping) else None
+    if not isinstance(alias, str) or not alias.strip():
+        return None
+    for data_file in unassigned_files(files, survey_entries(artifacts)):
+        if names_file(alias, data_file):
+            return alias
+    return None
+
+
 def listed_surveys(artifacts: Any, area: Any) -> Dict[str, Dict[str, Any]]:
     """The survey entries of the facilities the list names now, in the list's order (review CW-CC-03-R2).
 
-    What a report and the client's ZIP take of the survey workbooks, as the
-    counts take them: matched by the facility's cleaned, case-folded name.
-    An entry kept for a facility the list no longer names (renamed or
+    Matched by the facility's cleaned, case-folded name, as the counts take
+    them. An entry kept for a facility the list no longer names (renamed or
     removed) stays with the project for the analyst, and is none of them.
     ``area`` is the Wireless area as stored: every rebuild stores the list
     it worked from there, the engagement package's names included.
@@ -788,44 +872,65 @@ def listed_surveys(artifacts: Any, area: Any) -> Dict[str, Dict[str, Any]]:
     return {key: survey[key] for key in facility_index(area) if key in survey}
 
 
-def report_survey(artifacts: Dict[str, Any], area: Any) -> None:
-    """Hold a report's copy of the survey keys to the facilities the list names now (review CW-CC-03-R2).
+def report_surveys(artifacts: Any, area: Any, files: Any) -> Tuple[Dict[str, Dict[str, Any]], List[Any]]:
+    """What a report and the client's ZIP take of the survey workbooks: ``(entries, unassigned)``.
 
-    ``wireless_survey`` keeps the listed facilities' entries (no facility
-    listed: none), ``wireless_data_files`` their file names, and the older
-    single-file key the first of them, as ``reconcile_survey`` names it;
-    with no entry left, all three go, so no key names a file of a facility
-    the list no longer has. A project that keeps no survey per facility (its
-    one survey from before) keeps its single-file key: that survey is the
-    project's, and the ZIP delivers it as such.
+    ``entries``: the listed facilities' entries whose file is held, in the
+    list's order (``listed_surveys``). ``unassigned``: the workbooks held for
+    no facility that no entry claims (``unassigned_files``), by row number;
+    the ZIP delivers them unnamed. A file held for a facility without an
+    entry, or for one the list no longer names, is neither (reviews
+    CW-CC-03-R2, CW-CC-03-R3).
     """
 
-    if not survey_entries(artifacts):
-        artifacts.pop(SURVEY_KEY, None)
-        artifacts.pop(SURVEY_FILES_KEY, None)
-        return
-    listed = listed_surveys(artifacts, area)
-    if not listed:
-        for key in (SURVEY_KEY, SURVEY_FILES_KEY, WIRELESS_DATA_FILE_NAME_KEY):
-            artifacts.pop(key, None)
-        return
-    artifacts[SURVEY_KEY] = listed
-    names = {_text(entry.get("facility")) or key: _text(entry.get("file_name")) for key, entry in listed.items()}
-    artifacts[SURVEY_FILES_KEY] = names
-    artifacts[WIRELESS_DATA_FILE_NAME_KEY] = next(iter(names.values()))
+    files = list(files or ())
+    held = {data_file.pk for data_file in files}
+    entries = {
+        key: entry for key, entry in listed_surveys(artifacts, area).items() if entry.get("data_file_id") in held
+    }
+    return entries, unassigned_files(files, survey_entries(artifacts))
 
 
-def facilities_without_survey(area: Any, artifacts: Any, holds_a_file: bool) -> List[str]:
+def report_survey(artifacts: Dict[str, Any], area: Any, files: Any) -> None:
+    """Hold a report's copy of the survey keys to what the client's ZIP delivers (reviews CW-CC-03-R2, -R3).
+
+    ``files``: the project's survey workbooks (``survey_files``).
+    ``wireless_survey`` keeps the listed facilities' entries whose file is
+    held (``report_surveys``), ``wireless_data_files`` their file names, and
+    the older single-file key the first of them, as ``reconcile_survey``
+    names it. With no such entry, the single-file key stays only where it is
+    the name of a delivered workbook held for no facility (``names_file``),
+    a survey from before; else all three go. So no key names a file the
+    report does not take, nor one the project no longer holds.
+    """
+
+    entries, unassigned = report_surveys(artifacts, area, files)
+    alias = artifacts.get(WIRELESS_DATA_FILE_NAME_KEY)
+    for key in (SURVEY_KEY, SURVEY_FILES_KEY, WIRELESS_DATA_FILE_NAME_KEY):
+        artifacts.pop(key, None)
+    if entries:
+        artifacts[SURVEY_KEY] = entries
+        names = {_text(entry.get("facility")) or key: _text(entry.get("file_name")) for key, entry in entries.items()}
+        artifacts[SURVEY_FILES_KEY] = names
+        artifacts[WIRELESS_DATA_FILE_NAME_KEY] = next(iter(names.values()))
+    elif any(names_file(alias, data_file) for data_file in unassigned):
+        artifacts[WIRELESS_DATA_FILE_NAME_KEY] = alias
+
+
+def facilities_without_survey(area: Any, artifacts: Any, holds_unassigned: bool) -> List[str]:
     """What the report's list of missing files says of the survey workbooks: one line per facility without one.
 
-    With no facility listed, or with only a survey from before surveys were
-    kept per facility, the project needs one workbook, as before.
+    ``holds_unassigned``: whether the project holds a survey workbook from
+    before surveys were kept per facility (``unassigned_files``); a workbook
+    held for a facility is none (review CW-CC-03-R3). With no facility
+    listed, or with only such a survey, the project needs one workbook, as
+    before.
     """
 
     survey = survey_entries(artifacts)
     rows = facility_rows(area)
-    if not rows or (not survey and holds_a_file):
-        return [] if holds_a_file else ["Wireless Data file"]
+    if not rows or (not survey and holds_unassigned):
+        return [] if holds_unassigned else ["Wireless Data file"]
     missing: List[str] = []
     for row in rows:
         name = _text(row.get("name"), 120)
