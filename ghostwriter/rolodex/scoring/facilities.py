@@ -20,8 +20,10 @@ from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY, clean_sc
 FACILITIES_KEY = "facilities"
 # Where a file stored before files were kept per facility goes when the
 # project lists more than one facility (spec D.3): "(not stated)", as a
-# storage key keeps it.
+# storage key keeps it. No facility may take this name (``RESERVED_NAMES``):
+# its files would be read as that facility's (review CW-CC-05).
 NOT_STATED = "not stated"
+RESERVED_NAMES = (NOT_STATED,)
 
 
 def facility_key(name: Any) -> str:
@@ -142,3 +144,43 @@ def adopt_unscoped(artifacts: Any, option_id: str, spec: Any, scope: str) -> boo
         artifacts[OPTION_UPLOAD_FILES_KEY] = files
         moved = True
     return moved
+
+
+def move_scoped_file(artifacts: Any, option_id: str, spec: Any, from_key: str, to_key: str) -> bool:
+    """Move the file a facility-scoped upload holds under ``from_key`` to ``to_key``: its rows and its record.
+
+    Nothing is copied: once moved, the file is counted for ``to_key`` only
+    (review CW-CC-05). The record keeps its ``upload_id``, as the file is the
+    same. Returns ``False``, changing nothing, when no file is held under
+    ``from_key`` or one is already held under ``to_key``.
+    """
+
+    if not isinstance(artifacts, dict) or not getattr(spec, "scope", None) or from_key == to_key:
+        return False
+    if spec.artifact_subkey is None:
+        parent: Any = artifacts
+        key = spec.artifact_key
+    else:
+        section = artifacts.get(spec.artifact_key)
+        parent = dict(section) if isinstance(section, dict) else {}
+        key = spec.artifact_subkey
+    held = parent.get(key)
+    if not isinstance(held, Mapping) or from_key not in held or to_key in held:
+        return False
+    moved = dict(held)
+    moved[to_key] = moved.pop(from_key)
+    parent[key] = moved
+    if spec.artifact_subkey is not None:
+        artifacts[spec.artifact_key] = parent
+    files = artifacts.get(OPTION_UPLOAD_FILES_KEY)
+    entry = files.get(option_id) if isinstance(files, dict) else None
+    meta = entry.get(spec.key) if isinstance(entry, dict) else None
+    if isinstance(meta, dict) and from_key in meta:
+        meta = dict(meta)
+        meta[to_key] = meta.pop(from_key)
+        entry = dict(entry)
+        entry[spec.key] = meta
+        files = dict(files)
+        files[option_id] = entry
+        artifacts[OPTION_UPLOAD_FILES_KEY] = files
+    return True

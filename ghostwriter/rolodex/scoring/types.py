@@ -77,6 +77,10 @@ class UploadSpec:
     ``client_export`` says whether the file's rows go to the client in the
     option's supplemental workbook (less its free text). A file that is the
     analyst's working evidence sets it ``False``.
+
+    ``row_rule`` checks a row whose cells passed their own rules as a whole
+    (two columns that must agree): it returns ``None`` for a sound row, or
+    what is wrong in words that repeat no cell, and the file is refused.
     """
 
     key: str
@@ -100,6 +104,7 @@ class UploadSpec:
     # spaces at either end included. Every other cell is trimmed.
     exact_headers: Tuple[str, ...] = ()
     client_export: bool = True
+    row_rule: Optional[Callable[[Mapping[str, str]], Optional[str]]] = field(default=None, hash=False)
 
 
 # (workbook_area, artifacts, context) -> values to merge into the workbook area
@@ -148,6 +153,11 @@ class OptionDefinition:
     ``export_name`` names the option's supplemental workbook where that
     differs from ``label``, which is what the card shows. A report's
     appendix names the file, so the two are kept apart.
+
+    ``adapt_stored`` brings the option's stored area, written before the
+    card's fields took their present shape, into that shape without
+    changing what is stored: the page shows its result, and a save of the
+    card is checked against it (``option_cards.normalize_card_payload``).
     """
 
     area: str
@@ -174,6 +184,7 @@ class OptionDefinition:
     version: str = "code-1"
     risk_words: bool = True
     export_name: str = ""
+    adapt_stored: Optional[Callable[[Any], Dict[str, Any]]] = field(default=None, hash=False, compare=False)
 
     @property
     def option_id(self) -> str:

@@ -55,7 +55,13 @@ def remove_project_data_file_on_delete(sender, instance, **kwargs):
     already deleted the file itself first: ``instance.file`` is already
     cleared on this same in-memory instance by the time ``post_delete``
     fires for it, so the guard below is a no-op in that case.
+
+    A row deleted by ``artifact_storage.retire_source_file`` keeps its file
+    until the deletion is kept: that one file is settled there instead
+    (review CW-CC-02).
     """
+    if artifact_storage.source_delete_deferred(instance):
+        return
     if instance.file:
         instance.file.delete(save=False)
 

@@ -5063,6 +5063,27 @@
           });
         };
 
+        // A file held for no listed facility is moved to the one chosen (review CW-CC-05).
+        const assignOptionFile = function(optionId, uploadKey, fromScope, uploadId, facility, areaKey, modalId) {
+          if (!workbookUpdateUrl) {
+            return Promise.resolve();
+          }
+          return fetch(workbookUpdateUrl, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': getCsrfToken() || ''},
+            body: JSON.stringify({assign_option_upload: {
+              option: optionId, upload_key: uploadKey, from_scope: fromScope, upload_id: uploadId, facility: facility,
+            }}),
+          }).then(function(response) {
+            return parseWorkbookJsonResponse(response, 'Unable to assign the file');
+          }).then(function(data) {
+            handleWorkbookUpdateResponse(data, optionCardRenderOptions(areaKey, modalId));
+          }).catch(function(error) {
+            console.error(error);
+            alert(error.message || 'Unable to assign the file.');
+          });
+        };
+
         // A document a card asks for is made on request and fetched with a
         // POST, so it is never linked to or cached.
         const downloadOptionDocument = function(url, method) {
@@ -5264,6 +5285,9 @@
             },
             remove: function(uploadKey, scope) {
               return removeOptionFile(optionId, uploadKey, scope, areaKey, modalId);
+            },
+            assign: function(uploadKey, fromScope, uploadId, facility) {
+              return assignOptionFile(optionId, uploadKey, fromScope, uploadId, facility, areaKey, modalId);
             },
             download: downloadOptionDocument,
             benchmarks: window.caBenchmarkReview ? benchmarkCardApi(schema, areaKey, modalId) : null,

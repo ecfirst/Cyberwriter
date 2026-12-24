@@ -223,3 +223,74 @@ test('a facility file is chosen from the facility list, and a file from before i
   assert.equal(cards.isLegacyRecord({HQ: {file_name: 'x_Rogue-Validation.csv'}}), false);
   assert.equal(cards.isLegacyRecord(null), false);
 });
+
+/* ---- review CW-CC-05: a file held for no listed facility is assigned to one, never uploaded again ---- */
+
+const ROGUE_CARD = {
+  area: 'wireless',
+  option: 'walkthru',
+  workbook_key: 'wireless',
+  uploads: [{key: 'rogue_validation', label: 'Rogue validation', scope: 'facility'}],
+  sections: [{type: 'uploads', title: 'Files'}],
+};
+
+function selects(node) {
+  const found = node.tagName === 'SELECT' ? [node] : [];
+  return found.concat(...node.children.map(selects));
+}
+
+function drawFacilityFiles(files, facilities) {
+  const calls = [];
+  const holder = makeNode('div');
+  cards.render(holder, ROGUE_CARD, {
+    area: {facilities: facilities.map((name) => ({name}))},
+    files: {rogue_validation: files},
+    upload: (...args) => { calls.push(['upload', ...args]); },
+    remove: (...args) => { calls.push(['remove', ...args]); },
+    assign: (...args) => { calls.push(['assign', ...args]); },
+  });
+  const assignSelect = selects(holder).find(
+    (node) => node.getAttribute('aria-label') === 'Facility to assign this file to'
+  );
+  const press = (label) => buttons(holder).find((button) => button.textContent === label).click();
+  return {holder, calls, assignSelect, press, text: texts(holder).join('\n')};
+}
+
+test('the facility key is the storage key the server gives a name', () => {
+  assert.equal(cards.facilityKey(' Main/Campus '), 'maincampus');
+  assert.equal(cards.facilityKey('HQ'), cards.facilityKey('hq'));
+  assert.equal(cards.facilityKey(null), '');
+});
+
+test('a file from before, held under "not stated", is assigned with the record it was drawn from', () => {
+  const record = {file_name: 'old.csv', rows: 1, upload_id: 'u-old'};
+  const files = {'not stated': record, HQ: {file_name: 'hq.csv', rows: 2, upload_id: 'u-hq'}};
+  const drawn = drawFacilityFiles(files, ['HQ', 'Annex']);
+  assert.match(drawn.text, /Uploaded before files were kept per facility: old\.csv/);
+  assert.doesNotMatch(drawn.text, /Upload it again/);
+  assert.ok(drawn.assignSelect, 'an Assign control is drawn for the file from before');
+  // One control only: HQ's own file is on the list.
+  assert.equal(buttons(drawn.holder).filter((button) => button.textContent === 'Assign').length, 1);
+  drawn.assignSelect.value = 'Annex';
+  drawn.press('Assign');
+  assert.deepEqual(drawn.calls, [['assign', 'rogue_validation', 'not stated', 'u-old', 'Annex']]);
+});
+
+test('a file of a renamed facility is marked and can be assigned; a listed one cannot', () => {
+  const drawn = drawFacilityFiles({South: {file_name: 's.csv', upload_id: 'u-s'}, hq: {file_name: 'h.csv'}}, ['HQ']);
+  assert.match(drawn.text, /South \(not on the facility list\): s\.csv/);
+  assert.equal(buttons(drawn.holder).filter((button) => button.textContent === 'Assign').length, 1);
+  drawn.assignSelect.value = 'HQ';
+  drawn.press('Assign');
+  assert.deepEqual(drawn.calls, [['assign', 'rogue_validation', 'South', 'u-s', 'HQ']]);
+});
+
+test('a record kept from before facilities is assigned by no facility name, and only when there is a choice', () => {
+  const legacy = {file_name: 'old.csv', rows: 1, upload_id: 'u-old'};
+  const two = drawFacilityFiles(legacy, ['HQ', 'Annex']);
+  two.assignSelect.value = 'HQ';
+  two.press('Assign');
+  assert.deepEqual(two.calls, [['assign', 'rogue_validation', '', 'u-old', 'HQ']]);
+  const one = drawFacilityFiles(legacy, ['HQ']);
+  assert.equal(one.assignSelect, undefined);
+});

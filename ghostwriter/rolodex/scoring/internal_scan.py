@@ -153,8 +153,61 @@ ACCESS_REPORT = UploadSpec(
 
 # The Comprehensive scan's selection, one pair of files per Nexpose site (CA collection additions spec,
 # Part E; nexpose_sampler builds spec, section 7). The selection goes to the client as the Express
-# sample selection does; the summary, a text file, does not.
+# sample selection does; the summary, a text file, does not. Both are the full scan's: they are taken
+# only while the internal scan covers every host (the ``full_selection`` flag) at Comprehensive.
 UNASSIGNED_BUILD = "(unassigned)"
+FULL_SELECTION_FLAG = "full_selection"
+
+
+def _is_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def build_row_problem(row: Mapping[str, Any]) -> Optional[str]:
+    """What makes a build selection row contradict itself, in words that repeat no cell; ``None`` for a sound row.
+
+    The sampler writes one row per workstation target (``InPool`` Yes, with
+    its address) and one per reference machine discovery did not find
+    (``Basis`` Reference, ``InPool`` No, no address), which is not a target
+    (review CW-CC-06). A file with no ``InPool`` column is read the same way
+    where it can be told apart: a reference machine with no address was not
+    found, and any other row is a target that needs its address.
+    """
+
+    basis = norm(row.get("Basis"))
+    in_pool = norm(row.get("InPool"))
+    address = str(row.get("IP") or "").strip()
+    if in_pool == "no":
+        if basis != "reference":
+            return (
+                "InPool is No on a row whose Basis is not Reference; only a reference machine can be outside "
+                "the pool"
+            )
+        if address:
+            return "InPool is No on a row with an IP; a reference machine discovery did not find has no address"
+        return None
+    if not address:
+        if not in_pool and basis == "reference":
+            return None
+        return "IP is blank on a workstation selected for scanning"
+    if not _is_address(address):
+        return "IP is not an IPv4 or IPv6 address"
+    return None
+
+
+def _reference_missing(row: Mapping[str, Any]) -> bool:
+    """Whether a sound row is a reference machine discovery did not find (no target)."""
+
+    if norm(row.get("InPool")) == "no":
+        return True
+    unplaced = not norm(row.get("InPool")) and not str(row.get("IP") or "").strip()
+    return unplaced and norm(row.get("Basis")) == "reference"
+
+
 BUILD_SELECTION = UploadSpec(
     key="build_selection",
     label="Build selection",
@@ -165,6 +218,7 @@ BUILD_SELECTION = UploadSpec(
     file_hint="<site>_Build-Selection.csv",
     scope="site",
     comprehensive_only=True,
+    flag=FULL_SELECTION_FLAG,
     help_text="From nexpose_sampler.py at Comprehensive depth: the workstations chosen for each build.",
     # A reference machine discovery did not find has no IP: it is listed, and it is not a target.
     cell_rules={
@@ -172,6 +226,7 @@ BUILD_SELECTION = UploadSpec(
         "Basis": CellRule("choice", ("Reference", "Selected"), required=True),
         "InPool": CellRule("choice", ("Yes", "No")),
     },
+    row_rule=build_row_problem,
 )
 FULL_SUMMARY = UploadSpec(
     key="full_summary",
@@ -182,6 +237,7 @@ FULL_SUMMARY = UploadSpec(
     fmt="text",
     scope="site",
     comprehensive_only=True,
+    flag=FULL_SELECTION_FLAG,
     help_text="The selection log. Gives the hosts discovered and the servers and devices selected.",
 )
 FULL_SCAN_KEY = "full_scan"
@@ -278,29 +334,48 @@ def parse_full_summary(text: Any) -> Dict[str, Optional[int]]:
     return found
 
 
-def _selection_counts(rows: Any) -> Dict[str, int]:
+def _selection_counts(rows: Any) -> Dict[str, Optional[int]]:
     """Count one site's build selection.
 
-    A row whose ``InPool`` is No is a reference machine discovery did not
-    find: it is counted apart and is not a workstation selected.
+    A reference machine discovery did not find is counted apart and is not
+    a workstation selected. A row the upload would refuse now
+    (``build_row_problem``), kept from before that was checked, leaves
+    every count of the site empty (``invalid`` says how many rows): a count
+    taken from it would not be one.
     """
 
     builds = set()
-    counts = {"workstations_selected": 0, "reference_missing": 0, "unassigned_selected": 0}
+    counts: Dict[str, Optional[int]] = {"workstations_selected": 0, "reference_missing": 0, "unassigned_selected": 0}
+    invalid = 0
     for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, Mapping):
+        if not isinstance(row, Mapping) or build_row_problem(row):
+            invalid += 1
             continue
         build = " ".join(str(row.get("Build") or "").split())
         unassigned = norm(build) == norm(UNASSIGNED_BUILD)
         if build and not unassigned:
             builds.add(build.casefold())
-        if norm(row.get("InPool")) == "no":
+        if _reference_missing(row):
             counts["reference_missing"] += 1
             continue
         counts["workstations_selected"] += 1
         if unassigned:
             counts["unassigned_selected"] += 1
+    if invalid:
+        return {"builds": None, **{key: None for key in counts}, "invalid": invalid}
     return {"builds": len(builds), **counts}
+
+
+def empty_full_scan() -> Dict[str, Any]:
+    """The full scan's values while it is not this assessment's: every count empty, no sites."""
+
+    return {**{key: None for key in FULL_SCAN_COUNT_KEYS}, "sites": []}
+
+
+def full_scan_allowed(context: Mapping[str, Any]) -> bool:
+    """Whether the build selection is this assessment's: a full internal scan at Comprehensive."""
+
+    return bool(option_flag(context, OPTION_ID, FULL_SELECTION_FLAG)) and not context.get("is_express")
 
 
 def build_full_scan(artifacts: Any) -> Dict[str, Any]:
@@ -642,15 +717,34 @@ def derive(area: Dict[str, Any], artifacts: Mapping[str, Any], context: Mapping[
     ad_warning = ad_comparison_warning(comparison)
     if ad_warning:
         warnings.append(ad_warning)
+    full_scan = build_full_scan(artifacts) if full_scan_allowed(context) else empty_full_scan()
+    warnings.extend(_full_scan_warnings(full_scan))
     values: Dict[str, Any] = {
         "sample": sample,
         "warnings": warnings,
         AD_COMPARISON_KEY: comparison,
-        FULL_SCAN_KEY: build_full_scan(artifacts),
+        FULL_SCAN_KEY: full_scan,
     }
     values.update(counts)
     values.update(validation)
     return values
+
+
+def _full_scan_warnings(full_scan: Mapping[str, Any]) -> List[str]:
+    """Name the sites whose build selection holds rows the upload would refuse now."""
+
+    unsound = [
+        f"{site.get('site')} ({site['invalid']})"
+        for site in full_scan.get("sites") or []
+        if isinstance(site, Mapping) and site.get("invalid")
+    ]
+    if not unsound:
+        return []
+    return [
+        "The build selection of " + ", ".join(unsound) + " holds rows that contradict themselves (a workstation "
+        "with no address, or a row outside the pool that is not a missing reference machine). Its counts are left "
+        "empty until the file is uploaded again."
+    ]
 
 
 def _tagged(rows: Any, buckets: Mapping[str, str]) -> List[Any]:
@@ -752,11 +846,13 @@ CARD: Dict[str, Any] = {
             "title": "Comprehensive selection",
             "keys": ["build_selection", "full_summary"],
             "comprehensive_only": True,
+            "flag": FULL_SELECTION_FLAG,
         },
         {
             "type": "metrics",
             "title": "Comprehensive selection, all sites",
             "comprehensive_only": True,
+            "flag": FULL_SELECTION_FLAG,
             "items": [
                 {"path": "full_scan.hosts_discovered", "label": "Hosts discovered"},
                 {"path": "full_scan.servers_and_devices", "label": "Servers and devices selected"},
@@ -771,6 +867,7 @@ CARD: Dict[str, Any] = {
             "title": "Comprehensive selection by site",
             "path": "full_scan.sites",
             "comprehensive_only": True,
+            "flag": FULL_SELECTION_FLAG,
             "empty": "No Comprehensive selection files uploaded yet.",
             "columns": [
                 {"key": "site", "label": "Site"},

@@ -56,6 +56,8 @@ def build_scoring_context(project: Any, workbook: Any, artifacts: Any) -> Dict[s
 
     nexpose_flags = dict(_mapping(context["option_flags"].get("internal.nexpose")))
     nexpose_flags["ad_in_scope"] = bool(is_ca_model and scoping_option_selected(context["scoping"], "iam", "ad"))
+    # The build selection is the full scan's (review CW-CC-03): taken while the scan covers every host.
+    nexpose_flags["full_selection"] = bool(is_ca_model and nexpose_flags.get("selection") == "full")
     context["option_flags"]["internal.nexpose"] = nexpose_flags
     # How many facilities the scope says have wireless to survey, read from the scope's counts so it
     # holds for a project scoped before it was read (CA collection additions spec D.5).

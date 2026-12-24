@@ -455,6 +455,16 @@ class _RowChecker:
         self.chars += len(label) + len(value)
         return value
 
+    def row(self, spec: Optional[UploadSpec], row: Mapping[str, str], line: int, problems_before: int) -> None:
+        """Hold a row whose cells passed their own rules to the upload's ``row_rule``."""
+
+        rule = getattr(spec, "row_rule", None)
+        if rule is None or len(self.problems) > problems_before:
+            return
+        problem = rule(row)
+        if problem:
+            self._problem(f"line {line}: {problem}")
+
     def _problem(self, text: str) -> None:
         self.problems.append(text)
         if len(self.problems) >= MAX_REPORTED_PROBLEMS:
@@ -575,9 +585,12 @@ def _read_delimited(
         if len(rows) >= max_rows:
             raise _too_large(f"The file has more than {max_rows} rows.")
         row: Dict[str, str] = {}
+        problems_before = len(checker.problems)
         for label, position in columns:
             raw = cells[position] if position < len(cells) else ""
             row[label] = checker.cell(label, raw, line) if spec is not None else raw.strip()
+        if spec is not None:
+            checker.row(spec, row, line, problems_before)
         rows.append(row)
     checker.finish()
     return rows, checker.chars + len(rows) * _ROW_OVERHEAD_CHARS
@@ -730,6 +743,7 @@ def _read_quoted_tsv(content: str, spec: UploadSpec) -> Tuple[List[Dict[str, str
         # was read of it, even when it has the right number of cells.
         whole = len(cells) == expected_cells and _quoting_sound(feed.taken, "\t")
         row: Dict[str, str] = {}
+        problems_before = len(checker.problems)
         for label, position in columns:
             raw = cells[position] if position < len(cells) else ""
             if whole:
@@ -738,6 +752,8 @@ def _read_quoted_tsv(content: str, spec: UploadSpec) -> Tuple[List[Dict[str, str
                 # Cut short: keep what was read, bounded, and judge nothing by it.
                 row[label] = raw.strip()[:MAX_CELL_CHARS]
                 checker.chars += len(label) + len(row[label])
+        if whole:
+            checker.row(spec, row, reader.line_num, problems_before)
         if not whole:
             row["_unparsed"] = "1"
             unparsed += 1

@@ -84,6 +84,21 @@ def upload_spec(definition: OptionDefinition, upload_key: str) -> Optional[Uploa
     return None
 
 
+def analyst_only_uploads() -> List[Tuple[str, UploadSpec]]:
+    """Return ``(option_id, spec)`` for every upload that is the analyst's working evidence (``client_export`` off).
+
+    Its rows and its record are kept on the project for the analyst and
+    never reach a report or the client (review CW-CC-01).
+    """
+
+    return [
+        (definition.option_id, spec)
+        for definition in OPTION_DEFINITIONS.values()
+        for spec in definition.uploads
+        if not spec.client_export
+    ]
+
+
 def upload_artifact_keys(definitions: Optional[Iterable[OptionDefinition]] = None) -> List[str]:
     """Return the ``data_artifacts`` keys that hold uploaded rows."""
 

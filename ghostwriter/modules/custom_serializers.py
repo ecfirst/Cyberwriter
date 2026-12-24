@@ -897,7 +897,50 @@ class ProjectSerializer(TaggitSerializer, CustomModelSerializer):
         self._apply_data_responses_risk_rich_text(
             data.get("data_responses"), risk_rich_text_map
         )
+        # Last, so nothing above can put them back.
+        self._withhold_analyst_evidence(data)
         return data
+
+    @staticmethod
+    def _withhold_analyst_evidence(data):
+        """Take the analyst's working evidence out of the artifacts a report reads (review CW-CC-01).
+
+        The rows of every upload whose ``client_export`` is off (the manual
+        validation files, the firewall rule review, the Nexpose hosts against
+        Active Directory) hold prose, host details and notes kept for the
+        analyst, as does the record of each such file (its name, who uploaded
+        it). Both go, every site's together; the stored copies are not
+        touched. What a report may print of them is worked out into the
+        workbook values (the confirmed rows, the counts) and the report keys.
+        """
+
+        from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY
+        from ghostwriter.rolodex.scoring.registry import analyst_only_uploads
+
+        artifacts = data.get("data_artifacts")
+        if not isinstance(artifacts, dict):
+            return
+        kept = dict(artifacts)
+        files = kept.get(OPTION_UPLOAD_FILES_KEY)
+        if isinstance(files, dict):
+            files = {key: dict(value) if isinstance(value, dict) else value for key, value in files.items()}
+        else:
+            files = None
+        for option_id, spec in analyst_only_uploads():
+            if spec.artifact_subkey is None:
+                kept.pop(spec.artifact_key, None)
+            elif isinstance(kept.get(spec.artifact_key), dict):
+                section = dict(kept[spec.artifact_key])
+                section.pop(spec.artifact_subkey, None)
+                if section:
+                    kept[spec.artifact_key] = section
+                else:
+                    kept.pop(spec.artifact_key)
+            if files is not None and isinstance(files.get(option_id), dict):
+                files[option_id].pop(spec.key, None)
+        if files is not None:
+            kept[OPTION_UPLOAD_FILES_KEY] = {key: value for key, value in files.items() if value}
+        data["data_artifacts"] = kept
 
     @staticmethod
     def _format_data_responses(raw_responses, workbook_data):

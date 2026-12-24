@@ -54,7 +54,7 @@ import re
 from datetime import date
 
 from django.utils import timezone
-from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Tuple
 
 from ghostwriter.rolodex.benchmark_catalog import SUMMARY_KEY as BENCHMARK_SUMMARY_KEY
 from ghostwriter.rolodex.numbers import MAX_COUNT, finite_number, whole_number_between
@@ -514,23 +514,83 @@ def _section_fields(section: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
                 yield cell
 
 
+def _row_key(value: Any) -> str:
+    from ghostwriter.rolodex.option_uploads import clean_scope
+
+    return clean_scope(value).casefold()
+
+
+def _stored_match(
+    index: int, item: Mapping[str, Any], stored: List[Mapping[str, Any]], unique: Any, posted_keys: set
+) -> Optional[int]:
+    """The stored row a posted row stands for: the one of the same ``unique`` value, else the one in its place.
+
+    A row in the same place stands for it when the list has no ``unique``
+    field, or when its own value is posted for no row (it was renamed).
+    """
+
+    if unique:
+        key = _row_key(item.get(unique))
+        for position, row in enumerate(stored):
+            if key and _row_key(row.get(unique)) == key:
+                return position
+    if index < len(stored) and (not unique or _row_key(stored[index].get(unique)) not in posted_keys):
+        return index
+    return None
+
+
 def _normalize_list(
-    section: Mapping[str, Any], value: Any, existing: Any = None, user: Any = None
+    section: Mapping[str, Any],
+    value: Any,
+    existing: Any = None,
+    user: Any = None,
+    *,
+    adapted: Any = None,
+    defined: Optional[List[Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    """Return the posted rows of a list, each holding the fields the card offers.
+
+    Two things of a stored row outlive a save that cannot see them (review
+    CW-CC-04). A field the card defines and does not offer under the scope
+    as it is now (``defined``, the section before the scope was applied)
+    keeps its stored value. And where the stored row predates a field
+    (``adapted``, the stored rows in the card's present shape, gives it a
+    value the stored row does not hold), a post that leaves the field empty
+    keeps that value: the page it came from may not have shown it. Once
+    saved, the row holds the field, and emptying it is kept.
+    """
+
     if not isinstance(value, list):
         return []
     fields = [field for field in section.get("fields", []) if field.get("path")]
     paths = [field["path"] for field in fields]
+    hidden = [
+        field["path"] for field in (defined or []) if field.get("path") and field["path"] not in paths
+    ]
     stamped = [
         entry for entry in (existing if isinstance(existing, list) else []) if isinstance(entry, Mapping)
     ]
+    shaped = [entry for entry in (adapted if isinstance(adapted, list) else []) if isinstance(entry, Mapping)]
+    unique = section.get("unique")
+    posted = [raw for raw in value[: int(section.get("max") or LIST_MAX)] if isinstance(raw, Mapping)]
+    posted_keys = {_row_key(raw.get(unique)) for raw in posted} if unique else set()
     items: List[Dict[str, Any]] = []
-    for raw in value[: int(section.get("max") or LIST_MAX)]:
-        if not isinstance(raw, Mapping):
-            continue
+    for index, raw in enumerate(posted):
         item: Dict[str, Any] = {}
         for field in fields:
             item[field["path"]] = coerce_field(field, raw.get(field["path"]))
+        match = _stored_match(index, item, stamped, unique, posted_keys)
+        if match is not None:
+            stored_row = stamped[match]
+            shaped_row = shaped[match] if match < len(shaped) else stored_row
+            for path in paths:
+                if path not in stored_row and _unanswered(item[path]):
+                    carried = shaped_row.get(path)
+                    if not _unanswered(carried):
+                        item[path] = carried
+            for path in hidden:
+                if path in stored_row:
+                    item[path] = stored_row[path]
         if not any(entry not in (None, "", False) for entry in item.values()):
             continue
         if section.get("stamp"):
@@ -550,6 +610,12 @@ def _normalize_list(
     return items
 
 
+def _unanswered(value: Any) -> bool:
+    """An empty cell or an unticked box; a count of 0 is an answer (``0 == False`` in Python)."""
+
+    return value is None or value is False or value == ""
+
+
 def _check_unique(section: Mapping[str, Any], items: List[Dict[str, Any]]) -> None:
     """Refuse a list whose ``unique`` field is missing from a row or repeated (see the module notes)."""
 
@@ -561,6 +627,7 @@ def _check_unique(section: Mapping[str, Any], items: List[Dict[str, Any]]) -> No
     field = next((field for field in section.get("fields", []) if field.get("path") == path), {})
     label = str(field.get("label") or path)
     title = str(section.get("title") or "the list")
+    reserved = {clean_scope(name).casefold() for name in section.get("reserved") or ()}
     seen: Dict[str, str] = {}
     for item in items:
         value = item.get(path)
@@ -568,6 +635,11 @@ def _check_unique(section: Mapping[str, Any], items: List[Dict[str, Any]]) -> No
         if not key:
             raise CardValueError(
                 f"Each row of {title} needs a {label.lower()} made of letters or digits.",
+                f"{section.get('path')}.{path}",
+            )
+        if key in reserved:
+            raise CardValueError(
+                str(section.get("reserved_message") or f"That {label.lower()} is kept for the application's use."),
                 f"{section.get('path')}.{path}",
             )
         if key in seen:
@@ -615,6 +687,9 @@ def normalize_card_payload(
         return {}
     values: Dict[str, Any] = {}
     has_scores = False
+    adapted = existing
+    if definition.adapt_stored is not None and isinstance(existing, Mapping):
+        adapted = definition.adapt_stored(existing)
     for section in filtered_sections(definition, context):
         section_type = section.get("type")
         if section_type == "scores":
@@ -623,10 +698,18 @@ def normalize_card_payload(
             posted = _get_path(payload, section["path"])
             if posted is not _MISSING:
                 stored = _get_path(existing, section["path"])
+                shaped = _get_path(adapted, section["path"])
                 _set_path(
                     values,
                     section["path"],
-                    _normalize_list(section, posted, None if stored is _MISSING else stored, user),
+                    _normalize_list(
+                        section,
+                        posted,
+                        None if stored is _MISSING else stored,
+                        user,
+                        adapted=None if shaped is _MISSING else shaped,
+                        defined=_defined_fields(definition, section),
+                    ),
                 )
         else:
             for field in _section_fields(section):
@@ -641,6 +724,35 @@ def normalize_card_payload(
             read_override_payload(definition.metric_keys, payload, existing, user, definition.metric_labels)
         )
     return values
+
+
+def _defined_fields(definition: OptionDefinition, section: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    """The fields of ``section`` as the card defines them, before the scope is applied."""
+
+    for raw in (definition.card or {}).get("sections", []):
+        same = isinstance(raw, Mapping) and raw.get("type") == section.get("type")
+        if same and raw.get("path") == section.get("path"):
+            return [field for field in raw.get("fields", []) if isinstance(field, Mapping)]
+    return []
+
+
+def adapt_stored_workbook(project: Any, workbook: Any) -> Any:
+    """Return ``workbook`` with the in-scope cards' stored areas in the shape the cards read now.
+
+    For the page: a card draws what this returns (``OptionDefinition.adapt_stored``).
+    ``workbook`` is not changed; a copy is returned where anything is adapted.
+    """
+
+    if not getattr(project, "is_ca_model", False) or not isinstance(workbook, Mapping):
+        return workbook
+    adapted = None
+    for definition in definitions_in_scope(project):
+        area = workbook.get(definition.workbook_key)
+        if definition.adapt_stored is None or not isinstance(area, Mapping):
+            continue
+        adapted = dict(workbook) if adapted is None else adapted
+        adapted[definition.workbook_key] = definition.adapt_stored(area)
+    return workbook if adapted is None else adapted
 
 
 def normalize_option_area_payload(

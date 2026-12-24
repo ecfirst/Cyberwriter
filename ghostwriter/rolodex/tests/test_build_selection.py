@@ -59,7 +59,7 @@ def context(depth="comprehensive", selection="full"):
         "is_ca_model": True,
         "depth": depth,
         "is_express": depth == "express",
-        "option_flags": {"internal.nexpose": {"selection": selection}},
+        "option_flags": {"internal.nexpose": {"selection": selection, "full_selection": selection == "full"}},
     }
 
 

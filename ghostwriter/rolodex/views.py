@@ -211,7 +211,12 @@ from ghostwriter.rolodex.workbook_defaults import (
 )
 from ghostwriter.rolodex.workbook import _slugify_identifier, scoping_option_selected
 from ghostwriter.rolodex.workbook_entry import OSINT_FIELDS, build_workbook_entry_payload
-from ghostwriter.rolodex.option_cards import build_option_cards, build_option_scoring, upload_allowed
+from ghostwriter.rolodex.option_cards import (
+    adapt_stored_workbook,
+    build_option_cards,
+    build_option_scoring,
+    upload_allowed,
+)
 from ghostwriter.rolodex.option_uploads import (
     MAX_DOMAIN_CHARS,
     MAX_LEGACY_BYTES,
@@ -1318,6 +1323,7 @@ def _upload_refused_before_refresh(request, project=None):
 FACILITY_UNKNOWN_MESSAGE = (
     "No facility of that name is listed. Add the facility on the Wireless card first, then upload its file."
 )
+OPTION_FILE_CHANGED_MESSAGE = "That file has changed since the page was loaded. Reload the page and try again."
 
 
 def _facility_area(project) -> Dict[str, Any]:
@@ -3946,7 +3952,9 @@ class ProjectDetailView(RoleBasedAccessControlMixin, DetailView):
         )
         _log_memory_checkpoint("after build_data_configuration")
         ctx["workbook_form"] = ProjectWorkbookForm()
-        normalized_workbook = normalize_workbook_payload(shown_workbook)
+        # A card's stored values in the shape the card reads now, for a project not worked out
+        # again since its fields changed (review CW-CC-04). Nothing stored changes here.
+        normalized_workbook = adapt_stored_workbook(object, normalize_workbook_payload(shown_workbook))
         _log_memory_checkpoint("after normalize_workbook_payload")
         # build_workbook_sections() does a full recursive deep-walk of the
         # entire workbook_data tree (see _normalise_workbook_value in
@@ -5824,12 +5832,17 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         )
 
     def _drop_facility_surveys(self, project, workbook_payload, named):
-        """Delete the survey workbooks of one facility, or of every facility (``named`` is ``None``), and their counts.
+        """Delete the survey workbooks of one facility, or of every facility (``named`` is ``None``).
 
-        The counts typed on the facility's row go too. ``workbook_payload``
-        and ``project.data_artifacts`` are changed; neither is saved. Returns
-        a refusal when ``named`` is no facility the list or a held workbook
-        names, with nothing changed, else ``None``.
+        Only the files and what was read from them go: the counts typed on a
+        facility's row (``<count>_typed``) stay, and are the facility's counts
+        again once the project is worked out again, as the project's typed
+        counts are once the last workbook goes (review CW-CC-04).
+        ``workbook_payload`` and ``project.data_artifacts`` are changed; neither
+        is saved. A file's bytes are deleted only once the request's change is
+        kept (``artifact_storage.retire_source_file``, review CW-CC-02).
+        Returns a refusal when ``named`` is no facility the list or a held
+        workbook names, with nothing changed, else ``None``.
         """
 
         from ghostwriter.rolodex.scoring import wireless_extra
@@ -5848,9 +5861,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         for held in project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG):
             held_for = wireless_extra.survey_file_facility(held.requirement_context)
             if key is None or held_for == key or (held_for is None and only_facility and key in listed):
-                if held.file:
-                    held.file.delete(save=False)
-                held.delete()
+                artifact_storage.retire_source_file(held)
         survey = {} if key is None else {entry_key: entry for entry_key, entry in survey.items() if entry_key != key}
         if survey:
             artifacts[wireless_extra.SURVEY_KEY] = survey
@@ -5860,18 +5871,6 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         if not project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).exists():
             artifacts.pop(WIRELESS_DATA_FILE_NAME_KEY, None)
         project.data_artifacts = artifacts
-
-        rows = wireless_area.get("facilities")
-        if isinstance(rows, list):
-            blanked = []
-            for row in rows:
-                row = dict(row) if isinstance(row, dict) else row
-                if isinstance(row, dict) and (key is None or facility_key(row.get("name")) == key):
-                    for count in wireless_extra.FACILITY_COUNT_KEYS:
-                        row[count] = None
-                        row[f"{count}_typed"] = None
-                blanked.append(row)
-            wireless_area["facilities"] = blanked
         return None
 
     @staticmethod
@@ -5895,10 +5894,13 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         The facility must be a row of the Wireless card's facility list. The
         workbook is checked as before; its four counts go to that facility
         (``wireless_survey``), and the project's counts become the sums over
-        the facilities when the project is worked out again. The new file is
-        stored before the one it replaces is deleted, and only the file held
-        for this facility is replaced: a file from before surveys were kept
-        per facility counts as this facility's only when it is the only one.
+        the facilities when the project is worked out again. Only the file
+        held for this facility is replaced: a file from before surveys were
+        kept per facility counts as this facility's only when it is the only
+        one. The new file is written under a name of its own, and the bytes
+        of the one it replaces are kept until the request's change is kept,
+        so a failure anywhere after costs the project nothing it had
+        (``artifact_storage``, review CW-CC-02).
         """
 
         from ghostwriter.rolodex.scoring import wireless_extra
@@ -5925,7 +5927,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             requirement_context=wireless_extra.survey_context(facility),
             description="",
         )
-        data_file.file.save(filename, upload)
+        artifact_storage.stage_source_file(data_file, filename, upload)
         data_file.save()
         only_facility = len(facility_index(wireless_area)) == 1
         for held in project.data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).exclude(
@@ -5933,9 +5935,7 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         ):
             held_for = wireless_extra.survey_file_facility(held.requirement_context)
             if held_for == key or (held_for is None and only_facility):
-                if held.file:
-                    held.file.delete(save=False)
-                held.delete()
+                artifact_storage.retire_source_file(held)
 
         artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
         survey = wireless_extra.survey_entries(artifacts)
@@ -6036,6 +6036,65 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
                 {"error": f"A {spec.scope} name is required to remove this file."}, status=400
             )
         remove_upload(artifacts, definition.option_id, spec, scope=scope)
+        project.data_artifacts = artifacts
+        return self._option_upload_response(project)
+
+    def _handle_option_upload_assignment(self, project, assignment):
+        """Give a facility-scoped file that names no listed facility to a listed one (review CW-CC-05).
+
+        Such a file was uploaded before files were kept per facility (held
+        under "not stated") or for a facility the list no longer names. It is
+        moved, rows and record together, so it is counted for its facility
+        once and nowhere else. The request names the file it saw
+        (``from_scope`` and ``upload_id``): a file replaced or moved since is
+        not assigned. The facility must hold no file of its own; one of the
+        two is removed first. Runs under the project's data lock.
+        """
+
+        from ghostwriter.rolodex.option_uploads import OPTION_UPLOAD_FILES_KEY, stored_upload
+        from ghostwriter.rolodex.scoring.facilities import facility_index, legacy_scope, move_scoped_file
+
+        definition, spec, error = self._resolve_option_upload(
+            project, assignment.get("option"), assignment.get("upload_key")
+        )
+        if error:
+            return JsonResponse({"error": error}, status=400)
+        if spec.scope != "facility":
+            return JsonResponse({"error": "Only a file kept per facility can be assigned to one."}, status=400)
+        target = _listed_facility(project, assignment.get("facility"))
+        if target is None:
+            return JsonResponse({"error": FACILITY_UNKNOWN_MESSAGE}, status=400)
+        artifacts = dict(project.data_artifacts) if isinstance(project.data_artifacts, dict) else {}
+        adopted = _settle_facility_files(project, artifacts, definition.option_id, spec, None)
+        held = stored_upload(artifacts, spec)
+        held = held if isinstance(held, Mapping) else {}
+        named = assignment.get("from_scope")
+        if not str(named or "").strip():
+            # A page drawn before the file was moved under "not stated" names it by no facility.
+            named = adopted or legacy_scope(_facility_area(project))
+        from_scope = _held_facility(artifacts, spec, named)
+        files = artifacts.get(OPTION_UPLOAD_FILES_KEY)
+        records = (files.get(definition.option_id) or {}).get(spec.key) if isinstance(files, dict) else None
+        record = records.get(from_scope) if isinstance(records, Mapping) else None
+        seen = str(assignment.get("upload_id") or "")
+        if from_scope not in held or not isinstance(record, Mapping) or str(record.get("upload_id") or "") != seen:
+            return JsonResponse({"error": OPTION_FILE_CHANGED_MESSAGE}, status=409)
+        if str(from_scope).casefold() in facility_index(_facility_area(project)):
+            return JsonResponse({"error": "That file is already held for a listed facility."}, status=400)
+        to_key = _held_facility(artifacts, spec, target)
+        if to_key in held:
+            return JsonResponse(
+                {
+                    "error": (
+                        f"{target} already holds a {spec.label.lower()} file. Remove one of the two files first, "
+                        "so the same results are not counted twice."
+                    )
+                },
+                status=400,
+            )
+        # Under the key an upload for the facility is stored under (``clean_scope`` of its name).
+        if not move_scoped_file(artifacts, definition.option_id, spec, from_scope, to_key):
+            return JsonResponse({"error": OPTION_FILE_CHANGED_MESSAGE}, status=409)
         project.data_artifacts = artifacts
         return self._option_upload_response(project)
 
@@ -7290,6 +7349,10 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
         if isinstance(option_upload_removal, dict):
             return self._handle_option_upload_removal(project, option_upload_removal)
 
+        option_upload_assignment = payload.get("assign_option_upload")
+        if isinstance(option_upload_assignment, dict):
+            return self._handle_option_upload_assignment(project, option_upload_assignment)
+
         attack_paths_removal = payload.get("remove_attack_paths_metric")
         if isinstance(attack_paths_removal, dict):
             domain = (attack_paths_removal.get("domain") or "").strip()
@@ -7772,9 +7835,8 @@ class ProjectWorkbookDataUpdate(RoleBasedAccessControlMixin, SingleObjectMixin, 
             for data_file in project.data_files.filter(
                 requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG
             ):
-                if data_file.file:
-                    data_file.file.delete(save=False)
-                data_file.delete()
+                # The uploaded survey's bytes go once the removal is kept (review CW-CC-02).
+                artifact_storage.retire_source_file(data_file)
 
             artifacts = project.data_artifacts if isinstance(project.data_artifacts, dict) else {}
             artifacts = dict(artifacts)

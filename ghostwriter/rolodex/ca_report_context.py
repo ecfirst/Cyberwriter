@@ -208,6 +208,8 @@ def ad_comparison_sentence(counts: Dict[str, Any]) -> str:
 def _ad_comparison_coverage(project) -> Dict[str, Any]:
     """Return the comparison counts and sentence, while Active Directory is in scope and a file is held.
 
+    The caller asks only while the internal scan is in scope.
+
     Only the counts: the files' rows are the analyst's, and are not listed in the report.
     """
 
@@ -366,11 +368,15 @@ def build_ca_report_context(project, *, workbook: Any = None, cap: Any = None) -
         coverage.update(_sample_coverage(project, coverage["selection"]))
         if coverage["selection"] == "full" and coverage.get("hosts_scanned") is None:
             coverage["hosts_scanned"] = _full_scan_hosts(project)
-        if not is_express:
+        # The build selection is the full scan's, at Comprehensive: a selection kept from a scope
+        # that no longer applies (an Express, a sample) is not this assessment's (review CW-CC-03).
+        if not is_express and coverage["selection"] == "full":
             coverage.update(_full_selection_coverage(project))
-            if coverage["selection"] == "full" and coverage.get("hosts_discovered") is None:
+            if coverage.get("hosts_discovered") is None:
                 coverage["hosts_discovered"] = whole_number(_stored_full_scan(project).get("hosts_discovered"))
-    coverage.update(_ad_comparison_coverage(project))
+        # Discovery is the internal scan's: with the scan out of scope its comparison is not reported,
+        # whatever is still stored (review CW-CC-03).
+        coverage.update(_ad_comparison_coverage(project))
     context[KEY_INTERNAL_COVERAGE] = coverage
 
     # From the items in scope, not the depth: an adjustment can add the

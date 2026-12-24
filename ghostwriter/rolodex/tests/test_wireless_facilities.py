@@ -354,7 +354,8 @@ class FacilitySurveyViewTests(TestCase):
         self.assertIn(annex_file.pk, [data_file.pk for data_file in files])
         self.assertEqual([self.wireless()[key] for key in COUNT_KEYS], [2, 1, 1, 0])
 
-        # Removing one facility's workbook leaves the other's; the removed one's typed counts are blank.
+        # Removing one facility's workbook leaves the other's. HQ had no typed counts, so the project's sum is
+        # empty (review CW-CC-04: typed counts are kept, see test_collection_remediation).
         response = self.post_json({"remove_wireless_walkthru": True, "facility": "HQ"})
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual([data_file.pk for data_file in self.survey_files()], [annex_file.pk])

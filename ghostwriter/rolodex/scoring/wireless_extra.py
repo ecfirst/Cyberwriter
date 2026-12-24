@@ -23,14 +23,16 @@ worked out from rows that could not be read.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ghostwriter.rolodex.constants import WIRELESS_DATA_FILE_NAME_KEY
 from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
 from ghostwriter.rolodex.scoring.common import TYPED_SUFFIX, norm, prefer_file
 from ghostwriter.rolodex.scoring.context import option_flag
 from ghostwriter.rolodex.scoring.facilities import (
+    FACILITIES_KEY,
     NOT_STATED,
+    RESERVED_NAMES,
     facility_index,
     facility_key,
     facility_rows,
@@ -309,17 +311,52 @@ def _shown(facility: Optional[str]) -> Optional[str]:
     return None if facility in (None, NOT_STATED) else facility
 
 
-def _unlisted_warnings(unknown: List[str], label: str, warnings: List[str]) -> None:
+def _unlisted_warnings(
+    unknown: List[str],
+    label: str,
+    warnings: List[str],
+    units: Optional[List[Tuple[Optional[str], List[Dict[str, Any]], bool]]] = None,
+    identity: Optional[Callable[[Mapping[str, Any]], str]] = None,
+) -> None:
+    """Warn about each file held for no listed facility, and about the rows it shares with a facility's file.
+
+    Such a file is still counted. Uploading it again for its facility would
+    count it twice, so the card asks for it to be assigned (which moves it)
+    or removed (review CW-CC-05). Rows of it that are also in a listed
+    facility's file (the same ``identity``) are named: both files are
+    counted, and nothing here decides which of the two is right.
+    """
+
     for name in unknown:
         if name == NOT_STATED:
             warnings.append(
                 f"A {label.lower()} file was uploaded before files were kept per facility, and the project lists "
-                "more than one facility. It is still counted. Upload it again for its facility."
+                "more than one facility. It is still counted. Assign it to its facility on this card, or remove "
+                "it if its facility's file has been uploaded since."
             )
         else:
             warnings.append(
                 f"A {label.lower()} file is held for {name}, which the facility list does not name. It is still "
-                "counted. Name the facility again, or remove the file."
+                "counted. Assign it to a listed facility, name the facility again, or remove the file."
+            )
+    if not units or identity is None:
+        return
+    listed = [(facility, rows) for facility, rows, present in units if present and facility not in unknown]
+    for facility, rows, present in units:
+        if not present or facility not in unknown:
+            continue
+        mine = {identity(row) for row in rows} - {""}
+        for other, other_rows in listed:
+            shared = len(mine & {identity(row) for row in other_rows})
+            if not shared:
+                continue
+            where = f"held for {facility}"
+            if facility == NOT_STATED:
+                where = "uploaded before files were kept per facility"
+            warnings.append(
+                f"{shared} {'entry' if shared == 1 else 'entries'} of the {label.lower()} file {where} "
+                f"{'is' if shared == 1 else 'are'} also in the file of {other}. Both files are counted, so the "
+                "same result may be counted twice. If they are the same results, remove one of the two files."
             )
 
 
@@ -472,7 +509,7 @@ def _rogue_values(
     facilities = facilities if facilities is not None else _typed_list(area, "facilities")
     rows_by_key = {facility_key(row.get("name")): row for row in facilities}
     units, unknown = facility_units(area, artifacts, ROGUE_VALIDATION)
-    _unlisted_warnings(unknown, ROGUE_VALIDATION.label, warnings)
+    _unlisted_warnings(unknown, ROGUE_VALIDATION.label, warnings, units, lambda row: clean_bssid(row.get("BSSID")))
     named_places = len(units) > 1 or bool(unknown)
     states: List[str] = []
     performed: List[Tuple[Optional[str], List[Dict[str, Any]]]] = []
@@ -597,13 +634,17 @@ def _psk_values(
     area = area if isinstance(area, Mapping) else {}
     if not _flag_on(context, "psk_crack"):
         return {"psk_networks": [], "psk_recovered_count": None}
-    crack_units, unlisted = facility_units(area, artifacts, PSK_CRACK)
-    crack_units = [(facility, rows) for facility, rows, present in crack_units if present]
+    all_crack_units, unlisted = facility_units(area, artifacts, PSK_CRACK)
+    crack_units = [(facility, rows) for facility, rows, present in all_crack_units if present]
     if not crack_units:
         return {"psk_networks": [], "psk_recovered_count": None}
-    _unlisted_warnings(unlisted, PSK_CRACK.label, warnings)
+    _unlisted_warnings(
+        unlisted, PSK_CRACK.label, warnings, all_crack_units, lambda row: _network_name(row.get("SSID"))
+    )
     capture_units, capture_unlisted = facility_units(area, artifacts, PSK_CAPTURE)
-    _unlisted_warnings(capture_unlisted, PSK_CAPTURE.label, warnings)
+    _unlisted_warnings(
+        capture_unlisted, PSK_CAPTURE.label, warnings, capture_units, lambda row: _network_name(row.get("SSID"))
+    )
     captures = {
         facility_key(facility) if facility else "": _capture_exclusions(rows)
         for facility, rows, present in capture_units
@@ -760,6 +801,45 @@ def package_facilities(context: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _adapt_rows(rows: List[Dict[str, Any]], area: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Bring facility rows written before the typed counts were kept apart into the shape read now.
+
+    A row with no ``<count>_typed`` key has its counts typed under the old
+    names: they are copied there, a count of 0 as 0 and an empty one as
+    empty. "Addresses are not served from Windows" was one answer for the
+    project; it is asked per facility, and an answer kept from before is
+    given to every facility while no row answers it yet. A row already in
+    the new shape is left as it is, so this can run any number of times.
+    """
+
+    answered = any(DHCP_KEY in row for row in rows)
+    legacy_dhcp = isinstance(area, Mapping) and area.get(DHCP_KEY) is True and not answered
+    for row in rows:
+        for key in FACILITY_COUNT_KEYS:
+            if f"{key}{TYPED_SUFFIX}" not in row:
+                row[f"{key}{TYPED_SUFFIX}"] = _optional_int(row.get(key))
+        if legacy_dhcp:
+            row[DHCP_KEY] = True
+    return rows
+
+
+def adapt_stored_area(area: Any) -> Dict[str, Any]:
+    """The Wireless card's stored values in the shape the card reads now (review CW-CC-04).
+
+    Applied to what the page shows and to what a save of the card is
+    checked against, so a project not worked out again since the counts
+    were kept apart shows its typed counts and its answer, and a save made
+    from a page that did not show them keeps them (``option_cards``).
+    Nothing stored is changed here.
+    """
+
+    adapted = dict(area) if isinstance(area, Mapping) else {}
+    rows = facility_rows(adapted)
+    if rows:
+        adapted[FACILITIES_KEY] = _adapt_rows(rows, adapted)
+    return adapted
+
+
 def _total(values: List[Optional[int]]) -> Optional[int]:
     """The sum, or ``None`` while any part is not known: a total short of a facility is not a total."""
 
@@ -786,16 +866,10 @@ def facility_values(
     back what was typed (``common.prefer_file``).
     """
 
-    rows = facility_rows(area) or package_facilities(context)
+    rows = _adapt_rows(facility_rows(area) or package_facilities(context), area)
     survey = survey_entries(artifacts)
-    # "Addresses are not served from Windows" was one answer for the project; it is asked per
-    # facility. An answer kept from before is given to every facility, once.
-    legacy_dhcp = area.get(DHCP_KEY) is True and not any(DHCP_KEY in row for row in rows)
     surveyed = False
     for row in rows:
-        for key in FACILITY_COUNT_KEYS:
-            if f"{key}{TYPED_SUFFIX}" not in row:
-                row[f"{key}{TYPED_SUFFIX}"] = _optional_int(row.get(key))
         entry = survey.get(facility_key(row.get("name")))
         surveyed = surveyed or entry is not None
         for key in FACILITY_COUNT_KEYS:
@@ -803,7 +877,7 @@ def facility_values(
             row[f"{key}{TYPED_SUFFIX}"] = typed
             row[key] = _optional_int(entry.get(key)) if entry is not None else typed
         row["survey_file"] = _text(entry.get("file_name")) if entry is not None else ""
-        row[DHCP_KEY] = True if legacy_dhcp else row.get(DHCP_KEY) is True
+        row[DHCP_KEY] = row.get(DHCP_KEY) is True
     project: Dict[str, Any] = {}
     if surveyed or area.get(COUNTS_SOURCE_KEY) == COUNTS_SOURCE_WORD:
         totals = {key: _total([row[key] for row in rows]) for key in FACILITY_COUNT_KEYS} if surveyed else None
@@ -919,6 +993,11 @@ CARD: Dict[str, Any] = {
             "title": "Facilities",
             "path": "facilities",
             "unique": "name",
+            "reserved": list(RESERVED_NAMES),
+            "reserved_message": (
+                '"Not stated" holds the files uploaded before files were kept per facility. '
+                "Give the facility another name."
+            ),
             "add_label": "Add facility",
             "help": (
                 "One row per facility surveyed. Name each facility before uploading its survey workbook "
@@ -1049,6 +1128,7 @@ WIRELESS_WALKTHRU = OptionDefinition(
     uploads=(ROGUE_VALIDATION, PSK_CRACK, PSK_CAPTURE),
     card=CARD,
     derive=derive_wireless_extra,
+    adapt_stored=adapt_stored_area,
 )
 
 DEFINITIONS: Tuple[OptionDefinition, ...] = (WIRELESS_WALKTHRU,)

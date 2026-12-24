@@ -321,15 +321,20 @@ class SupplementalDocumentBuilder:
         and cleanup rows are left out, since their full paths leave only
         through the full-path export. Every cell is written as text. A file
         whose upload sets ``client_export`` to ``False`` is the analyst's
-        working evidence and is left out.
+        working evidence and is left out. So is a file the card no longer
+        takes under the scope as it is now (a Comprehensive-only file on an
+        Express, a file whose flag is off): it is kept on the project, for
+        the scope to change back, and not delivered (review CW-CC-03).
 
         The workbook is named by the option's ``export_label``. Where an
         older upload has already put a file of that name in ``files``, the
         option's workbook takes its place: a project gets one file per name.
         """
 
+        from ghostwriter.rolodex.option_cards import upload_allowed
         from ghostwriter.rolodex.option_uploads import upload_present, upload_rows
         from ghostwriter.rolodex.scoring.apply import definitions_in_scope
+        from ghostwriter.rolodex.scoring.context import build_scoring_context
         from ghostwriter.rolodex.share_paths import (
             SHARE_ARTIFACT_KEYS,
             SHARE_BUNDLE_ARTIFACT_KEYS,
@@ -337,10 +342,13 @@ class SupplementalDocumentBuilder:
             share_client_columns,
         )
 
-        for definition in definitions_in_scope(self.project):
+        context = build_scoring_context(self.project, self.project.workbook_data, self.artifacts)
+        for definition in definitions_in_scope(self.project, context.get("scoping")):
             sheets = []
             for spec in definition.uploads:
                 if spec.fmt == "text" or not spec.client_export:
+                    continue
+                if not upload_allowed(spec, definition, context):
                     continue
                 is_share_file = spec.artifact_key in SHARE_ARTIFACT_KEYS and spec.artifact_subkey is None
                 if is_share_file and spec.artifact_key not in SHARE_BUNDLE_ARTIFACT_KEYS:
@@ -1196,26 +1204,41 @@ class SupplementalDocumentBuilder:
         ``None`` for a project that does not (a tier project, or one with
         only a survey from before), which delivers its one survey as before.
         A workbook held for no facility (from before) comes last, unnamed.
+        On a project with a scope nothing is delivered while the walkthrough
+        is out of scope, and a workbook held for a facility the list no
+        longer names (its counts are not used) is not delivered either
+        (review CW-CC-03): both stay on the project.
         """
 
+        from ghostwriter.rolodex.models import normalize_project_scoping
         from ghostwriter.rolodex.scoring import wireless_extra
+        from ghostwriter.rolodex.scoring.facilities import facility_index, facility_key
+        from ghostwriter.rolodex.workbook import scoping_option_selected
 
         if not getattr(self.project, "is_ca_model", False):
             return None
+        if not scoping_option_selected(normalize_project_scoping(self.project.scoping), "wireless", "walkthru"):
+            return []
         survey = wireless_extra.survey_entries(self.artifacts)
         if not survey:
             return None
+        workbook = self.project.workbook_data if isinstance(self.project.workbook_data, dict) else {}
+        listed = facility_index(workbook.get("wireless"))
         data_files = getattr(self.project, "data_files", None)
         if data_files is None:
             return None
         held = list(data_files.filter(requirement_slug=WIRELESS_DATA_REQUIREMENT_SLUG).order_by("pk"))
         by_id = {data_file.pk: data_file for data_file in held}
         surveys: List[Tuple[str, Any]] = []
-        for entry in survey.values():
+        for entry_key, entry in survey.items():
             data_file = by_id.pop(entry.get("data_file_id"), None)
-            if data_file is not None:
+            if data_file is not None and facility_key(entry_key) in listed:
                 surveys.append((str(entry.get("facility") or ""), data_file))
-        surveys.extend(("", data_file) for data_file in by_id.values())
+        surveys.extend(
+            ("", data_file)
+            for data_file in by_id.values()
+            if wireless_extra.survey_file_facility(data_file.requirement_context) is None
+        )
         return surveys
 
     def _read_wireless_file(self, data_file: Any) -> Optional[bytes]:

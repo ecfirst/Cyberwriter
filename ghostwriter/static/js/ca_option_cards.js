@@ -183,6 +183,43 @@
     return names;
   }
 
+  // A facility's key as its files are stored under it: the characters a storage key keeps, without regard to case.
+  function facilityKey(name) {
+    return String(name || '').replace(/[^A-Za-z0-9 ._\-]/g, '').trim().slice(0, 120).toLowerCase();
+  }
+
+  // A file held for no listed facility (from before files were kept per facility, or for a facility
+  // renamed or removed) is given to a listed one, which moves it (review CW-CC-05).
+  function assignControls(upload, scopeName, record, ctx) {
+    var holder = el('span', 'd-inline-flex align-items-center ml-2');
+    var select = el('select', 'form-control form-control-sm mr-2');
+    select.style.width = 'auto';
+    select.setAttribute('aria-label', 'Facility to assign this file to');
+    var prompt = el('option', null, 'Assign to');
+    prompt.value = '';
+    select.appendChild(prompt);
+    facilityNames(ctx.area).forEach(function (name) {
+      var option = el('option', null, name);
+      option.value = name;
+      select.appendChild(option);
+    });
+    var button = el('button', 'btn btn-outline-secondary btn-sm', 'Assign');
+    button.type = 'button';
+    button.addEventListener('click', function () {
+      if (!select.value) {
+        root.alert('Choose the facility this file is for.');
+        return;
+      }
+      button.disabled = true;
+      Promise.resolve(ctx.assign(upload.key, scopeName, record.upload_id || '', select.value)).then(function () {
+        button.disabled = false;
+      });
+    });
+    holder.appendChild(select);
+    holder.appendChild(button);
+    return holder;
+  }
+
   function uploadControls(upload, scope, ctx, replaceLabel) {
     var holder = el('span', 'd-inline-flex align-items-center');
     var picker = el('input');
@@ -256,13 +293,27 @@
           var legacy = el('div', 'mb-1 d-flex flex-wrap align-items-center');
           legacy.appendChild(el('span', 'mr-2', 'Uploaded before files were kept per ' + upload.scope + ': '
             + fileSummary(meta)));
+          // With one facility the file is that facility's; with more it is given to one (review CW-CC-05).
+          if (upload.scope === 'facility' && typeof ctx.assign === 'function' && facilityNames(ctx.area).length > 1) {
+            legacy.appendChild(assignControls(upload, '', meta, ctx));
+          }
           legacy.appendChild(removeButton(upload, null, ctx));
           statusCell.appendChild(legacy);
         }
         var scopes = isObject(meta) && !isLegacyRecord(meta) ? Object.keys(meta).sort() : [];
+        var listedKeys = facilityNames(ctx.area).map(facilityKey);
         scopes.forEach(function (scopeName) {
           var line = el('div', 'mb-1 d-flex flex-wrap align-items-center');
-          line.appendChild(el('span', 'mr-2', scopeName + ': ' + fileSummary(meta[scopeName] || {})));
+          var unlisted = upload.scope === 'facility' && listedKeys.indexOf(facilityKey(scopeName)) < 0;
+          var shown = scopeName;
+          if (unlisted) {
+            shown = scopeName === 'not stated' ? 'Uploaded before files were kept per facility'
+              : scopeName + ' (not on the facility list)';
+          }
+          line.appendChild(el('span', 'mr-2', shown + ': ' + fileSummary(meta[scopeName] || {})));
+          if (unlisted && typeof ctx.assign === 'function' && listedKeys.length) {
+            line.appendChild(assignControls(upload, scopeName, meta[scopeName] || {}, ctx));
+          }
           line.appendChild(removeButton(upload, scopeName, ctx));
           statusCell.appendChild(line);
         });
@@ -868,7 +919,8 @@
   }
 
   /*
-   * ctx: {area, grade, files, upload(uploadKey, file, scope), remove(uploadKey, scope)}
+   * ctx: {area, grade, files, upload(uploadKey, file, scope), remove(uploadKey, scope),
+   *       assign(uploadKey, fromScope, uploadId, facility)}
    * area is the option's workbook values, grade its entry under
    * external_internal_grades, files its entry under option_upload_files.
    */
@@ -920,6 +972,7 @@
     showIfMatches: showIfMatches,
     isLegacyRecord: isLegacyRecord,
     facilityNames: facilityNames,
+    facilityKey: facilityKey,
     benchmarkUploadLines: benchmarkUploadLines,
     benchmarkFilesState: benchmarkFilesState,
     BENCHMARK_FILES_UNAVAILABLE: BENCHMARK_FILES_UNAVAILABLE,
